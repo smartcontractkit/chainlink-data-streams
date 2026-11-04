@@ -96,6 +96,7 @@ type server struct {
 
 	evmPremiumLegacyPacker ReportPacker
 	evmStreamlinedPacker   ReportPacker
+	evmMerklePacker        ReportPacker
 	jsonPacker             ReportPacker
 
 	transmitSuccessCount            prometheus.Counter
@@ -143,6 +144,7 @@ func newServer(lggr logger.Logger, verboseLogging bool, cfg QueueConfig, client 
 		serverURL,
 		evm.NewReportCodecPremiumLegacy(codecLggr, pm.DonID()),
 		evm.NewReportCodecStreamlined(codecLggr),
+		evm.ReportCodecEVMMerkle{},
 		reportcodec.JSONReportCodec{},
 		promTransmitSuccessCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitDuplicateCount.WithLabelValues(donIDStr, serverURL),
@@ -364,6 +366,8 @@ func (s *server) pack(t *Transmission) (*rpc.TransmitRequest, error) {
 		payload, err = s.evmPremiumLegacyPacker.Pack(t.ConfigDigest, t.SeqNr, t.Report.Report, t.Sigs)
 	case llotypes.ReportFormatEVMStreamlined:
 		payload, err = s.evmStreamlinedPacker.Pack(t.ConfigDigest, t.SeqNr, t.Report.Report, t.Sigs)
+	case llotypes.ReportFormatEVMMerkle:
+		payload, err = s.evmMerklePacker.Pack(t.ConfigDigest, t.SeqNr, t.Report.Report, t.Sigs)
 	default:
 		return nil, fmt.Errorf("Transmit failed; %w: don't know how to Pack unsupported report format: %q", errEncode, t.Report.Info.ReportFormat)
 	}
