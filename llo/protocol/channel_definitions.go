@@ -269,52 +269,79 @@ func verifyChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, chan
 // finding: ValidateObservation, the committed set check in Observation, and
 // admission with nothing to admit.
 //
-// The two must agree on every baseline finding. A check added to the baseline
-// of one must be added to the other.
+// Both take their baseline checks from tooManyChannels and
+// baselineChannelChecks. Keep every baseline check in those two, so the
+// analyses cannot disagree on a baseline finding.
 func analyzeBaseline(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache) (res verifyResult) {
 	res.channelErrs = make(map[llotypes.ChannelID]error)
-
-	if len(channelDefs) > MaxOutcomeChannelDefinitionsLength {
-		res.wholeSetErr = fmt.Errorf("too many channels, got: %d/%d", len(channelDefs), MaxOutcomeChannelDefinitionsLength)
+	if res.wholeSetErr = tooManyChannels(channelDefs); res.wholeSetErr != nil {
 		return res
-	}
-
-	base := func(err error, channelID llotypes.ChannelID) {
-		res.channelErrs[channelID] = errors.Join(res.channelErrs[channelID], err)
 	}
 
 	uniqueStreamIDs := make(map[llotypes.StreamID]struct{}, len(channelDefs))
 	for channelID, cd := range channelDefs {
-		if cd.Tombstone {
-			continue
-		}
-		if len(cd.Streams) == 0 {
-			base(fmt.Errorf("ChannelDefinition with ID %d has no streams", channelID), channelID)
-			continue
-		}
-		if len(cd.Streams) > MaxStreamsPerChannel {
-			base(fmt.Errorf("ChannelDefinition with ID %d has too many streams, got: %d/%d", channelID, len(cd.Streams), MaxStreamsPerChannel), channelID)
-			continue
-		}
-		for _, strm := range cd.Streams {
-			if strm.Aggregator == 0 {
-				base(fmt.Errorf("ChannelDefinition with ID %d has stream %d with zero aggregator (this may indicate an uninitialized struct)", channelID, strm.StreamID), channelID)
-				continue
-			}
-			uniqueStreamIDs[strm.StreamID] = struct{}{}
-		}
-		if err := verifyErrFor(cache, codecs, channelID, cd); err != nil {
-			base(fmt.Errorf("invalid ChannelDefinition with ID %d: %w", channelID, err), channelID)
-		}
-		if cd.ReportFormat == llotypes.ReportFormatHistoryBackfill {
-			if err := ValidateHistoryBackfillAgainstDefinitions(cd, channelDefs, 0); err != nil {
-				base(fmt.Errorf("invalid history backfill channel %d: %w", channelID, err), channelID)
-			}
-		}
+		baselineChannelChecks(channelID, cd, channelDefs, uniqueStreamIDs,
+			func() error { return verifyErrFor(cache, codecs, channelID, cd) },
+			func(err error) { res.channelErrs[channelID] = errors.Join(res.channelErrs[channelID], err) },
+		)
 	}
 
 	res.uniqueStreamIDs = len(uniqueStreamIDs)
 	return res
+}
+
+// tooManyChannels is the baseline check on the size of the whole set.
+func tooManyChannels(channelDefs llotypes.ChannelDefinitions) error {
+	if len(channelDefs) > MaxOutcomeChannelDefinitionsLength {
+		return fmt.Errorf("too many channels, got: %d/%d", len(channelDefs), MaxOutcomeChannelDefinitionsLength)
+	}
+	return nil
+}
+
+// baselineChannelChecks applies the baseline checks to one channel, reporting
+// every finding to base: its streams, its Verify verdict, and a history
+// backfill channel against the set. Every stream with an aggregator is added to
+// uniqueStreamIDs.
+//
+// It returns false for a tombstone, which has no baseline checks, and when the
+// streams fail. In either case neither verifyErr nor any further check of the
+// channel applies. verifyErr is how the caller reads the Verify verdict, from
+// its cache or by running Verify.
+func baselineChannelChecks(
+	channelID llotypes.ChannelID,
+	cd llotypes.ChannelDefinition,
+	channelDefs llotypes.ChannelDefinitions,
+	uniqueStreamIDs map[llotypes.StreamID]struct{},
+	verifyErr func() error,
+	base func(error),
+) bool {
+	if cd.Tombstone {
+		return false
+	}
+	if len(cd.Streams) == 0 {
+		base(fmt.Errorf("ChannelDefinition with ID %d has no streams", channelID))
+		return false
+	}
+	if len(cd.Streams) > MaxStreamsPerChannel {
+		base(fmt.Errorf("ChannelDefinition with ID %d has too many streams, got: %d/%d", channelID, len(cd.Streams), MaxStreamsPerChannel))
+		return false
+	}
+	for _, strm := range cd.Streams {
+		if strm.Aggregator == 0 {
+			base(fmt.Errorf("ChannelDefinition with ID %d has stream %d with zero aggregator (this may indicate an uninitialized struct)", channelID, strm.StreamID))
+			continue
+		}
+		uniqueStreamIDs[strm.StreamID] = struct{}{}
+	}
+	if err := verifyErr(); err != nil {
+		base(fmt.Errorf("invalid ChannelDefinition with ID %d: %w", channelID, err))
+	}
+	if cd.ReportFormat == llotypes.ReportFormatHistoryBackfill {
+		if err := ValidateHistoryBackfillAgainstDefinitions(cd, channelDefs, 0); err != nil {
+			base(fmt.Errorf("invalid history backfill channel %d: %w", channelID, err))
+		}
+	}
+	return true
 }
 
 // analyzeChannelDefinitions applies every check to the set. The checks that
@@ -324,9 +351,7 @@ func analyzeBaseline(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs l
 // that a finding never depends on what was analyzed before.
 func analyzeChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache) (res verifyResult) {
 	res.channelErrs = make(map[llotypes.ChannelID]error)
-
-	if len(channelDefs) > MaxOutcomeChannelDefinitionsLength {
-		res.wholeSetErr = fmt.Errorf("too many channels, got: %d/%d", len(channelDefs), MaxOutcomeChannelDefinitionsLength)
+	if res.wholeSetErr = tooManyChannels(channelDefs); res.wholeSetErr != nil {
 		return res
 	}
 
@@ -399,24 +424,19 @@ func analyzeChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, cha
 
 		// A tombstone is persisted as is, so its streams are bounded like any
 		// other. Admission-only, so that a committed tombstone stays reapable.
-		if cd.Tombstone {
-			if len(cd.Streams) > MaxStreamsPerChannel {
-				admit(fmt.Errorf("ChannelDefinition with ID %d has too many streams, got: %d/%d", channelID, len(cd.Streams), MaxStreamsPerChannel), channelID)
-			}
-			continue
+		if cd.Tombstone && len(cd.Streams) > MaxStreamsPerChannel {
+			admit(fmt.Errorf("ChannelDefinition with ID %d has too many streams, got: %d/%d", channelID, len(cd.Streams), MaxStreamsPerChannel), channelID)
 		}
 
-		if len(cd.Streams) == 0 {
-			base(fmt.Errorf("ChannelDefinition with ID %d has no streams", channelID), channelID)
-			continue
-		}
-		if len(cd.Streams) > MaxStreamsPerChannel {
-			base(fmt.Errorf("ChannelDefinition with ID %d has too many streams, got: %d/%d", channelID, len(cd.Streams), MaxStreamsPerChannel), channelID)
+		if !baselineChannelChecks(channelID, cd, channelDefs, uniqueStreamIDs,
+			func() error { return factsOf(channelID, cd).verifyErr },
+			func(err error) { base(err, channelID) },
+		) {
 			continue
 		}
 		for _, strm := range cd.Streams {
 			if strm.Aggregator == 0 {
-				base(fmt.Errorf("ChannelDefinition with ID %d has stream %d with zero aggregator (this may indicate an uninitialized struct)", channelID, strm.StreamID), channelID)
+				// Already reported by baselineChannelChecks.
 				continue
 			}
 			// An aggregator this binary does not know has no aggregator
@@ -427,7 +447,6 @@ func analyzeChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, cha
 			if strm.Aggregator != llotypes.AggregatorCalculated && GetAggregatorFunc(strm.Aggregator) == nil {
 				admit(fmt.Errorf("ChannelDefinition with ID %d has stream %d with unknown aggregator %d", channelID, strm.StreamID, strm.Aggregator), channelID)
 			}
-			uniqueStreamIDs[strm.StreamID] = struct{}{}
 			// Calculated streams are derived from the opts that declare them and
 			// are not stored on the definition, so anything listed here is
 			// observed. Definitions written by older code may still carry their
@@ -456,9 +475,6 @@ func analyzeChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, cha
 				calculatedBy[streamID] = channelID
 			}
 		}
-		if facts.verifyErr != nil {
-			base(fmt.Errorf("invalid ChannelDefinition with ID %d: %w", channelID, facts.verifyErr), channelID)
-		}
 		if facts.admissionErr != nil {
 			admit(fmt.Errorf("invalid ChannelDefinition with ID %d: %w", channelID, facts.admissionErr), channelID)
 		}
@@ -474,9 +490,6 @@ func analyzeChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, cha
 			}
 		}
 		if cd.ReportFormat == llotypes.ReportFormatHistoryBackfill {
-			if err := ValidateHistoryBackfillAgainstDefinitions(cd, channelDefs, 0); err != nil {
-				base(fmt.Errorf("invalid history backfill channel %d: %w", channelID, err), channelID)
-			}
 			// The target report format decides this as much as the backfill
 			// channel does, so changing either one is what installs the pair.
 			if err := ValidateHistoryBackfillTarget(cd, channelDefs); err != nil {
