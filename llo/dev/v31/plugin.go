@@ -135,8 +135,8 @@ func (p *Plugin) Query(ctx context.Context, seqNr uint64, _ ocr3_1types.KeyValue
 // pump, which holds the identical fetcher handed to the factory.
 //
 // MaxDurationObservation is not enforced by OCR3.1 (it only logs a warning), so
-// ctx carries no observation deadline; it is honoured for cancellation, which is
-// what bounds the wait for an in-flight blob pump cycle.
+// ctx carries no observation deadline. Observation never waits on the blob
+// pump: it takes whatever snapshot is parked.
 func (p *Plugin) Observation(ctx context.Context, seqNr uint64, _ ocrtypes.AttributedQuery, kvReader ocr3_1types.KeyValueStateReader, _ ocr3_1types.BlobBroadcastFetcher) (ocrtypes.Observation, error) {
 	if seqNr < 1 {
 		return nil, fmt.Errorf("got invalid seqnr=%d, must be >=1", seqNr)
@@ -220,7 +220,7 @@ func (p *Plugin) Observation(ctx context.Context, seqNr uint64, _ ocrtypes.Attri
 		p.pump.SetInput(pumpInput{streams: streams, seqNr: seqNr, lifeCycleStage: state.lifeCycleStage})
 
 		var reason string
-		if snap, reason = p.pump.Take(ctx, seqNr); snap != nil {
+		if snap, reason = p.pump.Take(seqNr); snap != nil {
 			handles = append(handles, snap.blobHandleBytes)
 		} else {
 			p.Logger.Debugw("No usable stream-value snapshot for this round", "stage", "Observation", "seqNr", seqNr, "reason", reason, "misses", p.pump.Misses(), "cycles", p.pump.Cycles(), "reuses", p.pump.Reuses())

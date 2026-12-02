@@ -65,18 +65,13 @@ import (
 // DeltaRound is only a floor: libocr documents it as a lower bound on the
 // round interval, and it may be zero.
 const (
-	// SnapshotReuseRounds is how many consecutive rounds may reference one
-	// blob pump snapshot: gathered during round N, referenced at N+1 through
-	// N+SnapshotReuseRounds. The pump enforces it indirectly, through the blob
-	// fetch margin (see DefaultBlobLifetimeRounds). The constant sizes the
-	// freshness bounds to match.
-	SnapshotReuseRounds = 4
-	// MaxStreamValueAgeRounds bounds, in rounds and in round intervals, how old
-	// a contribution's values may be at the round that aggregates them. A
-	// snapshot referenced on its last reuse round is SnapshotReuseRounds old
-	// before DataSource.Observe time and the window's one interval of
-	// imprecision are added, so two intervals of slack are left for those.
-	MaxStreamValueAgeRounds = SnapshotReuseRounds + 2
+	// MaxStreamValueAgeRounds limits, in rounds and in round intervals, how old
+	// a contribution's values may be at the round that aggregates them. The
+	// blob pump uses the same limit as its reuse horizon: a snapshot gathered
+	// during round N is offered at N+1 through N+MaxStreamValueAgeRounds and
+	// its blob expires then (see isWithinReuseHorizon). The pump offers
+	// everything the round limit accepts, and the time limit decides the rest.
+	MaxStreamValueAgeRounds = 6
 	// agreedTimestampWindow is how many recent agreed timestamps the hot state
 	// keeps. It must cover every cycleStartSeqNr a fresh contribution may carry.
 	agreedTimestampWindow = MaxStreamValueAgeRounds + 1

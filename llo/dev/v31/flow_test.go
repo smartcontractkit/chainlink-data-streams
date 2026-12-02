@@ -343,31 +343,30 @@ func Test_Factory_NewReportingPlugin_maxDurationObservation(t *testing.T) {
 		require.EqualError(t, err, "NewReportingPlugin: MaxDurationObservation (0s) must be positive")
 	})
 
-	t.Run("derives the pump timeouts when positive", func(t *testing.T) {
+	t.Run("applies the pump timeout defaults", func(t *testing.T) {
 		cfg := base
 		cfg.MaxDurationObservation = time.Second
 		p, _, err := f.NewReportingPlugin(ctx, cfg, nil)
 		require.NoError(t, err)
 		pump := p.(*Plugin).pump
 		require.Equal(t, time.Second, pump.observationTimeout)
-		require.Equal(t, DefaultBlobBroadcastTimeoutMultiplier*time.Second, pump.broadcastTimeout)
-		require.Equal(t, time.Second/time.Duration(defaultBlobInFlightWaitFactor), pump.inFlightWait)
+		require.Equal(t, defaultBlobBroadcastTimeout, pump.broadcastTimeout)
 		require.NoError(t, p.Close())
 	})
 
-	t.Run("derives the broadcast timeout from the blob observation override", func(t *testing.T) {
+	t.Run("the broadcast timeout does not follow the blob observation override", func(t *testing.T) {
 		f := NewPluginFactory(PluginFactoryParams{
 			OnchainConfigCodec:         mockOnchainConfigCodec{},
 			Logger:                     logger.Test(t),
-			MaxDurationBlobObservation: 250 * time.Millisecond,
+			MaxDurationBlobObservation: 2 * time.Second,
 		})
 		cfg := base
 		cfg.MaxDurationObservation = time.Second
 		p, _, err := f.NewReportingPlugin(ctx, cfg, nil)
 		require.NoError(t, err)
 		pump := p.(*Plugin).pump
-		require.Equal(t, 250*time.Millisecond, pump.observationTimeout)
-		require.Equal(t, DefaultBlobBroadcastTimeoutMultiplier*250*time.Millisecond, pump.broadcastTimeout)
+		require.Equal(t, 2*time.Second, pump.observationTimeout)
+		require.Equal(t, defaultBlobBroadcastTimeout, pump.broadcastTimeout)
 		require.NoError(t, p.Close())
 	})
 
@@ -409,7 +408,6 @@ func Test_Factory_NewReportingPlugin(t *testing.T) {
 	require.Equal(t, 3, pl.minContributions())
 	require.NotNil(t, pl.ChannelCache)
 	require.NotNil(t, pl.pump)
-	require.Equal(t, uint64(DefaultBlobLifetimeRounds), pl.pump.blobLifetimeRounds)
 	require.NoError(t, pl.Close())
 }
 

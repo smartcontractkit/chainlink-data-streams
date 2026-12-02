@@ -17,6 +17,12 @@ func counterValue(t *testing.T, c prometheus.Counter) float64 {
 }
 
 func Test_unreportableTally_count(t *testing.T) {
+	// The counters are package globals, so compare against their value before
+	// the test: it survives repeated runs with -count.
+	nilValue := channelsUnreportableMetric.WithLabelValues("4343", "nil_stream_value")
+	codecSupport := channelsUnreportableMetric.WithLabelValues("4343", "codec_support_insufficient")
+	nilBefore, codecBefore := counterValue(t, nilValue), counterValue(t, codecSupport)
+
 	tally := &unreportableTally{}
 	tally.note("nil_stream_value", "nil stream value", 1)
 	tally.note("nil_stream_value", "nil stream value", 2)
@@ -25,13 +31,16 @@ func Test_unreportableTally_count(t *testing.T) {
 	tally.count(4343)
 	tally.count(4343)
 
-	assert.InDelta(t, 4, counterValue(t, channelsUnreportableMetric.WithLabelValues("4343", "nil_stream_value")), 0, "every channel counts, each round")
-	assert.InDelta(t, 2, counterValue(t, channelsUnreportableMetric.WithLabelValues("4343", "codec_support_insufficient")), 0)
+	assert.InDelta(t, 4, counterValue(t, nilValue)-nilBefore, 0, "every channel counts, each round")
+	assert.InDelta(t, 2, counterValue(t, codecSupport)-codecBefore, 0)
 }
 
 func Test_unreportableTally_countNil(t *testing.T) {
+	nilValue := channelsUnreportableMetric.WithLabelValues("4344", "nil_stream_value")
+	before := counterValue(t, nilValue)
+
 	var tally *unreportableTally
 	tally.count(4344)
 	(&unreportableTally{}).count(4344)
-	assert.InDelta(t, 0, counterValue(t, channelsUnreportableMetric.WithLabelValues("4344", "nil_stream_value")), 0)
+	assert.InDelta(t, 0, counterValue(t, nilValue)-before, 0)
 }

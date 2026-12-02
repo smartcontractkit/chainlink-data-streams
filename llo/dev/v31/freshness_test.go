@@ -16,7 +16,6 @@ import (
 )
 
 func Test_Freshness_Constants(t *testing.T) {
-	require.Greater(t, MaxStreamValueAgeRounds, SnapshotReuseRounds, "the last reuse round must still be fresh")
 	require.Greater(t, agreedTimestampWindow, MaxStreamValueAgeRounds, "every fresh cycle start must resolve in the window")
 }
 
