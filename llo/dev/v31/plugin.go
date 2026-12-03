@@ -149,61 +149,67 @@ func (p *Plugin) Observation(ctx context.Context, seqNr uint64, _ ocrtypes.Attri
 		return nil, fmt.Errorf("observation canceled: %w", err)
 	}
 
+	// A retired instance's state transition ignores observations (see
+	// retiredStateTransition), so it observes nothing and votes on nothing.
+	stage, err := readLifecycle(kvReader)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load KV state: %w", err)
+	}
+	if stage == protocol.LifeCycleStageRetired {
+		p.Logger.Debugw("Node is retired, will generate empty observation", "stage", "Observation", "seqNr", seqNr)
+		return nil, nil
+	}
+
 	state, err := loadColdKVState(kvReader, p.ChannelCache)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load KV state: %w", err)
 	}
 
 	var obs Observation
-	var streams []llotypes.StreamID
 
-	if state.lifeCycleStage == protocol.LifeCycleStageRetired {
-		p.Logger.Debugw("Node is retired, will generate empty observation", "stage", "Observation", "seqNr", seqNr)
-	} else {
-		// Committed state is replicated, so failing verification here on every
-		// node would halt the DON with no way out, as the nodes would never vote
-		// to remove offending channels.
-		// For a DON where all participants share the same version this is unreachable,
-		// as ValidateObservation runs the same baseline checks over the merged set,
-		// but a version skew can make it reachable.
-		// Report the finding and carry on, which is the same treatment the
-		// admission-only findings get in voteOnChannels.
-		// The committed set is the authority on which channels exist, so this is
-		// where entries for channels that are gone are dropped.
-		p.ChannelAnalysisCache.Prune(state.channelDefinitions)
-		if badChannels, verifyErr := protocol.UnverifiableChannelIDsWithCache(p.ReportCodecs, state.channelDefinitions, p.ChannelAnalysisCache); len(badChannels) > 0 || verifyErr != nil {
-			p.Logger.Errorw("Committed channel definitions fail baseline verification on this build", "stage", "Observation", "seqNr", seqNr, "channelIDs", sortedChannelIDSet(badChannels), "err", verifyErr)
-		}
-
-		if p.PredecessorConfigDigest != nil && state.lifeCycleStage == protocol.LifeCycleStageStaging {
-			obs.AttestedPredecessorRetirement, err = p.PredecessorRetirementReportCache.AttestedRetirementReport(*p.PredecessorConfigDigest)
-			if err == nil {
-				err = validateAttestedPredecessorRetirement(obs.AttestedPredecessorRetirement)
-			}
-			if err != nil {
-				// Best-effort: the state transition only needs one node to
-				// supply a valid retirement report, so omit it rather than
-				// failing the round.
-				obs.AttestedPredecessorRetirement = nil
-				p.Logger.Errorw("Failed to fetch a usable attested retirement report from cache, omitting it from this observation", "stage", "Observation", "seqNr", seqNr, "err", err)
-			}
-			if len(obs.AttestedPredecessorRetirement) != 0 {
-				p.voteOnPredecessorConfig(&obs, seqNr)
-			}
-		}
-
-		obs.ShouldRetire, err = p.ShouldRetireCache.ShouldRetire(p.ConfigDigest)
-		if err != nil {
-			// Best-effort: retirement is decided by a quorum of votes, so
-			// abstain rather than failing the round.
-			obs.ShouldRetire = false
-			p.Logger.Errorw("Failed to fetch shouldRetire from cache, not voting to retire this round", "stage", "Observation", "seqNr", seqNr, "err", err)
-		}
-
-		p.voteOnChannels(&obs, state)
-
-		streams = observableStreams(state)
+	// Committed state is replicated, so failing verification here on every
+	// node would halt the DON with no way out, as the nodes would never vote
+	// to remove offending channels.
+	// For a DON where all participants share the same version this is unreachable,
+	// as ValidateObservation runs the same baseline checks over the merged set,
+	// but a version skew can make it reachable.
+	// Report the finding and carry on, which is the same treatment the
+	// admission-only findings get in voteOnChannels.
+	// The committed set is the authority on which channels exist, so this is
+	// where entries for channels that are gone are dropped.
+	p.ChannelAnalysisCache.Prune(state.channelDefinitions)
+	if badChannels, verifyErr := protocol.UnverifiableChannelIDsWithCache(p.ReportCodecs, state.channelDefinitions, p.ChannelAnalysisCache); len(badChannels) > 0 || verifyErr != nil {
+		p.Logger.Errorw("Committed channel definitions fail baseline verification on this build", "stage", "Observation", "seqNr", seqNr, "channelIDs", sortedChannelIDSet(badChannels), "err", verifyErr)
 	}
+
+	if p.PredecessorConfigDigest != nil && state.lifeCycleStage == protocol.LifeCycleStageStaging {
+		obs.AttestedPredecessorRetirement, err = p.PredecessorRetirementReportCache.AttestedRetirementReport(*p.PredecessorConfigDigest)
+		if err == nil {
+			err = validateAttestedPredecessorRetirement(obs.AttestedPredecessorRetirement)
+		}
+		if err != nil {
+			// Best-effort: the state transition only needs one node to
+			// supply a valid retirement report, so omit it rather than
+			// failing the round.
+			obs.AttestedPredecessorRetirement = nil
+			p.Logger.Errorw("Failed to fetch a usable attested retirement report from cache, omitting it from this observation", "stage", "Observation", "seqNr", seqNr, "err", err)
+		}
+		if len(obs.AttestedPredecessorRetirement) != 0 {
+			p.voteOnPredecessorConfig(&obs, seqNr)
+		}
+	}
+
+	obs.ShouldRetire, err = p.ShouldRetireCache.ShouldRetire(p.ConfigDigest)
+	if err != nil {
+		// Best-effort: retirement is decided by a quorum of votes, so
+		// abstain rather than failing the round.
+		obs.ShouldRetire = false
+		p.Logger.Errorw("Failed to fetch shouldRetire from cache, not voting to retire this round", "stage", "Observation", "seqNr", seqNr, "err", err)
+	}
+
+	p.voteOnChannels(&obs, state)
+
+	streams := observableStreams(state)
 
 	// Stream values are gathered asynchronously by the blob pump and are always
 	// carried by a blob, never inline. Publish this round's context, then pick up
@@ -233,8 +239,8 @@ func (p *Plugin) Observation(ctx context.Context, seqNr uint64, _ ocrtypes.Attri
 	}
 	obs.ObservationTimestampNanoseconds = uint64(obsTSNanos)
 
-	// Advertised every round, including when retired: a statement about this
-	// binary, not about the round or about what this node wants admitted.
+	// Advertised every round: a statement about this binary, not about the
+	// round or about what this node wants admitted.
 	// voteOnChannels above is deliberately unaware of p.ReportCodecs: whether a
 	// channel can be encoded DON-wide is decided from these advertisements in
 	// the state transition, not locally per voter.
@@ -474,6 +480,16 @@ func (p *Plugin) ValidateObservation(ctx context.Context, seqNr uint64, _ ocrtyp
 		if len(ao.Observation) != 0 {
 			return fmt.Errorf("expected empty observation for first round, got: 0x%x", ao.Observation)
 		}
+		return nil
+	}
+
+	// A retired instance's state transition ignores observations, so there is
+	// nothing to validate. Honest retired oracles send empty ones.
+	stage, err := readLifecycle(kvReader)
+	if err != nil {
+		return fmt.Errorf("failed to load KV state: %w", err)
+	}
+	if stage == protocol.LifeCycleStageRetired {
 		return nil
 	}
 
