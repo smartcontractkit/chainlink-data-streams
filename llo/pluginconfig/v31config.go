@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"strconv"
 	"time"
-
-	v31 "github.com/smartcontractkit/chainlink-data-streams/llo/dev/v31"
 )
 
 // Duration is a time.Duration that decodes from a duration string in both TOML
@@ -57,23 +55,15 @@ type V31Config struct {
 	// VerboseLogging enables additional, potentially expensive logging.
 	VerboseLogging bool `json:"verboseLogging" toml:"verboseLogging"`
 
-	// BlobLifetimeRounds bounds how long peers can still fetch a broadcast
-	// blob, and so for how many rounds a snapshot can be offered. It does not
-	// bound staleness, the state transition does.
-	BlobLifetimeRounds uint64 `json:"blobLifetimeRounds" toml:"blobLifetimeRounds"`
-
 	// MaxDurationBlobObservation is the deadline the blob pump gives
-	// DataSource.Observe. Zero uses the OCR MaxDurationObservation, as v30 does.
+	// DataSource.Observe. Zero uses the OCR MaxDurationObservation, as v30
+	// does. OCR3.1 only uses MaxDurationObservation to log a warning, so set
+	// this to decouple the data source deadline from it.
 	MaxDurationBlobObservation Duration `json:"maxDurationBlobObservation" toml:"maxDurationBlobObservation"`
 
-	// MaxDurationBlobBroadcast is the deadline shared by every broadcast
-	// attempt of a blob pump cycle. Zero uses 5 * MaxDurationBlobObservation.
+	// MaxDurationBlobBroadcast is the deadline of a blob pump cycle's
+	// BroadcastBlob call. Zero uses 10s.
 	MaxDurationBlobBroadcast Duration `json:"maxDurationBlobBroadcast" toml:"maxDurationBlobBroadcast"`
-
-	// BlobInFlightWaitFactor divides MaxDurationObservation into how long Take
-	// waits for a cycle already in flight to park, so a larger factor waits
-	// less.
-	BlobInFlightWaitFactor uint64 `json:"blobInFlightWaitFactor" toml:"blobInFlightWaitFactor"`
 
 	// Plugin telemetry. Each is decided here for v31, independently of
 	// the node CaptureEATelemetry parameter, which keeps driving data source telemetry.
@@ -97,9 +87,6 @@ func (o V31Config) IsZero() bool {
 }
 
 func (o V31Config) Validate() (merr error) {
-	if _, err := v31.ResolveBlobLifetimeRounds(o.BlobLifetimeRounds); err != nil {
-		merr = errors.Join(merr, fmt.Errorf("llo: v31: %w", err))
-	}
 	if o.MaxDurationBlobObservation < 0 {
 		merr = errors.Join(merr, fmt.Errorf("llo: v31: MaxDurationBlobObservation must not be negative, got: %s", o.MaxDurationBlobObservation))
 	}

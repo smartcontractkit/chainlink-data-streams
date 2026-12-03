@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -343,31 +344,30 @@ func Test_Factory_NewReportingPlugin_maxDurationObservation(t *testing.T) {
 		require.EqualError(t, err, "NewReportingPlugin: MaxDurationObservation (0s) must be positive")
 	})
 
-	t.Run("derives the pump timeouts when positive", func(t *testing.T) {
+	t.Run("applies the pump timeout defaults", func(t *testing.T) {
 		cfg := base
 		cfg.MaxDurationObservation = time.Second
 		p, _, err := f.NewReportingPlugin(ctx, cfg, nil)
 		require.NoError(t, err)
 		pump := p.(*Plugin).pump
 		require.Equal(t, time.Second, pump.observationTimeout)
-		require.Equal(t, DefaultBlobBroadcastTimeoutMultiplier*time.Second, pump.broadcastTimeout)
-		require.Equal(t, time.Second/time.Duration(defaultBlobInFlightWaitFactor), pump.inFlightWait)
+		require.Equal(t, defaultBlobBroadcastTimeout, pump.broadcastTimeout)
 		require.NoError(t, p.Close())
 	})
 
-	t.Run("derives the broadcast timeout from the blob observation override", func(t *testing.T) {
+	t.Run("the broadcast timeout does not follow the blob observation override", func(t *testing.T) {
 		f := NewPluginFactory(PluginFactoryParams{
 			OnchainConfigCodec:         mockOnchainConfigCodec{},
 			Logger:                     logger.Test(t),
-			MaxDurationBlobObservation: 250 * time.Millisecond,
+			MaxDurationBlobObservation: 2 * time.Second,
 		})
 		cfg := base
 		cfg.MaxDurationObservation = time.Second
 		p, _, err := f.NewReportingPlugin(ctx, cfg, nil)
 		require.NoError(t, err)
 		pump := p.(*Plugin).pump
-		require.Equal(t, 250*time.Millisecond, pump.observationTimeout)
-		require.Equal(t, DefaultBlobBroadcastTimeoutMultiplier*250*time.Millisecond, pump.broadcastTimeout)
+		require.Equal(t, 2*time.Second, pump.observationTimeout)
+		require.Equal(t, defaultBlobBroadcastTimeout, pump.broadcastTimeout)
 		require.NoError(t, p.Close())
 	})
 
@@ -409,7 +409,6 @@ func Test_Factory_NewReportingPlugin(t *testing.T) {
 	require.Equal(t, 3, pl.minContributions())
 	require.NotNil(t, pl.ChannelCache)
 	require.NotNil(t, pl.pump)
-	require.Equal(t, uint64(DefaultBlobLifetimeRounds), pl.pump.blobLifetimeRounds)
 	require.NoError(t, pl.Close())
 }
 
@@ -685,6 +684,66 @@ func Test_StateTransition_Retirement(t *testing.T) {
 	require.Len(t, reports, 1)
 	require.Equal(t, llotypes.ReportFormatRetirement, reports[0].ReportWithInfo.Info.ReportFormat)
 	require.Equal(t, protocol.LifeCycleStageRetired, reports[0].ReportWithInfo.Info.LifeCycleStage)
+}
+
+// Test_StateTransition_RetiredRoundsAreFrozen pins that rounds after the one
+// that retires observe nothing, leave the KV state untouched, ignore their
+// observations, and emit the same retirement report as the retiring round,
+// including on a node that restarted with an empty channel cache.
+func Test_StateTransition_RetiredRoundsAreFrozen(t *testing.T) {
+	ctx := tests.Context(t)
+	p := testPlugin(t)
+	p.RetirementReportCodec = protocol.StandardRetirementReportCodec{}
+	kv := newMemKV()
+
+	_, err := p.StateTransition(ctx, 1, ocrtypes.AttributedQuery{}, []ocrtypes.AttributedObservation{ao(0, nil), ao(1, nil), ao(2, nil)}, kv, testBlobs)
+	require.NoError(t, err)
+	_, err = p.StateTransition(ctx, 2, ocrtypes.AttributedQuery{}, addChannelRound(t, 1000, 1, jsonChannel()), kv, testBlobs)
+	require.NoError(t, err)
+
+	retireObs := Observation{ObservationTimestampNanoseconds: 2000, ShouldRetire: true}
+	retireAOs := make([]ocrtypes.AttributedObservation, 0, 4)
+	for i := 0; i < 4; i++ {
+		retireAOs = append(retireAOs, ao(i, mustEncodeObs(t, retireObs)))
+	}
+	prec, err := p.StateTransition(ctx, 3, ocrtypes.AttributedQuery{}, retireAOs, kv, testBlobs)
+	require.NoError(t, err)
+	reports, err := p.Reports(ctx, 3, prec)
+	require.NoError(t, err)
+	require.Len(t, reports, 1)
+	retirementReport := reports[0].ReportWithInfo.Report
+	require.Contains(t, kvHotState(t, kv).validAfterNanoseconds, llotypes.ChannelID(1), "the retiring round settles the channel's watermark")
+
+	frozen := maps.Clone(kv.m)
+	restarted := testPlugin(t)
+	restarted.RetirementReportCodec = protocol.StandardRetirementReportCodec{}
+
+	for seqNr, plugin := range map[uint64]*Plugin{4: p, 5: restarted} {
+		// A retired oracle observes nothing, and accepts any observation.
+		obs, err := plugin.Observation(ctx, seqNr, ocrtypes.AttributedQuery{}, kv, nil)
+		require.NoError(t, err)
+		require.Empty(t, obs)
+		for _, raw := range [][]byte{nil, {0xff, 0x00}} {
+			require.NoError(t, plugin.ValidateObservation(ctx, seqNr, ocrtypes.AttributedQuery{}, ao(0, raw), kv, testBlobs))
+		}
+
+		// Empty observations, and a channel vote with a later timestamp from
+		// an oracle on an older build, must both change nothing.
+		empty := []ocrtypes.AttributedObservation{ao(0, nil), ao(1, nil), ao(2, nil)}
+		_, err = plugin.StateTransition(ctx, seqNr, ocrtypes.AttributedQuery{}, empty, kv, testBlobs)
+		require.NoError(t, err)
+		require.Equal(t, frozen, kv.m, "a retired round writes nothing")
+		prec, err := plugin.StateTransition(ctx, seqNr, ocrtypes.AttributedQuery{}, addChannelRound(t, 1000*seqNr, 2, jsonChannel()), kv, testBlobs)
+		require.NoError(t, err)
+		require.Equal(t, frozen, kv.m, "a retired round writes nothing")
+
+		reports, err := plugin.Reports(ctx, seqNr, prec)
+		require.NoError(t, err)
+		require.Len(t, reports, 1)
+		require.Equal(t, llotypes.ReportFormatRetirement, reports[0].ReportWithInfo.Info.ReportFormat)
+		require.Equal(t, protocol.LifeCycleStageRetired, reports[0].ReportWithInfo.Info.LifeCycleStage)
+		require.Equal(t, retirementReport, reports[0].ReportWithInfo.Report)
+	}
 }
 
 // Test_StateTransition_RetirementThreshold pins retirement at f+1 votes out of

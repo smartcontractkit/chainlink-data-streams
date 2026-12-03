@@ -77,6 +77,14 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 		return p.encodePrecursor(precursor{LifeCycleStage: stage})
 	}
 
+	stage, err := readLifecycle(kvRW)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load KV state: %w", err)
+	}
+	if stage == protocol.LifeCycleStageRetired {
+		return p.retiredStateTransition(kvRW)
+	}
+
 	prev, err := loadKVState(kvRW, p.ChannelCache, p.Logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load KV state: %w", err)
@@ -238,8 +246,8 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 	// next round. Runs over the effective set, which is what was observed. The
 	// agreed value of every pair history requires is recorded as it is computed.
 	//
-	// Stale contributions are left out first, per stream, from replicated data
-	// only. See freshness.go.
+	// Stale and lagging contributions are left out first, per stream, from
+	// replicated data only. See freshness.go.
 	streamValues, freshness := selectFreshContributions(tally.streamObservations, seqNr, out.ObservationTimestampNanoseconds,
 		agreedTimestamps, roundIntervalEstimate(agreedTimestamps, p.MinRoundInterval), p.minContributions())
 	if freshness.any() && p.Config.VerboseLogging {
@@ -247,7 +255,7 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 			"streamsFiltered", freshness.streamsFiltered, "streamsFallenBack", freshness.streamsFallenBack,
 			"contributionsStale", freshness.contributionsStale, "staleByRounds", freshness.staleByRounds,
 			"staleByTime", freshness.staleByTime, "staleBeforeWindow", freshness.staleBeforeWindow,
-			"maxStreamValueAge", freshness.maxStreamValueAge, "roundInterval", freshness.roundInterval)
+			"contributionsLagging", freshness.contributionsLagging, "maxStreamValueAge", freshness.maxStreamValueAge, "roundInterval", freshness.roundInterval)
 	}
 	carryForward := map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue{}
 	if err := p.aggregate(prev.carryForward, carryForward, effective, streamValues, out.StreamAggregates,
@@ -295,6 +303,26 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 	// After telemetry, which reports every aggregate.
 	out.StreamAggregates = out.reportedAggregates(prev.opts)
 	return p.encodePrecursor(out)
+}
+
+// retiredStateTransition is the round of an instance that retired in an earlier
+// round. Its state is final: the lifecycle never leaves retired, channel votes
+// are ignored, no channel is reportable and so no watermark moves. Running the
+// full transition would rewrite the same state every round. Instead it writes
+// nothing, ignores the observations and returns a precursor that carries only
+// what Reports needs for the retirement report.
+//
+// The round that retires runs the full transition, which settles any channel
+// change agreed before it. Every later round reads the same watermarks.
+func (p *Plugin) retiredStateTransition(r ocr3_1types.KeyValueStateReader) (ocr3_1types.ReportsPlusPrecursor, error) {
+	validAfter, err := readValidAfter(r)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load KV state: %w", err)
+	}
+	return p.encodePrecursor(precursor{
+		LifeCycleStage:        protocol.LifeCycleStageRetired,
+		ValidAfterNanoseconds: validAfter,
+	})
 }
 
 // encodePrecursor encodes the round's precursor and records its sizes.
