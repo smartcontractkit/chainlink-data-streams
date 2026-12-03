@@ -232,6 +232,56 @@ func Test_selectFreshContributions(t *testing.T) {
 		require.Equal(t, 0, stats.streamsFallenBack)
 	})
 
+	t.Run("lagging behind the pivot is left out when enough are fresh", func(t *testing.T) {
+		// The pivot is the third freshest, round 19. Round 17 is within the age
+		// limit but more than lagSlackRounds behind it.
+		in := map[llotypes.StreamID][]streamContribution{1: {contribution(7, 17), contribution(1, 20), contribution(3, 19), contribution(2, 20)}}
+		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
+		require.Equal(t, []int64{1, 3, 2}, values(out[1]), "input order is kept")
+		require.Equal(t, 1, stats.contributionsLagging)
+		require.Equal(t, 0, stats.contributionsStale, "lagging is not stale")
+		require.Equal(t, 0, stats.streamsFiltered)
+		require.True(t, stats.any())
+	})
+
+	t.Run("within the slack of the pivot is kept", func(t *testing.T) {
+		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), contribution(4, 20-lagSlackRounds)}}
+		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
+		require.Equal(t, []int64{1, 2, 3, 4}, values(out[1]))
+		require.False(t, stats.any())
+	})
+
+	t.Run("a slow DON leaves nothing out", func(t *testing.T) {
+		// Every node lags, so the pivot is old too.
+		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 16), contribution(2, 16), contribution(3, 15), contribution(4, 15)}}
+		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
+		require.Equal(t, []int64{1, 2, 3, 4}, values(out[1]))
+		require.False(t, stats.any())
+	})
+
+	t.Run("nothing is left out at min contributions", func(t *testing.T) {
+		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20-MaxStreamValueAgeRounds)}}
+		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
+		require.Equal(t, []int64{1, 2, 3}, values(out[1]))
+		require.False(t, stats.any())
+	})
+
+	t.Run("lagging by time across a stall", func(t *testing.T) {
+		// Round 20 committed 5s after round 19: within the age limit, but more
+		// than one round interval behind the pivot, though only one round.
+		stalled := roundTs + 4*sec
+		stalledWindow := append(append([]uint64(nil), window[:len(window)-1]...), stalled)
+		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), contribution(9, 19)}}
+		out, stats := selectFreshContributions(in, seqNr, stalled, stalledWindow, interval, 3)
+		require.Equal(t, []int64{1, 2, 3}, values(out[1]))
+		require.Equal(t, 1, stats.contributionsLagging)
+		require.Equal(t, 0, stats.staleByTime)
+
+		out, stats = selectFreshContributions(in, seqNr, stalled, stalledWindow, 0, 3)
+		require.Equal(t, []int64{1, 2, 3, 9}, values(out[1]), "no time slack while the interval is unknown")
+		require.False(t, stats.any())
+	})
+
 	t.Run("per stream", func(t *testing.T) {
 		in := map[llotypes.StreamID][]streamContribution{
 			1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), contribution(9, 1)},

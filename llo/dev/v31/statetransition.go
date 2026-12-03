@@ -246,8 +246,8 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 	// next round. Runs over the effective set, which is what was observed. The
 	// agreed value of every pair history requires is recorded as it is computed.
 	//
-	// Stale contributions are left out first, per stream, from replicated data
-	// only. See freshness.go.
+	// Stale and lagging contributions are left out first, per stream, from
+	// replicated data only. See freshness.go.
 	streamValues, freshness := selectFreshContributions(tally.streamObservations, seqNr, out.ObservationTimestampNanoseconds,
 		agreedTimestamps, roundIntervalEstimate(agreedTimestamps, p.MinRoundInterval), p.minContributions())
 	if freshness.any() && p.Config.VerboseLogging {
@@ -255,7 +255,7 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 			"streamsFiltered", freshness.streamsFiltered, "streamsFallenBack", freshness.streamsFallenBack,
 			"contributionsStale", freshness.contributionsStale, "staleByRounds", freshness.staleByRounds,
 			"staleByTime", freshness.staleByTime, "staleBeforeWindow", freshness.staleBeforeWindow,
-			"maxStreamValueAge", freshness.maxStreamValueAge, "roundInterval", freshness.roundInterval)
+			"contributionsLagging", freshness.contributionsLagging, "maxStreamValueAge", freshness.maxStreamValueAge, "roundInterval", freshness.roundInterval)
 	}
 	carryForward := map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue{}
 	if err := p.aggregate(prev.carryForward, carryForward, effective, streamValues, out.StreamAggregates,

@@ -51,6 +51,15 @@ import (
 // pre-stall values under the post-stall timestamp. The stream has no aggregate
 // that round instead, as it had when the pump withheld the snapshot.
 //
+// Within that limit, a stream aggregates only the contributions close to its
+// freshest ones. Let pivot be the minContributions-th freshest contribution.
+// A contribution more than lagSlackRounds rounds or one round interval older
+// than the pivot is lagging and left out. The limit follows the DON's actual
+// cadence and cycle length: when every node is fast, a snapshot reused by a
+// slow node does not pull the aggregate back, and when every node is slow the
+// pivot is old too and nothing is left out. A stream whose within limit
+// contributions cannot reach minContributions keeps them all.
+//
 // A per stream fallback keeps liveness only where the age is unknown: when the
 // fresh contributions cannot reach minContributions, the freshest ones whose
 // cycle started before the agreed timestamp window are aggregated too, only as
@@ -72,6 +81,10 @@ const (
 	// its blob expires then (see isWithinReuseHorizon). The pump offers
 	// everything the round limit accepts, and the time limit decides the rest.
 	MaxStreamValueAgeRounds = 6
+	// lagSlackRounds is how many rounds older than a stream's pivot
+	// contribution a contribution may be and still aggregate. The time slack is
+	// one round interval.
+	lagSlackRounds = 1
 	// agreedTimestampWindow is how many recent agreed timestamps the hot state
 	// keeps. It must cover every cycleStartSeqNr a fresh contribution may carry.
 	agreedTimestampWindow = MaxStreamValueAgeRounds + 1
@@ -101,12 +114,15 @@ type freshnessStats struct {
 	staleByRounds     int
 	staleByTime       int
 	staleBeforeWindow int
-	maxStreamValueAge time.Duration
-	roundInterval     time.Duration
+	// contributionsLagging is how many contributions within the age limit were
+	// left out for lagging behind their pivot. They are not counted as stale.
+	contributionsLagging int
+	maxStreamValueAge    time.Duration
+	roundInterval        time.Duration
 }
 
 func (s freshnessStats) any() bool {
-	return s.streamsFiltered > 0 || s.streamsFallenBack > 0 || s.contributionsStale > 0
+	return s.streamsFiltered > 0 || s.streamsFallenBack > 0 || s.contributionsStale > 0 || s.contributionsLagging > 0
 }
 
 // appendAgreedTimestamp returns the window for a round whose agreed timestamp
@@ -152,11 +168,11 @@ func roundIntervalEstimate(window []uint64, configured time.Duration) time.Durat
 
 // selectFreshContributions decides, per stream, which contributions this round
 // aggregates. A contribution is fresh when its round age and its time age are
-// both within bound. A roundInterval of zero disables the time bound. See the
-// package comment above. The fresh set is used when it reaches
-// minContributions, otherwise the freshest contributions of unknown age are
-// re-admitted, only as many as it takes to reach it. Values keep their input
-// order, so the result does not depend on how the split went.
+// both within bound. A roundInterval of zero disables the time bound and the
+// time slack. See the package comment above. When the fresh set reaches
+// minContributions, the contributions lagging behind the pivot are left out.
+// Otherwise the freshest contributions within the age limit are re-admitted,
+// only as many as it takes to reach it.
 //
 // Every input is replicated: seqNr, the agreed timestamps, the configured
 // interval from the shared OCR config, and a cycle start seqNr the sender can
@@ -180,7 +196,8 @@ func selectFreshContributions(
 		// unknown age. Stale by rounds or time never comes back.
 		keep := make([]bool, len(contributions))
 		spare := make([]int, 0, len(contributions))
-		fresh := 0
+		fresh := make([]int, 0, len(contributions))
+		freshTs := make([]uint64, len(contributions))
 		for i, c := range contributions {
 			// A cycle that started before the window has no known timestamp, but
 			// the oldest entry bounds it from above, so the age is at least
@@ -200,12 +217,14 @@ func selectFreshContributions(
 				spare = append(spare, i)
 			default:
 				keep[i] = true
-				fresh++
+				fresh = append(fresh, i)
+				freshTs[i] = cycleTs
 			}
 		}
-		stale := len(contributions) - fresh
+		stats.contributionsLagging += leaveOutLagging(contributions, fresh, freshTs, keep, roundInterval, minContributions)
+		stale := len(contributions) - len(fresh)
 		stats.contributionsStale += stale
-		missing := minContributions - fresh
+		missing := minContributions - len(fresh)
 		switch {
 		case stale == 0:
 		case missing > 0 && len(spare) > 0:
@@ -232,6 +251,33 @@ func selectFreshContributions(
 	return out, stats
 }
 
+// leaveOutLagging clears keep for the fresh contributions more than
+// lagSlackRounds rounds, or more than one roundInterval, older than the
+// minContributions-th freshest one, and returns how many it cleared. It leaves
+// everything in when fresh cannot reach minContributions. fresh lists indexes
+// into contributions and is reordered, freshest first. ts holds the agreed
+// timestamp of each fresh contribution's cycle start round.
+func leaveOutLagging(contributions []streamContribution, fresh []int, ts []uint64, keep []bool, roundInterval time.Duration, minContributions int) int {
+	if minContributions <= 0 || len(fresh) <= minContributions {
+		return 0
+	}
+	slices.SortStableFunc(fresh, func(x, y int) int {
+		return cmp.Compare(contributions[y].cycleStartSeqNr, contributions[x].cycleStartSeqNr)
+	})
+	pivot := fresh[minContributions-1]
+	slack := uint64(roundInterval) //nolint:gosec // G115 positive duration
+	lagging := 0
+	for _, i := range fresh[minContributions:] {
+		byRounds := contributions[i].cycleStartSeqNr+lagSlackRounds < contributions[pivot].cycleStartSeqNr
+		byTime := slack > 0 && ts[i]+slack < ts[pivot]
+		if byRounds || byTime {
+			keep[i] = false
+			lagging++
+		}
+	}
+	return lagging
+}
+
 // Freshness metrics. Node-local observations with no effect on consensus. The
 // fallback counter is the signal that the bounds are too tight for a DON:
 // streams falling back every round aggregate stale values with no other trace.
@@ -248,6 +294,12 @@ var (
 		Name:      "fallback_streams_total",
 		Help:      "Streams that re-admitted contributions of unknown age because the fresh ones could not reach min contributions.",
 	}, []string{"donID"})
+	freshnessLaggingContributionsMetric = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "llo",
+		Subsystem: "freshness",
+		Name:      "lagging_contributions_total",
+		Help:      "Stream value contributions within the age limit left out for lagging behind the freshest ones of their stream.",
+	}, []string{"donID"})
 	freshnessRoundIntervalMetric = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: "llo",
 		Subsystem: "freshness",
@@ -259,8 +311,8 @@ var (
 // freshnessMetrics holds the label children for one DON, resolved once at
 // plugin construction so the state transition does no label lookup per round.
 type freshnessMetrics struct {
-	staleByRounds, staleByTime, staleBeforeWindow, fallbackStreams prometheus.Counter
-	roundInterval                                                  prometheus.Gauge
+	staleByRounds, staleByTime, staleBeforeWindow, fallbackStreams, lagging prometheus.Counter
+	roundInterval                                                           prometheus.Gauge
 }
 
 func newFreshnessMetrics(donID uint32) *freshnessMetrics {
@@ -270,6 +322,7 @@ func newFreshnessMetrics(donID uint32) *freshnessMetrics {
 		staleByTime:       freshnessStaleContributionsMetric.WithLabelValues(don, "time"),
 		staleBeforeWindow: freshnessStaleContributionsMetric.WithLabelValues(don, "window"),
 		fallbackStreams:   freshnessFallbackStreamsMetric.WithLabelValues(don),
+		lagging:           freshnessLaggingContributionsMetric.WithLabelValues(don),
 		roundInterval:     freshnessRoundIntervalMetric.WithLabelValues(don),
 	}
 }
@@ -291,6 +344,9 @@ func (m *freshnessMetrics) record(s freshnessStats) {
 	}
 	if s.streamsFallenBack > 0 {
 		m.fallbackStreams.Add(float64(s.streamsFallenBack))
+	}
+	if s.contributionsLagging > 0 {
+		m.lagging.Add(float64(s.contributionsLagging))
 	}
 	m.roundInterval.Set(s.roundInterval.Seconds())
 }

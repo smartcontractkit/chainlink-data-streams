@@ -130,8 +130,10 @@
 // The blob carries the seqNr its cycle started in (LLOBlobPayloadProto), the
 // hot state carries the agreed timestamps of the last few rounds, and each
 // contribution is held to a round age and a time age derived from those
-// (freshness.go). A stream whose fresh contributions cannot reach the
-// contribution floor has no aggregate that round. Contributions past either
+// (freshness.go). Within that limit, a stream leaves out the contributions
+// more than a round older than its freshest ones, as long as the rest reach
+// the contribution floor. A stream whose fresh contributions cannot reach the
+// floor has no aggregate that round. Contributions past either
 // bound are never re-admitted. Only the freshest contributions of unknown age,
 // from before the timestamp window fills, are, as many as it takes to reach the
 // floor. The fallback is counted (llo_freshness metrics).
