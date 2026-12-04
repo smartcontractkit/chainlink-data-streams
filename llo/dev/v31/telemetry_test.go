@@ -371,6 +371,7 @@ func Test_AttributedObservationTelemetry_Split(t *testing.T) {
 	obs := Observation{
 		ObservationTimestampNanoseconds: 1234,
 		CycleStartSeqNr:                 8,
+		ObservedTimestampNanoseconds:    1111,
 		RemoveChannelIDs:                map[llotypes.ChannelID]struct{}{5: {}, 2: {}},
 		UpdateChannelDefinitions:        llotypes.ChannelDefinitions{1: {ReportFormat: llotypes.ReportFormatJSON, Streams: []llotypes.Stream{{StreamID: 1, Aggregator: llotypes.AggregatorMedian}}}},
 		StreamValues:                    protocol.StreamValues{},
@@ -413,6 +414,7 @@ func Test_AttributedObservationTelemetry_Split(t *testing.T) {
 		requireParts(t, msgs)
 		require.EqualValues(t, 8, msgs[0].CycleStartSeqNr)
 		require.EqualValues(t, 4321, msgs[0].AgreedCycleStartTimestampNanoseconds)
+		require.EqualValues(t, 1111, msgs[0].ObservedTimestampNanoseconds)
 	})
 
 	t.Run("split under the budget", func(t *testing.T) {

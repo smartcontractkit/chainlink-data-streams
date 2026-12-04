@@ -56,6 +56,7 @@ func Test_blobPump_TakeKicksNextCycle(t *testing.T) {
 	bc := newFakeBroadcaster()
 	p := testPump(t, ds, bc)
 
+	before := uint64(time.Now().UnixNano()) //nolint:gosec // G115 positive since 1970
 	p.SetInput(pumpInputFor(2))
 	snap, reason := p.Take(2)
 	require.Nil(t, snap)
@@ -65,15 +66,15 @@ func Test_blobPump_TakeKicksNextCycle(t *testing.T) {
 
 	p.SetInput(pumpInputFor(3))
 	snap, reason = p.Take(3)
+	after := uint64(time.Now().UnixNano()) //nolint:gosec // G115 positive since 1970
 	require.NotNil(t, snap, "reason: %s", reason)
 	require.Equal(t, uint64(2), snap.cycleStartSeqNr)
 	require.NotEmpty(t, snap.blobHandleBytes)
 	require.Equal(t, uint64(1), p.Misses())
 
 	// The blob was hinted to expire at the end of the reuse horizon. Assert on the first
-	// broadcast: later cycles re-broadcast an identical payload, which is
-	// content-addressed to the same handle, so only the ordered hint log
-	// distinguishes them.
+	// broadcast, the one the snapshot came from. Later cycles may have
+	// broadcast since.
 	hints := bc.Hints()
 	require.NotEmpty(t, hints)
 	require.Equal(t, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 2 + MaxStreamValueAgeRounds}, hints[0])
@@ -84,6 +85,15 @@ func Test_blobPump_TakeKicksNextCycle(t *testing.T) {
 	payload, err := bc.FetchBlob(tests.Context(t), handle)
 	require.NoError(t, err)
 	require.NotEmpty(t, payload)
+
+	// The payload carries the cycle start and the time Observe returned.
+	raw, err := decodeBlobPayload(payload, maxDecompressedBlobPayloadBytes)
+	require.NoError(t, err)
+	chunk := &protocol.LLOBlobPayloadProto{}
+	require.NoError(t, proto.Unmarshal(raw, chunk))
+	require.EqualValues(t, 2, chunk.CycleStartSeqNr)
+	require.GreaterOrEqual(t, chunk.ObservedTimestampNanoseconds, before)
+	require.LessOrEqual(t, chunk.ObservedTimestampNanoseconds, after)
 
 	// Taking a snapshot also kicks, so the pump keeps running.
 	require.Eventually(t, func() bool { return p.Cycles() >= 2 }, tests.WaitTimeout(t), 10*time.Millisecond)
@@ -118,7 +128,7 @@ func Test_dropUnobservable(t *testing.T) {
 	assert.Nil(t, sv[3])
 
 	// What is left decodes on the receiving side.
-	payload, err := marshalStreamValues(sv, 1)
+	payload, err := marshalStreamValues(sv, 1, 0)
 	require.NoError(t, err)
 	raw, err := decodeBlobPayload(payload, maxDecompressedBlobPayloadBytes)
 	require.NoError(t, err)

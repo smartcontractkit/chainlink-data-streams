@@ -17,6 +17,17 @@ import (
 
 func Test_Freshness_Constants(t *testing.T) {
 	require.Greater(t, agreedTimestampWindow, MaxStreamValueAgeRounds, "every fresh cycle start must resolve in the window")
+	require.GreaterOrEqual(t, MaxStreamValueAgeRounds, 3,
+		"the interval estimate is the median of MaxStreamValueAgeRounds gaps, and fewer than three let one stall gap set it")
+	require.GreaterOrEqual(t, MaxStreamValueAgeIntervals, 2,
+		"values are read, broadcast and referenced a round later, so a smaller time limit leaves every stream stale, and zero disables it")
+
+	// A blob counts against its sender's budget from its offer until libocr
+	// reaps it, MaxStreamValueAgeRounds rounds plus up to about two seconds,
+	// at one blob per round. See perOracleUnexpiredBlobCount.
+	const fastestRound, reapLag = 50 * time.Millisecond, 2 * time.Second
+	liveBlobs := MaxStreamValueAgeRounds + int(reapLag/fastestRound)
+	require.LessOrEqual(t, liveBlobs, perOracleUnexpiredBlobCount, "the blob budget must cover the reuse horizon plus the reap lag")
 }
 
 func Test_appendAgreedTimestamp(t *testing.T) {
@@ -81,6 +92,18 @@ func Test_roundIntervalEstimate(t *testing.T) {
 	})
 }
 
+func Test_readTimestamp(t *testing.T) {
+	const cycleTs, roundTs = uint64(10_000), uint64(15_000)
+	const interval = 1000 * time.Nanosecond
+	require.Equal(t, cycleTs, readTimestamp(0, cycleTs, roundTs, interval), "no read time uses the cycle's agreed timestamp")
+	require.Equal(t, uint64(12_000), readTimestamp(12_000, cycleTs, roundTs, interval), "within range")
+	require.Equal(t, uint64(9_500), readTimestamp(9_500, cycleTs, roundTs, interval), "up to one interval early absorbs skew")
+	require.Equal(t, uint64(9_000), readTimestamp(1, cycleTs, roundTs, interval), "far before the cycle is clamped up")
+	require.Equal(t, roundTs, readTimestamp(99_999, cycleTs, roundTs, interval), "after this round is clamped down")
+	require.Equal(t, cycleTs, readTimestamp(1, cycleTs, roundTs, 0), "no skew allowance while the interval is unknown")
+	require.Equal(t, uint64(1), readTimestamp(1, 500, roundTs, interval), "the lower clamp does not underflow")
+}
+
 func Test_selectFreshContributions(t *testing.T) {
 	val := func(i int64) protocol.StreamValue { return protocol.ToDecimal(decimal.NewFromInt(i)) }
 	contribution := func(i int64, cycleStart uint64) streamContribution {
@@ -117,7 +140,6 @@ func Test_selectFreshContributions(t *testing.T) {
 		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
 		require.Equal(t, []int64{1, 2, 3}, values(out[1]))
 		require.Equal(t, 1, stats.streamsFiltered)
-		require.Equal(t, 0, stats.streamsFallenBack)
 		require.Equal(t, 1, stats.contributionsStale)
 		require.Equal(t, 1, stats.staleByRounds)
 	})
@@ -126,7 +148,7 @@ func Test_selectFreshContributions(t *testing.T) {
 		// The cycle's round is in the window and recent in rounds, but this
 		// round's agreed timestamp jumped far ahead of it: a stall. The window
 		// ends with this round's timestamp.
-		stalled := roundTs + uint64(MaxStreamValueAgeRounds)*sec + 1
+		stalled := roundTs + uint64(MaxStreamValueAgeIntervals)*sec + 1
 		stalledWindow := append(append([]uint64(nil), window[:len(window)-1]...), stalled)
 		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), contribution(9, 19)}}
 		out, stats := selectFreshContributions(in, seqNr, stalled, stalledWindow, interval, 3)
@@ -135,7 +157,7 @@ func Test_selectFreshContributions(t *testing.T) {
 	})
 
 	t.Run("no time bound while the interval is unknown", func(t *testing.T) {
-		stalled := roundTs + uint64(MaxStreamValueAgeRounds)*sec + 1
+		stalled := roundTs + uint64(MaxStreamValueAgeIntervals)*sec + 1
 		stalledWindow := append(append([]uint64(nil), window[:len(window)-1]...), stalled)
 		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), contribution(9, 19)}}
 		_, stats := selectFreshContributions(in, seqNr, stalled, stalledWindow, 0, 3)
@@ -143,18 +165,18 @@ func Test_selectFreshContributions(t *testing.T) {
 	})
 
 	t.Run("exactly at the bound is fresh", func(t *testing.T) {
-		atBound := roundTs + uint64(MaxStreamValueAgeRounds)*sec
+		atBound := roundTs + uint64(MaxStreamValueAgeIntervals)*sec
 		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), contribution(9, 20)}}
 		_, stats := selectFreshContributions(in, seqNr, atBound, window, interval, 3)
 		require.False(t, stats.any())
 	})
 
-	t.Run("before the window", func(t *testing.T) {
+	t.Run("before the window is stale by rounds", func(t *testing.T) {
 		short := window[len(window)-2:] // rounds 19 and 20 only
 		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), contribution(9, 18)}}
 		out, stats := selectFreshContributions(in, seqNr, roundTs, short, interval, 3)
 		require.Equal(t, []int64{1, 2, 3}, values(out[1]))
-		require.Equal(t, 1, stats.staleBeforeWindow)
+		require.Equal(t, 1, stats.staleByRounds)
 	})
 
 	t.Run("future cycle start is stale", func(t *testing.T) {
@@ -169,7 +191,6 @@ func Test_selectFreshContributions(t *testing.T) {
 		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
 		require.Equal(t, []int64{1, 2}, values(out[1]))
 		require.Equal(t, 1, stats.streamsFiltered)
-		require.Equal(t, 0, stats.streamsFallenBack)
 		require.Equal(t, 1, stats.staleByRounds)
 	})
 
@@ -179,62 +200,44 @@ func Test_selectFreshContributions(t *testing.T) {
 		require.Empty(t, out[1])
 		require.Equal(t, 3, stats.staleByRounds)
 		require.Equal(t, 1, stats.streamsFiltered)
-		require.Equal(t, 0, stats.streamsFallenBack)
 	})
 
-	t.Run("falls back to contributions of unknown age below min contributions", func(t *testing.T) {
+	t.Run("before the window is not re-admitted below min contributions", func(t *testing.T) {
 		short := window[len(window)-2:] // rounds 19 and 20 only
 		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(9, 18), contribution(2, 20), contribution(8, 1)}}
 		out, stats := selectFreshContributions(in, seqNr, roundTs, short, interval, 3)
-		require.Equal(t, []int64{1, 9, 2}, values(out[1]), "fresh and unknown age, in input order")
-		require.Equal(t, 0, stats.streamsFiltered)
-		require.Equal(t, 1, stats.streamsFallenBack)
+		require.Equal(t, []int64{1, 2}, values(out[1]))
+		require.Equal(t, 1, stats.streamsFiltered)
 		require.Equal(t, 2, stats.contributionsStale)
-		require.Equal(t, 1, stats.staleBeforeWindow)
-		require.Equal(t, 1, stats.staleByRounds)
-	})
-
-	t.Run("fallback takes the freshest of unknown age and no more", func(t *testing.T) {
-		short := window[len(window)-2:] // rounds 19 and 20 only
-		in := map[llotypes.StreamID][]streamContribution{1: {
-			contribution(1, 20), contribution(7, 16), contribution(8, 17), contribution(9, 18), contribution(6, 18),
-		}}
-		out, stats := selectFreshContributions(in, seqNr, roundTs, short, interval, 3)
-		require.Equal(t, []int64{1, 9, 6}, values(out[1]), "two missing: the freshest two, input order kept")
-		require.Equal(t, 1, stats.streamsFallenBack)
-		require.Equal(t, 0, stats.streamsFiltered)
-		require.Equal(t, 4, stats.contributionsStale)
+		require.Equal(t, 2, stats.staleByRounds)
 	})
 
 	t.Run("stale by time is never re-admitted", func(t *testing.T) {
 		// A stall: every contribution comes from before the timestamp jump.
-		stalled := roundTs + uint64(MaxStreamValueAgeRounds)*sec + 1
+		stalled := roundTs + uint64(MaxStreamValueAgeIntervals)*sec + 1
 		stalledWindow := append(append([]uint64(nil), window[:len(window)-1]...), stalled)
 		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 19), contribution(2, 19), contribution(3, 19), contribution(4, 18)}}
 		out, stats := selectFreshContributions(in, seqNr, stalled, stalledWindow, interval, 3)
-		require.Empty(t, out[1], "no fresh contribution and nothing to fall back to")
+		require.Empty(t, out[1], "no fresh contribution")
 		require.Equal(t, 1, stats.streamsFiltered)
-		require.Equal(t, 0, stats.streamsFallenBack)
 		require.Equal(t, 4, stats.staleByTime)
 	})
 
-	t.Run("stale by rounds and by time is never re-admitted", func(t *testing.T) {
+	t.Run("stale by rounds and by time counts as stale by rounds", func(t *testing.T) {
 		// This round's timestamp jumped, as in a stall, and every contribution
-		// comes from a cycle that started before the window, so its own
-		// timestamp is unknown. The oldest window entry still proves it is too
-		// old.
-		stalled := roundTs + uint64(MaxStreamValueAgeRounds)*sec + 1
+		// comes from a cycle that started before the window.
+		stalled := roundTs + uint64(MaxStreamValueAgeIntervals)*sec + 1
 		stalledWindow := append(append([]uint64(nil), window[:len(window)-1]...), stalled)
 		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 1), contribution(2, 1), contribution(3, 2), contribution(4, 20-MaxStreamValueAgeRounds-1)}}
 		out, stats := selectFreshContributions(in, seqNr, stalled, stalledWindow, interval, 3)
 		require.Empty(t, out[1])
-		require.Equal(t, 4, stats.staleByTime)
-		require.Equal(t, 0, stats.streamsFallenBack)
+		require.Equal(t, 4, stats.staleByRounds)
+		require.Zero(t, stats.staleByTime)
 	})
 
 	t.Run("lagging behind the pivot is left out when enough are fresh", func(t *testing.T) {
 		// The pivot is the third freshest, round 19. Round 17 is within the age
-		// limit but more than lagSlackRounds behind it.
+		// limit but read more than one round interval before it.
 		in := map[llotypes.StreamID][]streamContribution{1: {contribution(7, 17), contribution(1, 20), contribution(3, 19), contribution(2, 20)}}
 		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
 		require.Equal(t, []int64{1, 3, 2}, values(out[1]), "input order is kept")
@@ -244,8 +247,8 @@ func Test_selectFreshContributions(t *testing.T) {
 		require.True(t, stats.any())
 	})
 
-	t.Run("within the slack of the pivot is kept", func(t *testing.T) {
-		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), contribution(4, 20-lagSlackRounds)}}
+	t.Run("within one round interval of the pivot is kept", func(t *testing.T) {
+		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), contribution(4, 19)}}
 		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
 		require.Equal(t, []int64{1, 2, 3, 4}, values(out[1]))
 		require.False(t, stats.any())
@@ -278,7 +281,42 @@ func Test_selectFreshContributions(t *testing.T) {
 		require.Equal(t, 0, stats.staleByTime)
 
 		out, stats = selectFreshContributions(in, seqNr, stalled, stalledWindow, 0, 3)
-		require.Equal(t, []int64{1, 2, 3, 9}, values(out[1]), "no time slack while the interval is unknown")
+		require.Equal(t, []int64{1, 2, 3, 9}, values(out[1]), "nothing lags while the interval is unknown")
+		require.False(t, stats.any())
+	})
+
+	read := func(i int64, cycleStart, observed uint64) streamContribution {
+		c := contribution(i, cycleStart)
+		c.observedTimestampNanos = observed
+		return c
+	}
+
+	t.Run("a read after a stall is fresh", func(t *testing.T) {
+		// As in the stall above, but the cycle that started in round 19 read its
+		// values after the timestamp jump.
+		stalled := roundTs + uint64(MaxStreamValueAgeIntervals)*sec + 1
+		stalledWindow := append(append([]uint64(nil), window[:len(window)-1]...), stalled)
+		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), read(9, 19, stalled-sec)}}
+		out, stats := selectFreshContributions(in, seqNr, stalled, stalledWindow, interval, 3)
+		require.Equal(t, []int64{1, 2, 3, 9}, values(out[1]))
+		require.False(t, stats.any())
+	})
+
+	t.Run("lagging by read time within one cycle round", func(t *testing.T) {
+		in := map[llotypes.StreamID][]streamContribution{1: {
+			read(1, 18, roundTs-sec/2), read(2, 18, roundTs-sec/2), read(3, 18, roundTs-sec/2), read(9, 18, roundTs-2*sec),
+		}}
+		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
+		require.Equal(t, []int64{1, 2, 3}, values(out[1]))
+		require.Equal(t, 1, stats.contributionsLagging)
+	})
+
+	t.Run("a late read is not lagging", func(t *testing.T) {
+		// The cycle started in round 17, three round intervals before the pivot,
+		// but its values were read half a second ago.
+		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), read(9, 17, roundTs-sec/2)}}
+		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
+		require.Equal(t, []int64{1, 2, 3, 9}, values(out[1]))
 		require.False(t, stats.any())
 	})
 
@@ -293,7 +331,6 @@ func Test_selectFreshContributions(t *testing.T) {
 		require.Equal(t, []int64{1}, values(out[2]), "stale by rounds is never re-admitted")
 		require.Equal(t, []int64{1, 2}, values(out[3]))
 		require.Equal(t, 2, stats.streamsFiltered)
-		require.Equal(t, 0, stats.streamsFallenBack)
 		require.Equal(t, 3, stats.contributionsStale)
 	})
 }
@@ -305,8 +342,8 @@ func Test_fetchBlobsAndDecodeObservation_CycleStartSeqNr(t *testing.T) {
 	ctx := t.Context()
 	bc := newFakeBroadcaster()
 	sv := protocol.StreamValues{100: protocol.ToDecimal(decimal.NewFromInt(1))}
-	handleFor := func(cycleStart uint64) []byte {
-		payload, err := marshalStreamValues(sv, cycleStart)
+	handleForRead := func(cycleStart, observed uint64) []byte {
+		payload, err := marshalStreamValues(sv, cycleStart, observed)
 		require.NoError(t, err)
 		handle, err := bc.BroadcastBlob(ctx, payload, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 100})
 		require.NoError(t, err)
@@ -314,6 +351,26 @@ func Test_fetchBlobsAndDecodeObservation_CycleStartSeqNr(t *testing.T) {
 		require.NoError(t, err)
 		return handleBytes
 	}
+	handleFor := func(cycleStart uint64) []byte { return handleForRead(cycleStart, 0) }
+
+	t.Run("round trip carries the read time", func(t *testing.T) {
+		enc, err := encodeObservation(Observation{ObservationTimestampNanoseconds: 1}, [][]byte{handleForRead(7, 4242)})
+		require.NoError(t, err)
+		memo := newBlobPayloadCache().round(9)
+		for range 2 { // a miss, then a memo hit
+			decoded, err := fetchBlobsAndDecodeObservation(ctx, enc, bc, memo)
+			require.NoError(t, err)
+			require.EqualValues(t, 7, decoded.CycleStartSeqNr)
+			require.EqualValues(t, 4242, decoded.ObservedTimestampNanoseconds)
+		}
+	})
+
+	t.Run("handles from different reads", func(t *testing.T) {
+		enc, err := encodeObservation(Observation{ObservationTimestampNanoseconds: 1}, [][]byte{handleForRead(7, 1), handleForRead(7, 2)})
+		require.NoError(t, err)
+		_, err = fetchBlobsAndDecodeObservation(ctx, enc, bc, nil)
+		require.ErrorContains(t, err, "blobs from different reads")
+	})
 
 	t.Run("round trip", func(t *testing.T) {
 		enc, err := encodeObservation(Observation{ObservationTimestampNanoseconds: 1}, [][]byte{handleFor(7)})
@@ -362,8 +419,8 @@ func Test_fetchBlobsAndDecodeObservation_CycleStartSeqNr(t *testing.T) {
 }
 
 // Test_StateTransition_Freshness drives the rule through whole rounds: a
-// lagging oracle's values are left out while enough fresh ones remain, every
-// contribution is aggregated when they do not, and a stall rejects the values
+// lagging oracle's values are left out while enough fresh ones remain, the
+// stream has no aggregate when they do not, and a stall rejects the values
 // gathered before it for one round.
 func Test_StateTransition_Freshness(t *testing.T) {
 	ctx := t.Context()
@@ -405,13 +462,17 @@ func Test_StateTransition_Freshness(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 12, median(t, prec))
 
-	// Round 5: only two fresh contributions, below the floor of three, so
-	// every contribution is aggregated: the median of {10, 14, 1000} is 14.
+	// Round 5: only two fresh contributions, below the floor of three. The one
+	// from before the window is not re-admitted, so the stream has no
+	// aggregate.
 	prec, err = p.StateTransition(ctx, 5, ocrtypes.AttributedQuery{}, []ocrtypes.AttributedObservation{
 		obs(0, 5*sec, 10, 5), obs(1, 5*sec, 14, 5), obs(3, 5*sec, 1000, 1),
 	}, kv, testBlobs)
 	require.NoError(t, err)
-	require.EqualValues(t, 14, median(t, prec))
+	prec5, err := decodePrecursor(prec)
+	require.NoError(t, err)
+	_, aggregated := prec5.StreamAggregates[100][llotypes.AggregatorMedian]
+	require.False(t, aggregated, "below the floor without a fallback")
 
 	// Round 6 after a stall: the agreed timestamp jumps a minute, and every
 	// contribution comes from a cycle started in round 5, before the stall.
@@ -423,7 +484,7 @@ func Test_StateTransition_Freshness(t *testing.T) {
 	require.NoError(t, err)
 	prec6, err := decodePrecursor(prec)
 	require.NoError(t, err)
-	_, aggregated := prec6.StreamAggregates[100][llotypes.AggregatorMedian]
+	_, aggregated = prec6.StreamAggregates[100][llotypes.AggregatorMedian]
 	require.False(t, aggregated, "pre-stall values must not be reported under the post-stall timestamp")
 
 	// Round 7: cycles started after the stall are fresh again, and the one

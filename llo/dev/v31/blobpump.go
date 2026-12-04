@@ -449,6 +449,9 @@ func (p *blobPump) observeStreamValuesAndBroadcastBlob(ctx context.Context, in p
 	if err := p.observe(ctx, sv, opts); err != nil {
 		return nil, fmt.Errorf("DataSource.Observe error: %w", err)
 	}
+	// Stamped once Observe returns, the latest the values can have been read.
+	// Peers clamp it against their agreed timestamps.
+	readAt := uint64(time.Now().UnixNano()) //nolint:gosec // G115 positive since 1970
 	// Broadcast only the requested streams. Peers reject an observation over
 	// MaxObservationStreamValuesLength, so unrequested keys from the
 	// DataSource could void this node's whole contribution.
@@ -468,7 +471,7 @@ func (p *blobPump) observeStreamValuesAndBroadcastBlob(ctx context.Context, in p
 		}
 	}
 
-	payload, err := marshalStreamValues(sv, in.seqNr)
+	payload, err := marshalStreamValues(sv, in.seqNr, readAt)
 	if err != nil {
 		return nil, err
 	}
@@ -552,11 +555,11 @@ func dropUnobservable(sv protocol.StreamValues, lggr logger.Logger, seqNr uint64
 	}
 }
 
-// marshalStreamValues serializes stream values and the seqNr the cycle that
-// gathered them started in into the blob payload proto, framed by
-// encodeBlobPayload (which compresses it when that shrinks the payload).
-// Returns nil when nothing was observed.
-func marshalStreamValues(sv protocol.StreamValues, cycleStartSeqNr uint64) ([]byte, error) {
+// marshalStreamValues serializes stream values, the seqNr the cycle that
+// gathered them started in and the time Observe returned them into the blob
+// payload proto, framed by encodeBlobPayload (which compresses it when that
+// shrinks the payload). Returns nil when nothing was observed.
+func marshalStreamValues(sv protocol.StreamValues, cycleStartSeqNr, observedTimestampNanos uint64) ([]byte, error) {
 	pb, err := streamValuesToProto(sv)
 	if err != nil {
 		return nil, err
@@ -565,7 +568,11 @@ func marshalStreamValues(sv protocol.StreamValues, cycleStartSeqNr uint64) ([]by
 		return nil, nil
 	}
 
-	raw, err := deterministicMarshal.Marshal(&protocol.LLOBlobPayloadProto{CycleStartSeqNr: cycleStartSeqNr, StreamValues: pb})
+	raw, err := deterministicMarshal.Marshal(&protocol.LLOBlobPayloadProto{
+		CycleStartSeqNr:              cycleStartSeqNr,
+		StreamValues:                 pb,
+		ObservedTimestampNanoseconds: observedTimestampNanos,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal stream values: %w", err)
 	}

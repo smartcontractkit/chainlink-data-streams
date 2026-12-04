@@ -25,26 +25,28 @@ import (
 // no trace in consensus. The state transition judges instead, from replicated
 // data only, so every oracle keeps the same contributions.
 //
-// A contribution carries the seqNr its cycle started in (CycleStartSeqNr). Two
-// ages are derived from it, both from consensus data:
+// A contribution carries the seqNr its cycle started in (CycleStartSeqNr) and
+// the sender's clock when Observe returned its values (the read time). Two
+// ages are derived from them:
 //
 //   - round age: seqNr - cycleStartSeqNr, bounded by MaxStreamValueAgeRounds.
 //     This is the bound the pump's local round gate used to enforce, now
 //     visible to every oracle.
-//   - time age: roundTs - agreedTs[cycleStartSeqNr], bounded by
-//     MaxStreamValueAgeRounds round intervals. The agreed timestamp of the
-//     cycle's round is a lower bound on when the values were gathered, since
-//     the cycle started after the previous round committed. It catches a stall:
-//     seqNr stands still while time passes, so round age alone would call
-//     values gathered before the stall one round old.
+//   - time age: roundTs minus the read time, bounded by
+//     MaxStreamValueAgeIntervals round intervals. The read time is clamped to
+//     [agreedTs[cycleStartSeqNr] - one round interval, roundTs], so a sender
+//     can claim neither a read after this round nor one far before its cycle
+//     started. The interval below absorbs clock skew against the agreed
+//     median. A blob without a read time uses agreedTs[cycleStartSeqNr], a
+//     lower bound on when the values were gathered, since the cycle started
+//     after the previous round committed. Either way it catches a stall: seqNr
+//     stands still while time passes, so round age alone would call values
+//     gathered before the stall one round old.
 //
-// A cycle that started before the window has no known timestamp. The oldest
-// window entry stands in for it, which can only understate the age because
-// agreed timestamps never decrease: agreedObservationTimestamp holds the
-// previous one against a regressing median. The time bound is skipped while the
-// round interval is unknown. It is also weak while the window is short, since
-// a window of two entries can estimate the interval from a stall gap alone.
-// That only happens in the first rounds after a fresh state.
+// A contribution whose cycle started outside the window is stale by rounds.
+// The window spans MaxStreamValueAgeRounds and starts at round 2, since round 1
+// observes nothing and so starts no cycle. Every cycle start an honest sender
+// may still offer is in it.
 //
 // Contributions stale by rounds or by time are never aggregated: after a DON
 // wide stall every contribution is old, and admitting them would report
@@ -52,19 +54,20 @@ import (
 // that round instead, as it had when the pump withheld the snapshot.
 //
 // Within that limit, a stream aggregates only the contributions close to its
-// freshest ones. Let pivot be the minContributions-th freshest contribution.
-// A contribution more than lagSlackRounds rounds or one round interval older
-// than the pivot is lagging and left out. The limit follows the DON's actual
-// cadence and cycle length: when every node is fast, a snapshot reused by a
-// slow node does not pull the aggregate back, and when every node is slow the
-// pivot is old too and nothing is left out. A stream whose within limit
-// contributions cannot reach minContributions keeps them all.
+// freshest ones. Let pivot be the minContributions-th freshest contribution by
+// read time. A contribution read more than one round interval before the pivot
+// is lagging and left out. The limit follows the DON's actual cadence and cycle
+// length: when every node is fast, a snapshot reused by a slow node does not
+// pull the aggregate back, and when every node is slow the pivot is old too
+// and nothing is left out. A stream whose fresh contributions cannot reach
+// minContributions keeps them all.
 //
-// A per stream fallback keeps liveness only where the age is unknown: when the
-// fresh contributions cannot reach minContributions, the freshest ones whose
-// cycle started before the agreed timestamp window are aggregated too, only as
-// many as it takes to reach it. That happens during the first rounds after a
-// fresh state, while the window fills.
+// While the round interval is unknown, in round 2 or while
+// agreedObservationTimestamp holds the agreed timestamp against a regressing
+// median for the whole window, nothing time based applies: no time limit and
+// no lagging. The round limit still does. The time limit is also weak while the
+// window is short, since a window of two entries can estimate the interval
+// from a stall gap alone.
 //
 // There is no persisted freshness state and no mode.
 //
@@ -74,19 +77,23 @@ import (
 // DeltaRound is only a floor: libocr documents it as a lower bound on the
 // round interval, and it may be zero.
 const (
-	// MaxStreamValueAgeRounds limits, in rounds and in round intervals, how old
-	// a contribution's values may be at the round that aggregates them. The
-	// blob pump uses the same limit as its reuse horizon: a snapshot gathered
-	// during round N is offered at N+1 through N+MaxStreamValueAgeRounds and
-	// its blob expires then (see isWithinReuseHorizon). The pump offers
-	// everything the round limit accepts, and the time limit decides the rest.
+	// MaxStreamValueAgeRounds limits, in rounds, how old a contribution's cycle
+	// may be at the round that aggregates it. It is the horizon of the values
+	// in flight: the blob pump uses it as its reuse horizon, so a snapshot
+	// gathered during round N is offered at N+1 through
+	// N+MaxStreamValueAgeRounds and its blob expires then (see
+	// isWithinReuseHorizon). It also sizes the agreed timestamp window and,
+	// through the blob lifetime, the per oracle blob budget.
 	MaxStreamValueAgeRounds = 6
-	// lagSlackRounds is how many rounds older than a stream's pivot
-	// contribution a contribution may be and still aggregate. The time slack is
-	// one round interval.
-	lagSlackRounds = 1
+	// MaxStreamValueAgeIntervals limits, in estimated round intervals, how long
+	// before the aggregating round a contribution's values may have been read.
+	// It is the freshness policy. A read follows its cycle start, so at
+	// MaxStreamValueAgeRounds or above the time limit only catches stalls, and
+	// below it the time limit decides freshness.
+	MaxStreamValueAgeIntervals = 6
 	// agreedTimestampWindow is how many recent agreed timestamps the hot state
-	// keeps. It must cover every cycleStartSeqNr a fresh contribution may carry.
+	// keeps. It covers exactly the cycle starts within MaxStreamValueAgeRounds,
+	// so the window lookup is the round check.
 	agreedTimestampWindow = MaxStreamValueAgeRounds + 1
 )
 
@@ -95,25 +102,22 @@ const (
 type streamContribution struct {
 	value           protocol.StreamValue
 	cycleStartSeqNr uint64
+	// observedTimestampNanos is the sender's read time, zero when its blob
+	// predates the field.
+	observedTimestampNanos uint64
 }
 
 // freshnessStats is what one round's selection did, for logs and telemetry.
 type freshnessStats struct {
-	// streamsFiltered is how many streams aggregated fresh contributions only,
-	// leaving at least one stale contribution out.
+	// streamsFiltered is how many streams left at least one stale contribution
+	// out.
 	streamsFiltered int
-	// streamsFallenBack is how many streams re-admitted contributions of unknown
-	// age because the fresh ones missed minContributions.
-	streamsFallenBack int
-	// contributionsStale is how many contributions were judged stale, whether
-	// or not the fallback let them in.
+	// contributionsStale is how many contributions were judged stale.
 	contributionsStale int
-	// staleByRounds, staleByTime and staleBeforeWindow split contributionsStale.
-	// The time bound is checked first, so a contribution past both bounds counts
-	// as stale by time.
-	staleByRounds     int
-	staleByTime       int
-	staleBeforeWindow int
+	// staleByRounds and staleByTime split contributionsStale. A contribution
+	// outside the window has no time age and counts as stale by rounds.
+	staleByRounds int
+	staleByTime   int
 	// contributionsLagging is how many contributions within the age limit were
 	// left out for lagging behind their pivot. They are not counted as stale.
 	contributionsLagging int
@@ -122,7 +126,7 @@ type freshnessStats struct {
 }
 
 func (s freshnessStats) any() bool {
-	return s.streamsFiltered > 0 || s.streamsFallenBack > 0 || s.contributionsStale > 0 || s.contributionsLagging > 0
+	return s.contributionsStale > 0 || s.contributionsLagging > 0
 }
 
 // appendAgreedTimestamp returns the window for a round whose agreed timestamp
@@ -167,12 +171,11 @@ func roundIntervalEstimate(window []uint64, configured time.Duration) time.Durat
 }
 
 // selectFreshContributions decides, per stream, which contributions this round
-// aggregates. A contribution is fresh when its round age and its time age are
-// both within bound. A roundInterval of zero disables the time bound and the
-// time slack. See the package comment above. When the fresh set reaches
+// aggregates. A contribution is fresh when its cycle started within the window
+// and its time age is within the limit. When the fresh set exceeds
 // minContributions, the contributions lagging behind the pivot are left out.
-// Otherwise the freshest contributions within the age limit are re-admitted,
-// only as many as it takes to reach it.
+// A roundInterval of zero disables the time limit and the lagging check. See
+// the package comment above.
 //
 // Every input is replicated: seqNr, the agreed timestamps, the configured
 // interval from the shared OCR config, and a cycle start seqNr the sender can
@@ -186,58 +189,33 @@ func selectFreshContributions(
 	roundInterval time.Duration,
 	minContributions int,
 ) (map[llotypes.StreamID][]protocol.StreamValue, freshnessStats) {
-	maxAge := uint64(MaxStreamValueAgeRounds * roundInterval)                                       //nolint:gosec // G115 positive duration
+	maxAge := uint64(MaxStreamValueAgeIntervals * roundInterval)                                    //nolint:gosec // G115 positive duration
 	stats := freshnessStats{maxStreamValueAge: time.Duration(maxAge), roundInterval: roundInterval} //nolint:gosec // G115 bounded above
 	out := make(map[llotypes.StreamID][]protocol.StreamValue, len(byStream))
 
 	for sid, contributions := range byStream {
-		// keep marks the contributions this stream aggregates. spare lists, by
-		// index, the ones the fallback may add. These are the contributions of
-		// unknown age. Stale by rounds or time never comes back.
+		// keep marks the contributions this stream aggregates.
 		keep := make([]bool, len(contributions))
-		spare := make([]int, 0, len(contributions))
 		fresh := make([]int, 0, len(contributions))
 		freshTs := make([]uint64, len(contributions))
 		for i, c := range contributions {
-			// A cycle that started before the window has no known timestamp, but
-			// the oldest entry bounds it from above, so the age is at least
-			// roundTs minus that entry.
 			cycleTs, inWindow := agreedTimestampAt(window, seqNr, c.cycleStartSeqNr)
-			ageKnown := inWindow
-			if !inWindow && c.cycleStartSeqNr <= seqNr && len(window) > 0 {
-				cycleTs, ageKnown = window[0], true
-			}
-			switch {
-			case ageKnown && maxAge > 0 && roundTs > cycleTs && roundTs-cycleTs > maxAge:
-				stats.staleByTime++
-			case c.cycleStartSeqNr > seqNr || seqNr-c.cycleStartSeqNr > MaxStreamValueAgeRounds:
+			if !inWindow {
 				stats.staleByRounds++
-			case !inWindow:
-				stats.staleBeforeWindow++
-				spare = append(spare, i)
-			default:
-				keep[i] = true
-				fresh = append(fresh, i)
-				freshTs[i] = cycleTs
+				continue
 			}
+			readTs := readTimestamp(c.observedTimestampNanos, cycleTs, roundTs, roundInterval)
+			if maxAge > 0 && roundTs > readTs && roundTs-readTs > maxAge {
+				stats.staleByTime++
+				continue
+			}
+			keep[i] = true
+			fresh = append(fresh, i)
+			freshTs[i] = readTs
 		}
 		stats.contributionsLagging += leaveOutLagging(contributions, fresh, freshTs, keep, roundInterval, minContributions)
-		stale := len(contributions) - len(fresh)
-		stats.contributionsStale += stale
-		missing := minContributions - len(fresh)
-		switch {
-		case stale == 0:
-		case missing > 0 && len(spare) > 0:
-			// Freshest first. The sort is stable, so equal ages keep their input
-			// order.
-			slices.SortStableFunc(spare, func(x, y int) int {
-				return cmp.Compare(contributions[y].cycleStartSeqNr, contributions[x].cycleStartSeqNr)
-			})
-			for _, i := range spare[:min(missing, len(spare))] {
-				keep[i] = true
-			}
-			stats.streamsFallenBack++
-		default:
+		if stale := len(contributions) - len(fresh); stale > 0 {
+			stats.contributionsStale += stale
 			stats.streamsFiltered++
 		}
 		values := make([]protocol.StreamValue, 0, len(contributions))
@@ -251,26 +229,36 @@ func selectFreshContributions(
 	return out, stats
 }
 
-// leaveOutLagging clears keep for the fresh contributions more than
-// lagSlackRounds rounds, or more than one roundInterval, older than the
-// minContributions-th freshest one, and returns how many it cleared. It leaves
-// everything in when fresh cannot reach minContributions. fresh lists indexes
-// into contributions and is reordered, freshest first. ts holds the agreed
-// timestamp of each fresh contribution's cycle start round.
+// readTimestamp returns the read time a contribution in the window is judged
+// by: the sender's own, clamped to [cycleTs - roundInterval, roundTs], or
+// cycleTs, the agreed timestamp of its cycle's round, when the blob carries
+// none.
+func readTimestamp(observed, cycleTs, roundTs uint64, roundInterval time.Duration) uint64 {
+	if observed == 0 {
+		return cycleTs
+	}
+	lo := cycleTs - min(cycleTs, uint64(roundInterval)) //nolint:gosec // G115 positive duration
+	return min(max(observed, lo), roundTs)
+}
+
+// leaveOutLagging clears keep for the fresh contributions read more than one
+// roundInterval before the minContributions-th freshest one. It returns how
+// many it cleared, and leaves everything in when fresh cannot exceed
+// minContributions or the interval is unknown. fresh lists indexes into
+// contributions and is reordered, freshest first. ts holds each fresh
+// contribution's read time.
 func leaveOutLagging(contributions []streamContribution, fresh []int, ts []uint64, keep []bool, roundInterval time.Duration, minContributions int) int {
-	if minContributions <= 0 || len(fresh) <= minContributions {
+	if roundInterval <= 0 || minContributions <= 0 || len(fresh) <= minContributions {
 		return 0
 	}
 	slices.SortStableFunc(fresh, func(x, y int) int {
-		return cmp.Compare(contributions[y].cycleStartSeqNr, contributions[x].cycleStartSeqNr)
+		return cmp.Or(cmp.Compare(ts[y], ts[x]), cmp.Compare(contributions[y].cycleStartSeqNr, contributions[x].cycleStartSeqNr))
 	})
 	pivot := fresh[minContributions-1]
 	slack := uint64(roundInterval) //nolint:gosec // G115 positive duration
 	lagging := 0
 	for _, i := range fresh[minContributions:] {
-		byRounds := contributions[i].cycleStartSeqNr+lagSlackRounds < contributions[pivot].cycleStartSeqNr
-		byTime := slack > 0 && ts[i]+slack < ts[pivot]
-		if byRounds || byTime {
+		if ts[i]+slack < ts[pivot] {
 			keep[i] = false
 			lagging++
 		}
@@ -278,9 +266,7 @@ func leaveOutLagging(contributions []streamContribution, fresh []int, ts []uint6
 	return lagging
 }
 
-// Freshness metrics. Node-local observations with no effect on consensus. The
-// fallback counter is the signal that the bounds are too tight for a DON:
-// streams falling back every round aggregate stale values with no other trace.
+// Freshness metrics. Node-local observations with no effect on consensus.
 var (
 	freshnessStaleContributionsMetric = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "llo",
@@ -288,12 +274,6 @@ var (
 		Name:      "stale_contributions_total",
 		Help:      "Stream value contributions judged stale by the state transition.",
 	}, []string{"donID", "reason"})
-	freshnessFallbackStreamsMetric = promauto.NewCounterVec(prometheus.CounterOpts{
-		Namespace: "llo",
-		Subsystem: "freshness",
-		Name:      "fallback_streams_total",
-		Help:      "Streams that re-admitted contributions of unknown age because the fresh ones could not reach min contributions.",
-	}, []string{"donID"})
 	freshnessLaggingContributionsMetric = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "llo",
 		Subsystem: "freshness",
@@ -311,19 +291,17 @@ var (
 // freshnessMetrics holds the label children for one DON, resolved once at
 // plugin construction so the state transition does no label lookup per round.
 type freshnessMetrics struct {
-	staleByRounds, staleByTime, staleBeforeWindow, fallbackStreams, lagging prometheus.Counter
-	roundInterval                                                           prometheus.Gauge
+	staleByRounds, staleByTime, lagging prometheus.Counter
+	roundInterval                       prometheus.Gauge
 }
 
 func newFreshnessMetrics(donID uint32) *freshnessMetrics {
 	don := strconv.FormatUint(uint64(donID), 10)
 	return &freshnessMetrics{
-		staleByRounds:     freshnessStaleContributionsMetric.WithLabelValues(don, "rounds"),
-		staleByTime:       freshnessStaleContributionsMetric.WithLabelValues(don, "time"),
-		staleBeforeWindow: freshnessStaleContributionsMetric.WithLabelValues(don, "window"),
-		fallbackStreams:   freshnessFallbackStreamsMetric.WithLabelValues(don),
-		lagging:           freshnessLaggingContributionsMetric.WithLabelValues(don),
-		roundInterval:     freshnessRoundIntervalMetric.WithLabelValues(don),
+		staleByRounds: freshnessStaleContributionsMetric.WithLabelValues(don, "rounds"),
+		staleByTime:   freshnessStaleContributionsMetric.WithLabelValues(don, "time"),
+		lagging:       freshnessLaggingContributionsMetric.WithLabelValues(don),
+		roundInterval: freshnessRoundIntervalMetric.WithLabelValues(don),
 	}
 }
 
@@ -338,12 +316,6 @@ func (m *freshnessMetrics) record(s freshnessStats) {
 	}
 	if s.staleByTime > 0 {
 		m.staleByTime.Add(float64(s.staleByTime))
-	}
-	if s.staleBeforeWindow > 0 {
-		m.staleBeforeWindow.Add(float64(s.staleBeforeWindow))
-	}
-	if s.streamsFallenBack > 0 {
-		m.fallbackStreams.Add(float64(s.streamsFallenBack))
 	}
 	if s.contributionsLagging > 0 {
 		m.lagging.Add(float64(s.contributionsLagging))

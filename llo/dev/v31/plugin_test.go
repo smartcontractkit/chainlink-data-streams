@@ -189,14 +189,15 @@ func mustEncodeObs(t *testing.T, obs Observation) []byte {
 		require.NoError(t, err)
 		return b
 	}
-	// A cycle start of 1 is fresh only until MaxStreamValueAgeRounds, after
-	// which the contribution is left out. Tests running past it, and tests of
-	// the freshness rule, set it explicitly.
+	// Round 2 is the earliest a cycle can start, since round 1 observes
+	// nothing. It is fresh in rounds 2 to 2+MaxStreamValueAgeRounds, after which
+	// the contribution is left out. Tests running past it, and tests of the
+	// freshness rule, set it explicitly.
 	cycleStartSeqNr := obs.CycleStartSeqNr
 	if cycleStartSeqNr == 0 {
-		cycleStartSeqNr = 1
+		cycleStartSeqNr = 2
 	}
-	payload, err := marshalStreamValues(obs.StreamValues, cycleStartSeqNr)
+	payload, err := marshalStreamValues(obs.StreamValues, cycleStartSeqNr, 0)
 	require.NoError(t, err)
 	handle, err := testBlobs.BroadcastBlob(tests.Context(t), payload, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 0})
 	require.NoError(t, err)
@@ -258,7 +259,7 @@ func Test_Observation_BlobRoundTrip(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		sv[llotypes.StreamID(i)] = protocol.ToDecimal(decimal.NewFromInt(int64(i)))
 	}
-	payload, err := marshalStreamValues(sv, 1)
+	payload, err := marshalStreamValues(sv, 1, 0)
 	require.NoError(t, err)
 
 	bc := newFakeBroadcaster()

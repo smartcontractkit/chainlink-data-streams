@@ -252,9 +252,9 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 		agreedTimestamps, roundIntervalEstimate(agreedTimestamps, p.MinRoundInterval), p.minContributions())
 	if freshness.any() && p.Config.VerboseLogging {
 		p.Logger.Debugw("Rejected stale stream values", "seqNr", seqNr,
-			"streamsFiltered", freshness.streamsFiltered, "streamsFallenBack", freshness.streamsFallenBack,
+			"streamsFiltered", freshness.streamsFiltered,
 			"contributionsStale", freshness.contributionsStale, "staleByRounds", freshness.staleByRounds,
-			"staleByTime", freshness.staleByTime, "staleBeforeWindow", freshness.staleBeforeWindow,
+			"staleByTime", freshness.staleByTime,
 			"contributionsLagging", freshness.contributionsLagging, "maxStreamValueAge", freshness.maxStreamValueAge, "roundInterval", freshness.roundInterval)
 	}
 	carryForward := map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue{}
@@ -466,7 +466,11 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 			if sv == nil {
 				continue
 			}
-			tally.streamObservations[id] = append(tally.streamObservations[id], streamContribution{value: sv, cycleStartSeqNr: observation.CycleStartSeqNr})
+			tally.streamObservations[id] = append(tally.streamObservations[id], streamContribution{
+				value:                  sv,
+				cycleStartSeqNr:        observation.CycleStartSeqNr,
+				observedTimestampNanos: observation.ObservedTimestampNanoseconds,
+			})
 		}
 	}
 	return tally, nil

@@ -1285,14 +1285,18 @@ func (x *LLOHotStateProto) GetRecentAgreedTimestampsNanoseconds() []uint64 {
 
 // LLOBlobPayloadProto is the stream values blob a v31 observation references.
 // cycleStartSeqNr is the sequence number the blob pump saw when the cycle that
-// gathered these values started. The state transition measures the values' age
-// from it against replicated data only, so the blob carries no clock reading.
+// gathered these values started. It limits the values' age in rounds.
+// observedTimestampNanoseconds is the sender's clock when DataSource.Observe
+// returned the values, zero from a sender that predates it. The state
+// transition measures the values' age in time from it, clamped against the
+// agreed timestamps.
 type LLOBlobPayloadProto struct {
-	state           protoimpl.MessageState     `protogen:"open.v1"`
-	CycleStartSeqNr uint64                     `protobuf:"varint,1,opt,name=cycleStartSeqNr,proto3" json:"cycleStartSeqNr,omitempty"`
-	StreamValues    map[uint32]*LLOStreamValue `protobuf:"bytes,2,rep,name=streamValues,proto3" json:"streamValues,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state                        protoimpl.MessageState     `protogen:"open.v1"`
+	CycleStartSeqNr              uint64                     `protobuf:"varint,1,opt,name=cycleStartSeqNr,proto3" json:"cycleStartSeqNr,omitempty"`
+	StreamValues                 map[uint32]*LLOStreamValue `protobuf:"bytes,2,rep,name=streamValues,proto3" json:"streamValues,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	ObservedTimestampNanoseconds uint64                     `protobuf:"varint,3,opt,name=observedTimestampNanoseconds,proto3" json:"observedTimestampNanoseconds,omitempty"`
+	unknownFields                protoimpl.UnknownFields
+	sizeCache                    protoimpl.SizeCache
 }
 
 func (x *LLOBlobPayloadProto) Reset() {
@@ -1337,6 +1341,13 @@ func (x *LLOBlobPayloadProto) GetStreamValues() map[uint32]*LLOStreamValue {
 		return x.StreamValues
 	}
 	return nil
+}
+
+func (x *LLOBlobPayloadProto) GetObservedTimestampNanoseconds() uint64 {
+	if x != nil {
+		return x.ObservedTimestampNanoseconds
+	}
+	return 0
 }
 
 // LLOPrecursorProto is the v31 ReportsPlusPrecursor: everything Reports needs,
@@ -1651,10 +1662,11 @@ const file_plugin_codecs_proto_rawDesc = "" +
 	"\x15validAfterNanoseconds\x18\x02 \x03(\v2-.v1.LLOChannelIDAndValidAfterNanosecondsProtoR\x15validAfterNanoseconds\x122\n" +
 	"\x14reportableChannelIDs\x18\x03 \x03(\rR\x14reportableChannelIDs\x12B\n" +
 	"\x10streamAggregates\x18\x04 \x03(\v2\x16.v1.LLOStreamAggregateR\x10streamAggregates\x12L\n" +
-	"!recentAgreedTimestampsNanoseconds\x18\x05 \x03(\x04R!recentAgreedTimestampsNanoseconds\"\xe3\x01\n" +
+	"!recentAgreedTimestampsNanoseconds\x18\x05 \x03(\x04R!recentAgreedTimestampsNanoseconds\"\xa7\x02\n" +
 	"\x13LLOBlobPayloadProto\x12(\n" +
 	"\x0fcycleStartSeqNr\x18\x01 \x01(\x04R\x0fcycleStartSeqNr\x12M\n" +
-	"\fstreamValues\x18\x02 \x03(\v2).v1.LLOBlobPayloadProto.StreamValuesEntryR\fstreamValues\x1aS\n" +
+	"\fstreamValues\x18\x02 \x03(\v2).v1.LLOBlobPayloadProto.StreamValuesEntryR\fstreamValues\x12B\n" +
+	"\x1cobservedTimestampNanoseconds\x18\x03 \x01(\x04R\x1cobservedTimestampNanoseconds\x1aS\n" +
 	"\x11StreamValuesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12(\n" +
 	"\x05value\x18\x02 \x01(\v2\x12.v1.LLOStreamValueR\x05value:\x028\x01\"\xb4\x03\n" +
