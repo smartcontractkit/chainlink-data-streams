@@ -23,11 +23,11 @@ func Test_Freshness_Constants(t *testing.T) {
 		"values are read, broadcast and referenced a round later, so a smaller time limit leaves every stream stale, and zero disables it")
 
 	// A blob counts against its sender's budget from its offer until libocr
-	// reaps it, MaxStreamValueAgeRounds rounds plus up to about two seconds,
-	// at one blob per round. See perOracleUnexpiredBlobCount.
+	// reaps it, its expiry plus up to about two seconds, at one blob per round.
+	// See perOracleUnexpiredBlobCount.
 	const fastestRound, reapLag = 50 * time.Millisecond, 2 * time.Second
-	liveBlobs := MaxStreamValueAgeRounds + int(reapLag/fastestRound)
-	require.LessOrEqual(t, liveBlobs, perOracleUnexpiredBlobCount, "the blob budget must cover the reuse horizon plus the reap lag")
+	liveBlobs := MaxStreamValueAgeRounds + blobFetchMarginRounds + int(reapLag/fastestRound)
+	require.LessOrEqual(t, liveBlobs, perOracleUnexpiredBlobCount, "the blob budget must cover the reuse horizon, the fetch margin and the reap lag")
 }
 
 func Test_appendAgreedTimestamp(t *testing.T) {
@@ -291,33 +291,41 @@ func Test_selectFreshContributions(t *testing.T) {
 		return c
 	}
 
-	t.Run("a read after a stall is fresh", func(t *testing.T) {
+	t.Run("a read after a stall is fresh but lags a later cycle", func(t *testing.T) {
 		// As in the stall above, but the cycle that started in round 19 read its
-		// values after the timestamp jump.
+		// values after the timestamp jump. Its time age is within the limit, but
+		// its cycle started more than one round interval before the pivot's.
 		stalled := roundTs + uint64(MaxStreamValueAgeIntervals)*sec + 1
 		stalledWindow := append(append([]uint64(nil), window[:len(window)-1]...), stalled)
 		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), read(9, 19, stalled-sec)}}
 		out, stats := selectFreshContributions(in, seqNr, stalled, stalledWindow, interval, 3)
-		require.Equal(t, []int64{1, 2, 3, 9}, values(out[1]))
+		require.Equal(t, []int64{1, 2, 3}, values(out[1]))
+		require.Zero(t, stats.staleByTime)
+		require.Equal(t, 1, stats.contributionsLagging)
+
+		out, stats = selectFreshContributions(in, seqNr, stalled, stalledWindow, interval, 4)
+		require.Equal(t, []int64{1, 2, 3, 9}, values(out[1]), "it is kept when needed for the floor")
 		require.False(t, stats.any())
 	})
 
-	t.Run("lagging by read time within one cycle round", func(t *testing.T) {
+	t.Run("clock skew within one cycle round is not lagging", func(t *testing.T) {
+		// Every cycle started in round 18. The last sender's clock runs behind,
+		// so its read time is older, but lagging compares cycle starts.
 		in := map[llotypes.StreamID][]streamContribution{1: {
 			read(1, 18, roundTs-sec/2), read(2, 18, roundTs-sec/2), read(3, 18, roundTs-sec/2), read(9, 18, roundTs-2*sec),
 		}}
 		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
-		require.Equal(t, []int64{1, 2, 3}, values(out[1]))
-		require.Equal(t, 1, stats.contributionsLagging)
-	})
-
-	t.Run("a late read is not lagging", func(t *testing.T) {
-		// The cycle started in round 17, three round intervals before the pivot,
-		// but its values were read half a second ago.
-		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), read(9, 17, roundTs-sec/2)}}
-		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
 		require.Equal(t, []int64{1, 2, 3, 9}, values(out[1]))
 		require.False(t, stats.any())
+	})
+
+	t.Run("a late read of an old cycle is lagging", func(t *testing.T) {
+		// The cycle started in round 17, three round intervals before the pivot.
+		// Its read time is recent but comes from the sender's clock.
+		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), read(9, 17, roundTs-sec/2)}}
+		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
+		require.Equal(t, []int64{1, 2, 3}, values(out[1]))
+		require.Equal(t, 1, stats.contributionsLagging)
 	})
 
 	t.Run("per stream", func(t *testing.T) {

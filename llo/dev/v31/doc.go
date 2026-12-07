@@ -106,9 +106,9 @@
 // offered until a newer one parks: a cycle that runs longer than a round, or
 // fails, costs no round its stream values while the previous snapshot is within
 // its reuse horizon: MaxStreamValueAgeRounds rounds after its cycle started.
-// The blob is hinted to expire at the end of that horizon, the last round that
-// can reference it. A peer that has not fetched it by the time that round
-// commits catches up through state sync, which needs no blob. Once the rounds
+// The blob is hinted to expire blobFetchMarginRounds after the last round that
+// can reference it, so a peer a few rounds behind can still fetch it. A peer
+// further behind catches up through state sync, which needs no blob. Once the rounds
 // reach the end of the horizon the cycle in flight is cancelled, since a
 // snapshot parked then could only be taken past it, whether it is still
 // observing or broadcasting, so a slow broadcast cannot hold the pump up to its
@@ -133,12 +133,13 @@
 // age and a time age derived from those (freshness.go). The read time is
 // clamped against the agreed timestamps, so a sender cannot claim one past the
 // round or far before its cycle. Within that limit, a stream leaves out the
-// contributions read more than a round interval before its freshest ones, as
-// long as the rest reach the contribution floor. A stream whose fresh contributions cannot reach the
-// floor has no aggregate that round. Contributions past either
-// bound are never re-admitted. Only the freshest contributions of unknown age,
-// from before the timestamp window fills, are, as many as it takes to reach the
-// floor. The fallback is counted (llo_freshness metrics).
+// contributions whose cycle started more than a round interval before those of
+// its freshest ones, as long as the rest reach the contribution floor. Lagging
+// compares agreed timestamps rather than read times, so clock skew between
+// honest senders does not leave any of them out. A stream whose fresh
+// contributions cannot reach the floor has no aggregate that round.
+// Contributions past either limit are never aggregated. Stale and lagging
+// contributions are counted (llo_freshness metrics).
 //
 // # Parity status (vs v30)
 //

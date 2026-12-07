@@ -72,12 +72,12 @@ func Test_blobPump_TakeKicksNextCycle(t *testing.T) {
 	require.NotEmpty(t, snap.blobHandleBytes)
 	require.Equal(t, uint64(1), p.Misses())
 
-	// The blob was hinted to expire at the end of the reuse horizon. Assert on the first
+	// The blob was hinted to expire a fetch margin past the reuse horizon. Assert on the first
 	// broadcast, the one the snapshot came from. Later cycles may have
 	// broadcast since.
 	hints := bc.Hints()
 	require.NotEmpty(t, hints)
-	require.Equal(t, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 2 + MaxStreamValueAgeRounds}, hints[0])
+	require.Equal(t, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 2 + MaxStreamValueAgeRounds + blobFetchMarginRounds}, hints[0])
 
 	// The snapshot's handle fetches back the payload the pump broadcast.
 	var handle ocr3_1types.BlobHandle
@@ -573,7 +573,7 @@ func Test_blobPump_SkipsBroadcastPastReuseHorizon(t *testing.T) {
 		require.Eventually(t, func() bool { return p.Cycles() >= 1 }, tests.WaitTimeout(t), 10*time.Millisecond)
 		hints := inner.Hints()
 		require.NotEmpty(t, hints)
-		require.Equal(t, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 2 + MaxStreamValueAgeRounds}, hints[0])
+		require.Equal(t, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 2 + MaxStreamValueAgeRounds + blobFetchMarginRounds}, hints[0])
 	})
 
 	t.Run("past the horizon", func(t *testing.T) {

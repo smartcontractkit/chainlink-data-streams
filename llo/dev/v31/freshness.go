@@ -29,10 +29,10 @@ import (
 // the sender's clock when Observe returned its values (the read time). Two
 // ages are derived from them:
 //
-//   - round age: seqNr - cycleStartSeqNr, bounded by MaxStreamValueAgeRounds.
-//     This is the bound the pump's local round gate used to enforce, now
+//   - round age: seqNr - cycleStartSeqNr, limited by MaxStreamValueAgeRounds.
+//     This is the limit the pump's local round gate used to enforce, now
 //     visible to every oracle.
-//   - time age: roundTs minus the read time, bounded by
+//   - time age: roundTs minus the read time, limited by
 //     MaxStreamValueAgeIntervals round intervals. The read time is clamped to
 //     [agreedTs[cycleStartSeqNr] - one round interval, roundTs], so a sender
 //     can claim neither a read after this round nor one far before its cycle
@@ -54,13 +54,16 @@ import (
 // that round instead, as it had when the pump withheld the snapshot.
 //
 // Within that limit, a stream aggregates only the contributions close to its
-// freshest ones. Let pivot be the minContributions-th freshest contribution by
-// read time. A contribution read more than one round interval before the pivot
-// is lagging and left out. The limit follows the DON's actual cadence and cycle
-// length: when every node is fast, a snapshot reused by a slow node does not
-// pull the aggregate back, and when every node is slow the pivot is old too
-// and nothing is left out. A stream whose fresh contributions cannot reach
-// minContributions keeps them all.
+// freshest ones. Lagging compares the agreed timestamps of the cycle starts,
+// not the read times, which come from each sender's clock and so differ by
+// clock skew between honest nodes. Let pivot be the minContributions-th
+// freshest contribution by that timestamp. A contribution whose cycle started
+// more than one round interval before the pivot's is lagging and left out. The
+// limit follows the DON's actual cadence and cycle length: when every node is
+// fast, a snapshot reused by a slow node does not pull the aggregate back, and
+// when every node is slow the pivot is old too and nothing is left out. A
+// stream whose fresh contributions cannot reach minContributions keeps them
+// all.
 //
 // While the round interval is unknown, in round 2 or while
 // agreedObservationTimestamp holds the agreed timestamp against a regressing
@@ -73,7 +76,7 @@ import (
 //
 // The agreed timestamps come from a window the hot state carries, one entry
 // per recent round. The same window yields a replicated estimate of the round
-// interval, so the time bound tracks the DON's real cadence. The configured
+// interval, so the time limit tracks the DON's real cadence. The configured
 // DeltaRound is only a floor: libocr documents it as a lower bound on the
 // round interval, and it may be zero.
 const (
@@ -81,9 +84,9 @@ const (
 	// may be at the round that aggregates it. It is the horizon of the values
 	// in flight: the blob pump uses it as its reuse horizon, so a snapshot
 	// gathered during round N is offered at N+1 through
-	// N+MaxStreamValueAgeRounds and its blob expires then (see
-	// isWithinReuseHorizon). It also sizes the agreed timestamp window and,
-	// through the blob lifetime, the per oracle blob budget.
+	// N+MaxStreamValueAgeRounds (see isWithinReuseHorizon), and its blob
+	// expires blobFetchMarginRounds later. It also sizes the agreed timestamp
+	// window.
 	MaxStreamValueAgeRounds = 6
 	// MaxStreamValueAgeIntervals limits, in estimated round intervals, how long
 	// before the aggregating round a contribution's values may have been read.
@@ -154,7 +157,7 @@ func agreedTimestampAt(window []uint64, seqNr, at uint64) (uint64, bool) {
 // DeltaRound. The median absorbs the one wide gap a stall leaves. Zero when
 // fewer than two timestamps are known or every interval is zero, which happens
 // while the agreed timestamp is held against a regressing median: the cadence
-// is unknown and no time bound applies.
+// is unknown and no time limit applies.
 func roundIntervalEstimate(window []uint64, configured time.Duration) time.Duration {
 	intervals := make([]uint64, 0, len(window))
 	for i := 1; i < len(window); i++ {
@@ -211,7 +214,7 @@ func selectFreshContributions(
 			}
 			keep[i] = true
 			fresh = append(fresh, i)
-			freshTs[i] = readTs
+			freshTs[i] = cycleTs
 		}
 		stats.contributionsLagging += leaveOutLagging(contributions, fresh, freshTs, keep, roundInterval, minContributions)
 		if stale := len(contributions) - len(fresh); stale > 0 {
@@ -241,12 +244,12 @@ func readTimestamp(observed, cycleTs, roundTs uint64, roundInterval time.Duratio
 	return min(max(observed, lo), roundTs)
 }
 
-// leaveOutLagging clears keep for the fresh contributions read more than one
-// roundInterval before the minContributions-th freshest one. It returns how
-// many it cleared, and leaves everything in when fresh cannot exceed
-// minContributions or the interval is unknown. fresh lists indexes into
-// contributions and is reordered, freshest first. ts holds each fresh
-// contribution's read time.
+// leaveOutLagging clears keep for the fresh contributions whose cycle started
+// more than one roundInterval before the minContributions-th freshest one. It
+// returns how many it cleared, and leaves everything in when fresh cannot
+// exceed minContributions or the interval is unknown. fresh lists indexes into
+// contributions and is reordered, freshest first. ts holds the agreed
+// timestamp of each fresh contribution's cycle start.
 func leaveOutLagging(contributions []streamContribution, fresh []int, ts []uint64, keep []bool, roundInterval time.Duration, minContributions int) int {
 	if roundInterval <= 0 || minContributions <= 0 || len(fresh) <= minContributions {
 		return 0
@@ -284,7 +287,7 @@ var (
 		Namespace: "llo",
 		Subsystem: "freshness",
 		Name:      "round_interval_seconds",
-		Help:      "Round interval estimated from the agreed timestamps of recent rounds, as used for the stream value age bound.",
+		Help:      "Round interval estimated from the agreed timestamps of recent rounds, as used for the stream value age limit.",
 	}, []string{"donID"})
 )
 

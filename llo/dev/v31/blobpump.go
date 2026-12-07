@@ -35,13 +35,19 @@ const (
 	// snapshot before the pump escalates from debug to error logging. A node
 	// that never contributes stream values is a silent failure otherwise.
 	missStreakLogThreshold = 5
+	// blobFetchMarginRounds is how many rounds a blob outlives the last round
+	// that may reference it. Seeders stop serving a blob once its expiry round
+	// commits, so without a margin an honest peer that has not fetched it by
+	// the time the last referencing round commits fails that round and falls
+	// back to state sync.
+	blobFetchMarginRounds = 3
 	// perOracleUnexpiredBlobCount is the per-oracle unexpired blob budget
 	// declared to libocr. Peers count a blob from its offer until libocr reaps
 	// it, not until it expires. libocr learns the committed seqNr about once a
 	// second and reaps after that, so a blob counts for its
-	// MaxStreamValueAgeRounds rounds plus up to about two seconds. At one blob
-	// per 50ms round that is over 45 blobs. A peer rejects offers past the
-	// budget, which fails the broadcast.
+	// MaxStreamValueAgeRounds + blobFetchMarginRounds rounds plus up to about
+	// two seconds. At one blob per 50ms round that is about 50 blobs. A peer
+	// rejects offers past the budget, which fails the broadcast.
 	perOracleUnexpiredBlobCount = 64
 	// pumpCloseTimeout is how long Close waits for an in-flight cycle to
 	// unwind. Close cancels the cycle first, so the wait only matters for a
@@ -423,7 +429,7 @@ func (p *blobPump) cycle() {
 	snap, err := p.observeStreamValuesAndBroadcastBlob(ctx, in)
 	if err != nil {
 		if errors.Is(context.Cause(ctx), errPastReuseHorizon) {
-			p.lggr.Infow("Blob pump cycle abandoned; rounds moved past the reuse horizon of its values", "seqNr", in.seqNr, "err", err)
+			p.lggr.Debugw("Blob pump cycle abandoned; rounds moved past the reuse horizon of its values", "seqNr", in.seqNr, "err", err)
 			return
 		}
 		p.lggr.Warnw("Blob pump cycle failed; round will observe no stream values", "err", err, "seqNr", in.seqNr, "streams", len(in.streams))
@@ -515,10 +521,10 @@ func (p *blobPump) observe(ctx context.Context, sv protocol.StreamValues, opts d
 // quota, and after a timeout a retry would resend older values while keeping
 // the pump from a fresh read, which the next round kicks anyway.
 //
-// cycleStartSeqNr is the round the values were gathered for. The blob is only
-// fetched during the rounds that may reference it, the last of which is
-// cycleStartSeqNr + MaxStreamValueAgeRounds, so it expires then. A peer that
-// has not fetched it by the time that round commits catches up through state
+// cycleStartSeqNr is the round the values were gathered for. The last round
+// that may reference the blob is cycleStartSeqNr + MaxStreamValueAgeRounds.
+// It expires blobFetchMarginRounds later, so a peer that is a few rounds
+// behind can still fetch it. A peer further behind catches up through state
 // sync, which needs no blob. Once the rounds reach the end of that horizon
 // SetInput cancels ctx, so a cycle that reaches the broadcast late broadcasts
 // nothing and a broadcast in progress ends.
@@ -526,7 +532,7 @@ func (p *blobPump) broadcast(ctx context.Context, payload []byte, cycleStartSeqN
 	if ctx.Err() != nil {
 		return ocr3_1types.BlobHandle{}, fmt.Errorf("not broadcasting: %w", context.Cause(ctx))
 	}
-	expiresAt := cycleStartSeqNr + MaxStreamValueAgeRounds
+	expiresAt := cycleStartSeqNr + MaxStreamValueAgeRounds + blobFetchMarginRounds
 	handle, err := p.bbf.BroadcastBlob(ctx, payload, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: expiresAt})
 	if err != nil {
 		return ocr3_1types.BlobHandle{}, fmt.Errorf("BroadcastBlob error: %w", err)
