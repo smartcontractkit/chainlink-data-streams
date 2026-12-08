@@ -45,6 +45,10 @@ type Observation struct {
 	// when the observation carries no stream values. The state transition
 	// measures the values' age from it. See selectFreshContributions.
 	CycleStartSeqNr uint64
+	// ObservedTimestampNanoseconds is the sender's clock when its
+	// DataSource.Observe returned StreamValues, read from the blob. Zero when
+	// the observation carries no stream values or the blob predates the field.
+	ObservedTimestampNanoseconds uint64
 }
 
 // observationWireVersion is the leading byte of the v31 observation framing.
@@ -252,7 +256,12 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 			// Only a payload that decoded cleanly is memoized. A fetch failure is
 			// node-local and transient, and a decode failure is deterministic and
 			// recomputed for free, so neither is worth remembering.
-			entry = blobPayloadEntry{values: values, size: len(raw), cycleStartSeqNr: chunk.CycleStartSeqNr}
+			entry = blobPayloadEntry{
+				values:                 values,
+				size:                   len(raw),
+				cycleStartSeqNr:        chunk.CycleStartSeqNr,
+				observedTimestampNanos: chunk.ObservedTimestampNanoseconds,
+			}
 			memo.put(h.key, entry)
 		}
 
@@ -262,8 +271,11 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 		// payloads.
 		if obs.CycleStartSeqNr == 0 {
 			obs.CycleStartSeqNr = entry.cycleStartSeqNr
+			obs.ObservedTimestampNanoseconds = entry.observedTimestampNanos
 		} else if obs.CycleStartSeqNr != entry.cycleStartSeqNr {
 			return Observation{}, fmt.Errorf("observation references blobs from different cycles: seqNr %d and %d", obs.CycleStartSeqNr, entry.cycleStartSeqNr)
+		} else if obs.ObservedTimestampNanoseconds != entry.observedTimestampNanos {
+			return Observation{}, fmt.Errorf("observation references blobs from different reads: observed at %d and %d", obs.ObservedTimestampNanoseconds, entry.observedTimestampNanos)
 		}
 		if obs.StreamValues == nil {
 			obs.StreamValues = make(protocol.StreamValues, len(entry.values))

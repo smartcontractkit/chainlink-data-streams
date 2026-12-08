@@ -45,26 +45,14 @@ type PluginFactoryParams struct {
 	AttributedObservationTelemetryCh chan<- *protocol.LLOAttributedObservationTelemetry
 	// DonID is optional and used only for telemetry and logging.
 	DonID uint32
-	// BlobLifetimeRounds overrides DefaultBlobLifetimeRounds if non-zero. Bounds
-	// how long peers can still fetch a broadcast blob, and so for how many
-	// rounds past BlobFetchMarginRounds a snapshot can be offered. It does not
-	// bound staleness, the state transition does. Must be within
-	// [MinBlobLifetimeRounds, MaxBlobLifetimeRounds].
-	BlobLifetimeRounds uint64
 	// MaxDurationBlobObservation overrides the deadline the pump gives
 	// DataSource.Observe (default: cfg.MaxDurationObservation, the deadline v30
 	// passes to DataSource.Observe). The data source scales its cache TTL and
 	// refresh cadence with this budget, so a larger value serves older values.
 	MaxDurationBlobObservation time.Duration
-	// MaxDurationBlobBroadcast overrides the deadline shared by every broadcast
-	// attempt of a pump cycle (default: DefaultBlobBroadcastTimeoutMultiplier *
-	// the resolved MaxDurationBlobObservation).
+	// MaxDurationBlobBroadcast overrides the deadline of a pump cycle's
+	// BroadcastBlob call (default: 10s).
 	MaxDurationBlobBroadcast time.Duration
-	// BlobInFlightWaitFactor overrides defaultBlobInFlightWaitFactor if
-	// non-zero. Divides cfg.MaxDurationObservation into how long Take waits for
-	// a cycle already in flight to park, so a larger factor waits less. Must
-	// be >0.
-	BlobInFlightWaitFactor uint64
 }
 
 func NewPluginFactory(p PluginFactoryParams) *PluginFactory {
@@ -91,10 +79,6 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 	// Initialize the memory ballast
 	protocol.InitMemoryBallast()
 
-	blobLifetimeRounds, err := ResolveBlobLifetimeRounds(f.BlobLifetimeRounds)
-	if err != nil {
-		return nil, nil, err
-	}
 	// The contribution floor is a replicated state transition parameter, it
 	// must come from the offchainConfig and set explicitly.
 	if offchainConfig.AggregationFaultTolerance == nil {
@@ -134,11 +118,6 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 		return nil, nil, fmt.Errorf("NewReportingPlugin: MaxDurationObservation (%v) must be positive", cfg.MaxDurationObservation)
 	}
 
-	blobInFlightWaitFactor := f.BlobInFlightWaitFactor
-	if blobInFlightWaitFactor == 0 {
-		blobInFlightWaitFactor = defaultBlobInFlightWaitFactor
-	}
-
 	blobObservationTimeout := f.MaxDurationBlobObservation
 	if blobObservationTimeout <= 0 {
 		blobObservationTimeout = cfg.MaxDurationObservation
@@ -146,7 +125,7 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 
 	blobBroadcastTimeout := f.MaxDurationBlobBroadcast
 	if blobBroadcastTimeout <= 0 {
-		blobBroadcastTimeout = DefaultBlobBroadcastTimeoutMultiplier * blobObservationTimeout
+		blobBroadcastTimeout = defaultBlobBroadcastTimeout
 	}
 
 	p := &Plugin{
@@ -193,12 +172,9 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 		verboseLogging:     f.Config.VerboseLogging,
 		observationTimeout: blobObservationTimeout,
 		broadcastTimeout:   blobBroadcastTimeout,
-		inFlightWait:       cfg.MaxDurationObservation / time.Duration(blobInFlightWaitFactor),
-		blobLifetimeRounds: blobLifetimeRounds,
 	})
 	p.pump.Start()
 
-	unexpiredBlobCount := perOracleUnexpiredBlobCount(blobLifetimeRounds)
 	// Declared limits. Each is the libocr maximum, which is only honest if the
 	// plugin's own admission rules keep what it produces underneath it: libocr
 	// rejects an oversized message or write set, which fails the round for every
@@ -246,12 +222,9 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 			MaxKeyValueModifiedKeysPlusValuesBytes: ocr3_1types.MaxMaxKeyValueModifiedKeysPlusValuesBytes,
 
 			MaxBlobPayloadBytes: MaxBlobPayloadBytes,
-			// Blobs live for blobLifetimeRounds sequence numbers and the pump
-			// broadcasts about one per round, so both budgets are derived from
-			// the configured lifetime plus a margin for asynchronous reaping
-			// (see the libocr docs).
-			MaxPerOracleUnexpiredBlobCount:                  unexpiredBlobCount,
-			MaxPerOracleUnexpiredBlobCumulativePayloadBytes: unexpiredBlobCount * MaxBlobPayloadBytes,
+			// See perOracleUnexpiredBlobCount.
+			MaxPerOracleUnexpiredBlobCount:                  perOracleUnexpiredBlobCount,
+			MaxPerOracleUnexpiredBlobCumulativePayloadBytes: perOracleUnexpiredBlobCount * MaxBlobPayloadBytes,
 		},
 	}
 	if err := info.Validate(); err != nil {

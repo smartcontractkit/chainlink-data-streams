@@ -770,7 +770,7 @@ func prepareCalculatedStreams(lggr logger.Logger, channelDefinitions llotypes.Ch
 			lggr.Debugw("setting stream value", "channelID", cid, "streamID", stream.StreamID, "aggregator", stream.Aggregator)
 
 			if err = env.SetStreamValue(stream.StreamID, streamAggregates[stream.StreamID][stream.Aggregator]); err != nil {
-				lggr.Errorw("failed to set stream value", "channelID", cid, "error", err, "streamID", stream.StreamID, "aggregator", stream.Aggregator)
+				lggr.Debugw("failed to set stream value", "channelID", cid, "error", err, "streamID", stream.StreamID, "aggregator", stream.Aggregator)
 				env.release()
 				break
 			}

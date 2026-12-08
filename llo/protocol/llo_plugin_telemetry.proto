@@ -24,10 +24,10 @@ message LLOOutcomeTelemetry {
   // from the consensus F instead.
   uint32 min_contributions = 12;
   // Stream value freshness, LLO v31 only: streams whose aggregation left out
-  // stale contributions, streams that fell back to every contribution because
-  // the fresh ones missed min_contributions, and contributions judged stale.
+  // stale contributions, and contributions judged stale.
   uint32 streams_filtered = 13;
-  uint32 streams_fallen_back = 14;
+  reserved 14;
+  reserved "streams_fallen_back";
   uint32 contributions_stale = 15;
 }
 
@@ -75,6 +75,10 @@ message LLOAttributedObservationTelemetry {
   // timestamp is also zero when that round is outside the agreed timestamp window.
   uint64 cycle_start_seq_nr = 13;
   uint64 agreed_cycle_start_timestamp_nanoseconds = 14;
+  // the observer's clock when its DataSource.Observe returned the values, as
+  // carried in the blob. Zero when the observation carries no blobs or the
+  // blob predates the field.
+  uint64 observed_timestamp_nanoseconds = 17;
 
   // stream id => value as observed by this oracle
   map<uint32, LLOStreamValue> stream_values = 9;

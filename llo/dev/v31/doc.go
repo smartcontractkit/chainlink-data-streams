@@ -104,38 +104,42 @@
 //
 // A snapshot is therefore gathered one round before it is used, and stays
 // offered until a newer one parks: a cycle that runs longer than a round, or
-// fails, costs no round its stream values while the previous snapshot is still
-// fetchable. The pump applies one bound to it, fetchability. BlobLifetimeRounds
-// is the expiration hint given to the blob transport (cycleStartSeqNr +
-// BlobLifetimeRounds), after which peers can no longer fetch the blob, and
-// Take offers a snapshot only while its blob stays fetchable for
-// BlobFetchMarginRounds more rounds, so slow or lagging peers can still fetch
-// it. With the default lifetime that lets one snapshot serve
-// SnapshotReuseRounds rounds. A broadcast that the transport refuses is
-// retried inside the cycle (BlobBroadcastAttempts), which is what keeps the
-// round trip off the OCR critical path; a retry recomputes the hint from the
-// round current at that attempt, so the blob stays fetchable for the round
-// that will reference it. A round that finds nothing usable, on cold start or
-// once the blob is about to expire, emits an observation with no stream
-// values. That is not a halt: quorum counts observations, not values. The cost
-// lands in aggregation, which needs >F values per stream, so streams miss the
-// round only if more than F nodes miss together. The pump counts misses,
-// cycles and reuses (Misses / Cycles / Reuses, exported as the
-// llo_blob_pump_* counters) so correlated misses show up as more than an
-// unexplained report gap.
+// fails, costs no round its stream values while the previous snapshot is within
+// its reuse horizon: MaxStreamValueAgeRounds rounds after its cycle started.
+// The blob is hinted to expire blobFetchMarginRounds after the last round that
+// can reference it, so a peer a few rounds behind can still fetch it. A peer
+// further behind catches up through state sync, which needs no blob. Once the rounds
+// reach the end of the horizon the cycle in flight is cancelled, since a
+// snapshot parked then could only be taken past it, whether it is still
+// observing or broadcasting, so a slow broadcast cannot hold the pump up to its
+// deadline. A broadcast that the transport refuses is not retried: the next
+// round kicks a fresh read, and the previous snapshot covers the gap.
+// Observation never waits for a cycle in flight. A round that finds nothing
+// usable, on cold start or once the snapshot is past its reuse horizon, emits
+// an observation with no stream values. That is not a halt: quorum counts
+// observations, not values. The cost lands in aggregation, which needs >F
+// values per stream, so streams miss the round only if more than F nodes miss
+// together. The pump counts misses, cycles and reuses (Misses / Cycles /
+// Reuses, exported as the llo_blob_pump_* counters) so correlated misses show
+// up as more than an unexplained report gap.
 //
 // The pump does not judge whether its values are still fresh. A decision taken
 // on one node, from its own clock, is invisible to its peers and withholds the
 // node's values with no trace in consensus. The state transition judges
 // instead, from replicated data only, so every oracle keeps the same values.
-// The blob carries the seqNr its cycle started in (LLOBlobPayloadProto), the
-// hot state carries the agreed timestamps of the last few rounds, and each
-// contribution is held to a round age and a time age derived from those
-// (freshness.go). A stream whose fresh contributions cannot reach the
-// contribution floor has no aggregate that round. Contributions past either
-// bound are never re-admitted. Only the freshest contributions of unknown age,
-// from before the timestamp window fills, are, as many as it takes to reach the
-// floor. The fallback is counted (llo_freshness metrics).
+// The blob carries the seqNr its cycle started in and the time Observe
+// returned its values (LLOBlobPayloadProto), the hot state carries the agreed
+// timestamps of the last few rounds, and each contribution is held to a round
+// age and a time age derived from those (freshness.go). The read time is
+// clamped against the agreed timestamps, so a sender cannot claim one past the
+// round or far before its cycle. Within that limit, a stream leaves out the
+// contributions whose cycle started more than a round interval before those of
+// its freshest ones, as long as the rest reach the contribution floor. Lagging
+// compares agreed timestamps rather than read times, so clock skew between
+// honest senders does not leave any of them out. A stream whose fresh
+// contributions cannot reach the floor has no aggregate that round.
+// Contributions past either limit are never aggregated. Stale and lagging
+// contributions are counted (llo_freshness metrics).
 //
 // # Parity status (vs v30)
 //

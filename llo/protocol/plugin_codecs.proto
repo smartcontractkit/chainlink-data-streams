@@ -214,11 +214,15 @@ message LLOHotStateProto {
 
 // LLOBlobPayloadProto is the stream values blob a v31 observation references.
 // cycleStartSeqNr is the sequence number the blob pump saw when the cycle that
-// gathered these values started. The state transition measures the values' age
-// from it against replicated data only, so the blob carries no clock reading.
+// gathered these values started. It limits the values' age in rounds.
+// observedTimestampNanoseconds is the sender's clock when DataSource.Observe
+// returned the values, zero from a sender that predates it. The state
+// transition measures the values' age in time from it, clamped against the
+// agreed timestamps.
 message LLOBlobPayloadProto {
     uint64 cycleStartSeqNr = 1;
     map<uint32, LLOStreamValue> streamValues = 2;
+    uint64 observedTimestampNanoseconds = 3;
 }
 
 // LLOPrecursorProto is the v31 ReportsPlusPrecursor: everything Reports needs,

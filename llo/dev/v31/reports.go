@@ -27,6 +27,30 @@ func (p *Plugin) Reports(ctx context.Context, seqNr uint64, rawPrecursor ocr3_1t
 		return nil, fmt.Errorf("error unmarshalling precursor: %w", err)
 	}
 
+	if out.LifeCycleStage == protocol.LifeCycleStageRetired {
+		// A retired instance reports no channel. Emit only the retirement
+		// report, which hands over ValidAfterNanoseconds for a gapless
+		// handover. A retired precursor carries no channel state, so this
+		// must run before the definitions are resolved.
+		retirementReport := protocol.RetirementReport{
+			ProtocolVersion:       p.ProtocolVersion,
+			ValidAfterNanoseconds: out.ValidAfterNanoseconds,
+		}
+		encoded, err := p.RetirementReportCodec.Encode(retirementReport)
+		if err != nil {
+			return nil, fmt.Errorf("error encoding retirement report: %w", err)
+		}
+		return []ocr3types.ReportPlus[llotypes.ReportInfo]{{
+			ReportWithInfo: ocr3types.ReportWithInfo[llotypes.ReportInfo]{
+				Report: encoded,
+				Info: llotypes.ReportInfo{
+					LifeCycleStage: protocol.LifeCycleStageRetired,
+					ReportFormat:   llotypes.ReportFormatRetirement,
+				},
+			},
+		}}, nil
+	}
+
 	// Resolve the opts generation of the definitions this precursor was built
 	// from, so the report codecs can never encode with opts that are ahead of (or
 	// behind) the definitions being reported - not when a StateTransition for a
@@ -39,27 +63,6 @@ func (p *Plugin) Reports(ctx context.Context, seqNr uint64, rawPrecursor ocr3_1t
 	channelOpts := gen.Opts()
 
 	rwis := []ocr3types.ReportPlus[llotypes.ReportInfo]{}
-
-	if out.LifeCycleStage == protocol.LifeCycleStageRetired {
-		// Emit a retirement report to hand over ValidAfterNanoseconds for a gapless handover.
-		retirementReport := protocol.RetirementReport{
-			ProtocolVersion:       p.ProtocolVersion,
-			ValidAfterNanoseconds: out.ValidAfterNanoseconds,
-		}
-		encoded, err := p.RetirementReportCodec.Encode(retirementReport)
-		if err != nil {
-			return nil, fmt.Errorf("error encoding retirement report: %w", err)
-		}
-		rwis = append(rwis, ocr3types.ReportPlus[llotypes.ReportInfo]{
-			ReportWithInfo: ocr3types.ReportWithInfo[llotypes.ReportInfo]{
-				Report: encoded,
-				Info: llotypes.ReportInfo{
-					LifeCycleStage: protocol.LifeCycleStageRetired,
-					ReportFormat:   llotypes.ReportFormatRetirement,
-				},
-			},
-		})
-	}
 
 	// StateTransition decided reportability and logged why channels are not
 	// reportable. Emit exactly the channels it chose.

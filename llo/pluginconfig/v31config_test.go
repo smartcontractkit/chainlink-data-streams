@@ -24,6 +24,8 @@ func v31Base() PluginConfig {
 
 func Test_V31Config_Unmarshal(t *testing.T) {
 	t.Run("from toml", func(t *testing.T) {
+		// blobLifetimeRounds and blobInFlightWaitFactor were removed. Job specs
+		// that still set them must keep decoding.
 		rawToml := `
 			pluginVersion = "v31"
 			[v31]
@@ -42,10 +44,8 @@ func Test_V31Config_Unmarshal(t *testing.T) {
 
 		assert.True(t, pc.IsV31())
 		assert.True(t, pc.V31.VerboseLogging)
-		assert.Equal(t, uint64(8), pc.V31.BlobLifetimeRounds)
 		assert.Equal(t, time.Second, pc.V31.MaxDurationBlobObservation.Duration())
 		assert.Equal(t, 2*time.Second, pc.V31.MaxDurationBlobBroadcast.Duration())
-		assert.Equal(t, uint64(4), pc.V31.BlobInFlightWaitFactor)
 		assert.True(t, pc.V31.CaptureOutcomeTelemetry)
 		assert.True(t, pc.V31.CaptureReportTelemetry)
 		assert.True(t, pc.V31.CaptureAttributedObservationTelemetry)
@@ -62,7 +62,7 @@ func Test_V31Config_Unmarshal(t *testing.T) {
 	})
 
 	t.Run("round trips through json", func(t *testing.T) {
-		in := V31Config{MaxDurationBlobObservation: Duration(2 * time.Second), BlobLifetimeRounds: 8}
+		in := V31Config{MaxDurationBlobObservation: Duration(2 * time.Second), MaxDurationBlobBroadcast: Duration(3 * time.Second)}
 		b, err := json.Marshal(in)
 		require.NoError(t, err)
 		var out V31Config
@@ -81,22 +81,6 @@ func Test_V31Config_Validate(t *testing.T) {
 		pc := v31Base()
 		assert.True(t, pc.V31.IsZero())
 		require.NoError(t, pc.Validate())
-	})
-
-	t.Run("rejects a lifetime past the maximum", func(t *testing.T) {
-		pc := v31Base()
-		pc.V31.BlobLifetimeRounds = 65
-		err := pc.Validate()
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "exceeds MaxBlobLifetimeRounds")
-	})
-
-	t.Run("rejects a lifetime below the minimum", func(t *testing.T) {
-		pc := v31Base()
-		pc.V31.BlobLifetimeRounds = 1
-		err := pc.Validate()
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "below MinBlobLifetimeRounds")
 	})
 
 	t.Run("rejects a negative duration", func(t *testing.T) {

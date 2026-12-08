@@ -40,10 +40,8 @@ type LLOOutcomeTelemetry struct {
 	// from the consensus F instead.
 	MinContributions uint32 `protobuf:"varint,12,opt,name=min_contributions,json=minContributions,proto3" json:"min_contributions,omitempty"`
 	// Stream value freshness, LLO v31 only: streams whose aggregation left out
-	// stale contributions, streams that fell back to every contribution because
-	// the fresh ones missed min_contributions, and contributions judged stale.
+	// stale contributions, and contributions judged stale.
 	StreamsFiltered    uint32 `protobuf:"varint,13,opt,name=streams_filtered,json=streamsFiltered,proto3" json:"streams_filtered,omitempty"`
-	StreamsFallenBack  uint32 `protobuf:"varint,14,opt,name=streams_fallen_back,json=streamsFallenBack,proto3" json:"streams_fallen_back,omitempty"`
 	ContributionsStale uint32 `protobuf:"varint,15,opt,name=contributions_stale,json=contributionsStale,proto3" json:"contributions_stale,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
@@ -145,13 +143,6 @@ func (x *LLOOutcomeTelemetry) GetMinContributions() uint32 {
 func (x *LLOOutcomeTelemetry) GetStreamsFiltered() uint32 {
 	if x != nil {
 		return x.StreamsFiltered
-	}
-	return 0
-}
-
-func (x *LLOOutcomeTelemetry) GetStreamsFallenBack() uint32 {
-	if x != nil {
-		return x.StreamsFallenBack
 	}
 	return 0
 }
@@ -355,6 +346,10 @@ type LLOAttributedObservationTelemetry struct {
 	// timestamp is also zero when that round is outside the agreed timestamp window.
 	CycleStartSeqNr                      uint64 `protobuf:"varint,13,opt,name=cycle_start_seq_nr,json=cycleStartSeqNr,proto3" json:"cycle_start_seq_nr,omitempty"`
 	AgreedCycleStartTimestampNanoseconds uint64 `protobuf:"varint,14,opt,name=agreed_cycle_start_timestamp_nanoseconds,json=agreedCycleStartTimestampNanoseconds,proto3" json:"agreed_cycle_start_timestamp_nanoseconds,omitempty"`
+	// the observer's clock when its DataSource.Observe returned the values, as
+	// carried in the blob. Zero when the observation carries no blobs or the
+	// blob predates the field.
+	ObservedTimestampNanoseconds uint64 `protobuf:"varint,17,opt,name=observed_timestamp_nanoseconds,json=observedTimestampNanoseconds,proto3" json:"observed_timestamp_nanoseconds,omitempty"`
 	// stream id => value as observed by this oracle
 	StreamValues map[uint32]*LLOStreamValue `protobuf:"bytes,9,rep,name=stream_values,json=streamValues,proto3" json:"stream_values,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// observation votes to update channels
@@ -459,6 +454,13 @@ func (x *LLOAttributedObservationTelemetry) GetAgreedCycleStartTimestampNanoseco
 	return 0
 }
 
+func (x *LLOAttributedObservationTelemetry) GetObservedTimestampNanoseconds() uint64 {
+	if x != nil {
+		return x.ObservedTimestampNanoseconds
+	}
+	return 0
+}
+
 func (x *LLOAttributedObservationTelemetry) GetStreamValues() map[uint32]*LLOStreamValue {
 	if x != nil {
 		return x.StreamValues
@@ -491,7 +493,7 @@ var File_llo_plugin_telemetry_proto protoreflect.FileDescriptor
 
 const file_llo_plugin_telemetry_proto_rawDesc = "" +
 	"\n" +
-	"\x1allo_plugin_telemetry.proto\x12\x02v1\x1a\x13plugin_codecs.proto\"\xd4\a\n" +
+	"\x1allo_plugin_telemetry.proto\x12\x02v1\x1a\x13plugin_codecs.proto\"\xbf\a\n" +
 	"\x13LLOOutcomeTelemetry\x12(\n" +
 	"\x10life_cycle_stage\x18\x01 \x01(\tR\x0elifeCycleStage\x12J\n" +
 	"!observation_timestamp_nanoseconds\x18\x02 \x01(\x04R\x1fobservationTimestampNanoseconds\x12`\n" +
@@ -503,8 +505,7 @@ const file_llo_plugin_telemetry_proto_rawDesc = "" +
 	" \x01(\fR\fconfigDigest\x12\x15\n" +
 	"\x06don_id\x18\v \x01(\rR\x05donId\x12+\n" +
 	"\x11min_contributions\x18\f \x01(\rR\x10minContributions\x12)\n" +
-	"\x10streams_filtered\x18\r \x01(\rR\x0fstreamsFiltered\x12.\n" +
-	"\x13streams_fallen_back\x18\x0e \x01(\rR\x11streamsFallenBack\x12/\n" +
+	"\x10streams_filtered\x18\r \x01(\rR\x0fstreamsFiltered\x12/\n" +
 	"\x13contributions_stale\x18\x0f \x01(\rR\x12contributionsStale\x1ad\n" +
 	"\x17ChannelDefinitionsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x123\n" +
@@ -514,7 +515,7 @@ const file_llo_plugin_telemetry_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\x1aa\n" +
 	"\x15StreamAggregatesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x122\n" +
-	"\x05value\x18\x02 \x01(\v2\x1c.v1.LLOAggregatorStreamValueR\x05value:\x028\x01\"\xd4\x01\n" +
+	"\x05value\x18\x02 \x01(\v2\x1c.v1.LLOAggregatorStreamValueR\x05value:\x028\x01J\x04\b\x0e\x10\x0fR\x13streams_fallen_back\"\xd4\x01\n" +
 	"\x18LLOAggregatorStreamValue\x12_\n" +
 	"\x11aggregator_values\x18\x01 \x03(\v22.v1.LLOAggregatorStreamValue.AggregatorValuesEntryR\x10aggregatorValues\x1aW\n" +
 	"\x15AggregatorValuesEntry\x12\x10\n" +
@@ -533,7 +534,7 @@ const file_llo_plugin_telemetry_proto_rawDesc = "" +
 	"\x06seq_nr\x18\t \x01(\x04R\x05seqNr\x12#\n" +
 	"\rconfig_digest\x18\n" +
 	" \x01(\fR\fconfigDigest\x12\x15\n" +
-	"\x06don_id\x18\v \x01(\rR\x05donId\"\xed\a\n" +
+	"\x06don_id\x18\v \x01(\rR\x05donId\"\xb3\b\n" +
 	"!LLOAttributedObservationTelemetry\x12#\n" +
 	"\rconfig_digest\x18\x01 \x01(\fR\fconfigDigest\x12\x15\n" +
 	"\x06seq_nr\x18\x02 \x01(\x04R\x05seqNr\x12\x15\n" +
@@ -543,7 +544,8 @@ const file_llo_plugin_telemetry_proto_rawDesc = "" +
 	"(oracle_observation_timestamp_nanoseconds\x18\a \x01(\x04R%oracleObservationTimestampNanoseconds\x12W\n" +
 	"(agreed_observation_timestamp_nanoseconds\x18\b \x01(\x04R%agreedObservationTimestampNanoseconds\x12+\n" +
 	"\x12cycle_start_seq_nr\x18\r \x01(\x04R\x0fcycleStartSeqNr\x12V\n" +
-	"(agreed_cycle_start_timestamp_nanoseconds\x18\x0e \x01(\x04R$agreedCycleStartTimestampNanoseconds\x12\\\n" +
+	"(agreed_cycle_start_timestamp_nanoseconds\x18\x0e \x01(\x04R$agreedCycleStartTimestampNanoseconds\x12D\n" +
+	"\x1eobserved_timestamp_nanoseconds\x18\x11 \x01(\x04R\x1cobservedTimestampNanoseconds\x12\\\n" +
 	"\rstream_values\x18\t \x03(\v27.v1.LLOAttributedObservationTelemetry.StreamValuesEntryR\fstreamValues\x12,\n" +
 	"\x12remove_channel_ids\x18\v \x03(\rR\x10removeChannelIds\x12\x81\x01\n" +
 	"\x1aupdate_channel_definitions\x18\f \x03(\v2C.v1.LLOAttributedObservationTelemetry.UpdateChannelDefinitionsEntryR\x18updateChannelDefinitions\x12&\n" +

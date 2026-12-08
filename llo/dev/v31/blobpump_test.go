@@ -34,7 +34,6 @@ func testPump(t *testing.T, ds DataSource, bbf ocr3_1types.BlobBroadcastFetcher)
 		verboseLogging:     true,
 		observationTimeout: tests.WaitTimeout(t),
 		broadcastTimeout:   tests.WaitTimeout(t),
-		blobLifetimeRounds: DefaultBlobLifetimeRounds,
 	})
 	p.Start()
 	t.Cleanup(func() { assert.True(t, p.Close(), "pump did not stop cleanly") })
@@ -57,28 +56,28 @@ func Test_blobPump_TakeKicksNextCycle(t *testing.T) {
 	bc := newFakeBroadcaster()
 	p := testPump(t, ds, bc)
 
+	before := uint64(time.Now().UnixNano()) //nolint:gosec // G115 positive since 1970
 	p.SetInput(pumpInputFor(2))
-	snap, reason := p.Take(t.Context(), 2)
+	snap, reason := p.Take(2)
 	require.Nil(t, snap)
 	require.NotEmpty(t, reason)
 
 	require.Eventually(t, func() bool { return p.Cycles() >= 1 }, tests.WaitTimeout(t), 10*time.Millisecond)
 
 	p.SetInput(pumpInputFor(3))
-	snap, reason = p.Take(t.Context(), 3)
+	snap, reason = p.Take(3)
+	after := uint64(time.Now().UnixNano()) //nolint:gosec // G115 positive since 1970
 	require.NotNil(t, snap, "reason: %s", reason)
 	require.Equal(t, uint64(2), snap.cycleStartSeqNr)
-	require.Equal(t, uint64(2+DefaultBlobLifetimeRounds), snap.blobExpirationHintSeqNr)
 	require.NotEmpty(t, snap.blobHandleBytes)
 	require.Equal(t, uint64(1), p.Misses())
 
-	// The blob was hinted to expire at cycleStartSeqNr + lifetime. Assert on the first
-	// broadcast: later cycles re-broadcast an identical payload, which is
-	// content-addressed to the same handle, so only the ordered hint log
-	// distinguishes them.
+	// The blob was hinted to expire a fetch margin past the reuse horizon. Assert on the first
+	// broadcast, the one the snapshot came from. Later cycles may have
+	// broadcast since.
 	hints := bc.Hints()
 	require.NotEmpty(t, hints)
-	require.Equal(t, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: snap.blobExpirationHintSeqNr}, hints[0])
+	require.Equal(t, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 2 + MaxStreamValueAgeRounds + blobFetchMarginRounds}, hints[0])
 
 	// The snapshot's handle fetches back the payload the pump broadcast.
 	var handle ocr3_1types.BlobHandle
@@ -86,6 +85,15 @@ func Test_blobPump_TakeKicksNextCycle(t *testing.T) {
 	payload, err := bc.FetchBlob(tests.Context(t), handle)
 	require.NoError(t, err)
 	require.NotEmpty(t, payload)
+
+	// The payload carries the cycle start and the time Observe returned.
+	raw, err := decodeBlobPayload(payload, maxDecompressedBlobPayloadBytes)
+	require.NoError(t, err)
+	chunk := &protocol.LLOBlobPayloadProto{}
+	require.NoError(t, proto.Unmarshal(raw, chunk))
+	require.EqualValues(t, 2, chunk.CycleStartSeqNr)
+	require.GreaterOrEqual(t, chunk.ObservedTimestampNanoseconds, before)
+	require.LessOrEqual(t, chunk.ObservedTimestampNanoseconds, after)
 
 	// Taking a snapshot also kicks, so the pump keeps running.
 	require.Eventually(t, func() bool { return p.Cycles() >= 2 }, tests.WaitTimeout(t), 10*time.Millisecond)
@@ -97,11 +105,11 @@ func Test_blobPump_DropsUnrequestedStreams(t *testing.T) {
 	p := testPump(t, ds, newFakeBroadcaster())
 
 	p.SetInput(pumpInputFor(2))
-	p.Take(t.Context(), 2)
+	p.Take(2)
 	require.Eventually(t, func() bool { return p.Cycles() >= 1 }, tests.WaitTimeout(t), 10*time.Millisecond)
 
 	p.SetInput(pumpInputFor(3))
-	snap, reason := p.Take(t.Context(), 3)
+	snap, reason := p.Take(3)
 	require.NotNil(t, snap, "reason: %s", reason)
 	require.Equal(t, 1, snap.requestedStreams)
 	require.Equal(t, 1, snap.observedStreams)
@@ -120,7 +128,7 @@ func Test_dropUnobservable(t *testing.T) {
 	assert.Nil(t, sv[3])
 
 	// What is left decodes on the receiving side.
-	payload, err := marshalStreamValues(sv, 1)
+	payload, err := marshalStreamValues(sv, 1, 0)
 	require.NoError(t, err)
 	raw, err := decodeBlobPayload(payload, maxDecompressedBlobPayloadBytes)
 	require.NoError(t, err)
@@ -140,116 +148,87 @@ func Test_blobPump_ReusesSnapshotUntilNewerParks(t *testing.T) {
 	p := testPump(t, ds, newFakeBroadcaster())
 	p.SetInput(pumpInputFor(2))
 
-	first := &blobSnapshot{blobHandleBytes: []byte{1}, cycleStartSeqNr: 2, blobExpirationHintSeqNr: 2 + DefaultBlobLifetimeRounds}
+	first := &blobSnapshot{blobHandleBytes: []byte{1}, cycleStartSeqNr: 2}
 	p.park(first)
-	for seqNr := uint64(3); seqNr <= 2+SnapshotReuseRounds; seqNr++ {
-		snap, reason := p.Take(t.Context(), seqNr)
+	for seqNr := uint64(3); seqNr <= 2+MaxStreamValueAgeRounds; seqNr++ {
+		snap, reason := p.Take(seqNr)
 		require.Same(t, first, snap, "seqNr %d: %s", seqNr, reason)
 	}
-	require.Equal(t, uint64(SnapshotReuseRounds-1), p.Reuses())
+	require.Equal(t, uint64(MaxStreamValueAgeRounds-1), p.Reuses())
 	require.Zero(t, p.Misses())
 
-	// Past the fetch margin the old snapshot is withheld, not replaced.
-	snap, reason := p.Take(t.Context(), 3+SnapshotReuseRounds)
+	// Past the reuse horizon the old snapshot is withheld, not replaced.
+	snap, reason := p.Take(3 + MaxStreamValueAgeRounds)
 	require.Nil(t, snap)
-	require.Contains(t, reason, "expires too soon")
+	require.Contains(t, reason, "past the reuse horizon")
 	require.Equal(t, uint64(1), p.Misses())
 
 	// A newer snapshot replaces the previous one whether or not it was taken.
-	second := &blobSnapshot{blobHandleBytes: []byte{2}, cycleStartSeqNr: 6, blobExpirationHintSeqNr: 6 + DefaultBlobLifetimeRounds}
+	second := &blobSnapshot{blobHandleBytes: []byte{2}, cycleStartSeqNr: 6}
 	p.park(second)
-	third := &blobSnapshot{blobHandleBytes: []byte{3}, cycleStartSeqNr: 7, blobExpirationHintSeqNr: 7 + DefaultBlobLifetimeRounds}
+	third := &blobSnapshot{blobHandleBytes: []byte{3}, cycleStartSeqNr: 7}
 	p.park(third)
-	snap, reason = p.Take(t.Context(), 8)
+	snap, reason = p.Take(8)
 	require.Same(t, third, snap, reason)
-	require.Equal(t, uint64(SnapshotReuseRounds-1), p.Reuses(), "first take of a new snapshot is not a reuse")
+	require.Equal(t, uint64(MaxStreamValueAgeRounds-1), p.Reuses(), "first take of a new snapshot is not a reuse")
 }
 
-// Test_blobPump_TakeWaitsForNewerWhenReferenced asserts a round that already
-// has the parked snapshot on the wire waits for the in-flight cycle, so a
-// newer snapshot is preferred to a reuse whenever one lands in time.
-func Test_blobPump_TakeWaitsForNewerWhenReferenced(t *testing.T) {
+func Test_blobPump_OffersSnapshotWithinReuseHorizon(t *testing.T) {
+	// The only local gate. The blob expires at the end of the horizon, and
+	// freshness is the state transition's call.
+	park := func(p *blobPump) {
+		p.park(&blobSnapshot{blobHandleBytes: []byte{1}, cycleStartSeqNr: 2})
+	}
+
+	t.Run("offered up to the horizon", func(t *testing.T) {
+		p := testPump(t, mockDS(), newFakeBroadcaster())
+		for seqNr := uint64(3); seqNr <= 2+MaxStreamValueAgeRounds; seqNr++ {
+			park(p)
+			snap, reason := p.Take(seqNr)
+			require.NotNil(t, snap, "seqNr %d: %s", seqNr, reason)
+		}
+		require.Zero(t, p.Misses())
+	})
+
+	t.Run("withheld past the horizon", func(t *testing.T) {
+		p := testPump(t, mockDS(), newFakeBroadcaster())
+		park(p)
+		snap, reason := p.Take(3 + MaxStreamValueAgeRounds)
+		require.Nil(t, snap)
+		require.Contains(t, reason, "past the reuse horizon")
+		require.Equal(t, uint64(1), p.Misses())
+	})
+}
+
+// Test_blobPump_TakeDoesNotWaitForInFlightCycle asserts Observation never
+// blocks on the pump: with a cycle in flight, Take reuses what is parked, or
+// misses when nothing is.
+func Test_blobPump_TakeDoesNotWaitForInFlightCycle(t *testing.T) {
 	ds := &gatedDataSource{release: make(chan struct{}), entered: make(chan struct{})}
+	defer close(ds.release)
 	p := testPump(t, ds, newFakeBroadcaster())
-	p.inFlightWait = tests.WaitTimeout(t)
 	p.SetInput(pumpInputFor(2))
 
-	old := &blobSnapshot{blobHandleBytes: []byte{1}, cycleStartSeqNr: 2, blobExpirationHintSeqNr: 2 + DefaultBlobLifetimeRounds}
-	p.park(old)
-	snap, _ := p.Take(t.Context(), 3)
-	require.Same(t, old, snap)
+	snap, reason := p.Take(2)
+	require.Nil(t, snap)
+	require.Equal(t, "no snapshot parked", reason)
 	select {
 	case <-ds.entered:
 	case <-time.After(tests.WaitTimeout(t)):
 		t.Fatal("DataSource.Observe was never called")
 	}
 
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		close(ds.release)
-	}()
-	snap, reason := p.Take(t.Context(), 4)
-	require.NotNil(t, snap, reason)
-	require.NotSame(t, old, snap, "Take reused the old snapshot instead of waiting for the cycle")
-	require.Zero(t, p.Reuses())
-}
+	snap, reason = p.Take(2)
+	require.Nil(t, snap)
+	require.Equal(t, "cycle in flight", reason)
 
-func Test_blobPump_OffersSnapshotWhileFetchable(t *testing.T) {
-	// The only local gate: the blob must stay fetchable for
-	// BlobFetchMarginRounds past the round that references it. Freshness is
-	// the state transition's call.
-	park := func(p *blobPump, hint uint64) {
-		p.park(&blobSnapshot{blobHandleBytes: []byte{1}, cycleStartSeqNr: 2, blobExpirationHintSeqNr: hint})
-	}
-
-	t.Run("offered up to the margin", func(t *testing.T) {
-		p := testPump(t, mockDS(), newFakeBroadcaster())
-		for seqNr := uint64(3); seqNr+BlobFetchMarginRounds <= 2+DefaultBlobLifetimeRounds; seqNr++ {
-			park(p, 2+DefaultBlobLifetimeRounds)
-			snap, reason := p.Take(t.Context(), seqNr)
-			require.NotNil(t, snap, "seqNr %d: %s", seqNr, reason)
-		}
-		require.Zero(t, p.Misses())
-	})
-
-	t.Run("withheld inside the margin", func(t *testing.T) {
-		p := testPump(t, mockDS(), newFakeBroadcaster())
-		park(p, 2+DefaultBlobLifetimeRounds)
-		snap, reason := p.Take(t.Context(), 2+DefaultBlobLifetimeRounds-BlobFetchMarginRounds+1)
-		require.Nil(t, snap)
-		require.Contains(t, reason, "expires too soon")
-		require.Equal(t, uint64(1), p.Misses())
-	})
-
-	t.Run("withheld past expiry", func(t *testing.T) {
-		p := testPump(t, mockDS(), newFakeBroadcaster())
-		park(p, 6)
-		snap, reason := p.Take(t.Context(), 7)
-		require.Nil(t, snap)
-		require.Contains(t, reason, "expires too soon")
-	})
-
-	t.Run("withheld past the round age bound even while fetchable", func(t *testing.T) {
-		// A long lifetime, or a broadcast retry that landed rounds late, keeps
-		// the blob fetchable past the age bound the state transition applies.
-		p := testPump(t, mockDS(), newFakeBroadcaster())
-		park(p, 2+MaxBlobLifetimeRounds)
-		snap, reason := p.Take(t.Context(), 2+MaxStreamValueAgeRounds)
-		require.NotNil(t, snap, reason)
-		park(p, 2+MaxBlobLifetimeRounds)
-		snap, reason = p.Take(t.Context(), 2+MaxStreamValueAgeRounds+1)
-		require.Nil(t, snap)
-		require.Contains(t, reason, "past the stream value age bound")
-		require.Equal(t, uint64(1), p.Misses())
-	})
-
-	t.Run("the default lifetime covers the reuse horizon", func(t *testing.T) {
-		// A snapshot gathered during round N is first offered at N+1 and must
-		// still be offered at N+SnapshotReuseRounds.
-		snap := &blobSnapshot{cycleStartSeqNr: 2, blobExpirationHintSeqNr: 2 + DefaultBlobLifetimeRounds}
-		require.True(t, snap.isFetchableAtSeqNr(2+SnapshotReuseRounds))
-		require.False(t, snap.isFetchableAtSeqNr(2+SnapshotReuseRounds+1))
-	})
+	old := &blobSnapshot{blobHandleBytes: []byte{1}, cycleStartSeqNr: 2}
+	p.park(old)
+	snap, _ = p.Take(3)
+	require.Same(t, old, snap)
+	snap, reason = p.Take(4)
+	require.Same(t, old, snap, reason)
+	require.Equal(t, uint64(1), p.Reuses())
 }
 
 // Test_blobPump_ParksNothingOnFailure covers both failure modes: a data-source
@@ -261,11 +240,11 @@ func Test_blobPump_ParksNothingOnFailure(t *testing.T) {
 		ds.err = errors.New("bridge down")
 		p := testPump(t, ds, newFakeBroadcaster())
 		p.SetInput(pumpInputFor(2))
-		_, _ = p.Take(t.Context(), 2)
+		_, _ = p.Take(2)
 
 		require.Eventually(t, func() bool { return ds.observeCount() >= 1 }, tests.WaitTimeout(t), 10*time.Millisecond)
 		require.Zero(t, p.Cycles())
-		snap, _ := p.Take(t.Context(), 3)
+		snap, _ := p.Take(3)
 		require.Nil(t, snap)
 	})
 
@@ -277,11 +256,11 @@ func Test_blobPump_ParksNothingOnFailure(t *testing.T) {
 		}()
 		p := testPump(t, mockDS(), bc)
 		p.SetInput(pumpInputFor(2))
-		_, _ = p.Take(t.Context(), 2)
+		_, _ = p.Take(2)
 
 		require.Eventually(t, func() bool { return bc.Broadcasts() >= 1 }, tests.WaitTimeout(t), 10*time.Millisecond)
 		require.Zero(t, p.Cycles())
-		snap, _ := p.Take(t.Context(), 3)
+		snap, _ := p.Take(3)
 		require.Nil(t, snap)
 	})
 }
@@ -300,7 +279,7 @@ func Test_blobPump_SkipsIdleInput(t *testing.T) {
 			p := testPump(t, ds, bc)
 			p.SetInput(in)
 			for i := 0; i < 3; i++ {
-				_, _ = p.Take(t.Context(), 2)
+				_, _ = p.Take(2)
 			}
 			// Give the loop a chance to run the kicked cycles.
 			require.Never(t, func() bool { return ds.observeCount() > 0 || bc.Broadcasts() > 0 }, 100*time.Millisecond, 10*time.Millisecond)
@@ -318,7 +297,7 @@ func Test_blobPump_SingleFlight(t *testing.T) {
 	p.SetInput(pumpInputFor(2))
 
 	for i := 0; i < 10; i++ {
-		_, _ = p.Take(t.Context(), 2)
+		_, _ = p.Take(2)
 	}
 	require.Eventually(t, func() bool { return ds.started() >= 1 }, tests.WaitTimeout(t), 10*time.Millisecond)
 	require.Never(t, func() bool { return ds.concurrent() > 1 }, 100*time.Millisecond, 10*time.Millisecond)
@@ -350,67 +329,6 @@ func (g *gatedDataSource) Observe(ctx context.Context, sv protocol.StreamValues,
 	return nil
 }
 
-// Test_blobPump_TakeWaitsForInFlightCycle covers the rescue path: a Take that
-// finds nothing parked while a cycle is gathering waits for that cycle instead
-// of missing the round outright. The data source is released only once the
-// second Take is already waiting, so the snapshot can only have been served by
-// the wait.
-func Test_blobPump_TakeWaitsForInFlightCycle(t *testing.T) {
-	ds := &gatedDataSource{release: make(chan struct{}), entered: make(chan struct{})}
-	p := testPump(t, ds, newFakeBroadcaster())
-	p.inFlightWait = tests.WaitTimeout(t)
-
-	// The first Take only kicks the cycle: nothing is in flight yet, so there is
-	// nothing for it to wait on.
-	p.SetInput(pumpInputFor(2))
-	snap, reason := p.Take(t.Context(), 2)
-	require.Nil(t, snap)
-	require.Equal(t, "no snapshot parked", reason)
-
-	select {
-	case <-ds.entered:
-	case <-time.After(tests.WaitTimeout(t)):
-		t.Fatal("DataSource.Observe was never called")
-	}
-	require.True(t, p.inFlight.Load())
-
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		close(ds.release)
-	}()
-
-	snap, reason = p.Take(t.Context(), 2)
-	require.NotNil(t, snap, "Take did not wait for the in-flight cycle: %s", reason)
-	require.Empty(t, reason)
-}
-
-// Test_blobPump_TakeWaitFallsThroughOnTimeout asserts the wait is bounded and
-// the miss path stays the fallback: a cycle that does not park in time still
-// misses the round rather than holding up the observation.
-func Test_blobPump_TakeWaitFallsThroughOnTimeout(t *testing.T) {
-	ds := &gatedDataSource{release: make(chan struct{}), entered: make(chan struct{})}
-	defer close(ds.release)
-
-	p := testPump(t, ds, newFakeBroadcaster())
-	p.inFlightWait = 50 * time.Millisecond
-
-	p.SetInput(pumpInputFor(2))
-	_, _ = p.Take(t.Context(), 2)
-	select {
-	case <-ds.entered:
-	case <-time.After(tests.WaitTimeout(t)):
-		t.Fatal("DataSource.Observe was never called")
-	}
-
-	start := time.Now()
-	snap, reason := p.Take(t.Context(), 2)
-	elapsed := time.Since(start)
-	require.Nil(t, snap)
-	require.Equal(t, "cycle in flight", reason)
-	require.GreaterOrEqual(t, elapsed, p.inFlightWait, "Take returned before the wait elapsed")
-	require.Less(t, elapsed, 10*p.inFlightWait, "Take waited well past its bound")
-}
-
 // Test_blobPump_RoundPeriodOnlyMeasuresConsecutiveRounds pins the cadence
 // estimate to gaps that really are one round wide: rounds that observe no
 // streams skip Take, and folding the wider gap they leave would inflate the
@@ -424,8 +342,8 @@ func Test_blobPump_ExpectedMissesAreNotCounted(t *testing.T) {
 	t.Run("disabled pump", func(t *testing.T) {
 		p := testPump(t, nil, nil)
 
-		for i := 0; i < 2*MissStreakLogThreshold; i++ {
-			snap, reason := p.Take(t.Context(), 2)
+		for i := 0; i < 2*missStreakLogThreshold; i++ {
+			snap, reason := p.Take(2)
 			require.Nil(t, snap)
 			require.Equal(t, "blob pump disabled", reason)
 		}
@@ -437,7 +355,7 @@ func Test_blobPump_ExpectedMissesAreNotCounted(t *testing.T) {
 		p := testPump(t, mockDS(), newFakeBroadcaster())
 		p.SetInput(pumpInput{streams: nil, seqNr: 2, lifeCycleStage: protocol.LifeCycleStageProduction})
 
-		snap, reason := p.Take(t.Context(), 2)
+		snap, reason := p.Take(2)
 		require.Nil(t, snap)
 		require.Equal(t, "nothing to observe this round", reason)
 		require.Zero(t, p.Misses())
@@ -448,72 +366,12 @@ func Test_blobPump_ExpectedMissesAreNotCounted(t *testing.T) {
 		p := testPump(t, mockDS(), newFakeBroadcaster())
 		p.SetInput(pumpInput{streams: []llotypes.StreamID{100}, seqNr: 2, lifeCycleStage: protocol.LifeCycleStageRetired})
 
-		snap, reason := p.Take(t.Context(), 2)
+		snap, reason := p.Take(2)
 		require.Nil(t, snap)
 		require.Equal(t, "nothing to observe this round", reason)
 		require.Zero(t, p.Misses())
 		require.Zero(t, p.missStreak.Load())
 	})
-}
-
-// Test_blobPump_TakeWaitHonoursContext asserts a canceled round context ends
-// the in-flight wait early: OCR3.1 does not bound Observation, so cancellation
-// is the only thing that can cut this wait short.
-func Test_blobPump_TakeWaitHonoursContext(t *testing.T) {
-	ds := &gatedDataSource{release: make(chan struct{}), entered: make(chan struct{})}
-	defer close(ds.release)
-
-	p := testPump(t, ds, newFakeBroadcaster())
-	p.inFlightWait = tests.WaitTimeout(t)
-
-	p.SetInput(pumpInputFor(2))
-	_, _ = p.Take(t.Context(), 2)
-	select {
-	case <-ds.entered:
-	case <-time.After(tests.WaitTimeout(t)):
-		t.Fatal("DataSource.Observe was never called")
-	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-
-	start := time.Now()
-	snap, reason := p.Take(ctx, 2)
-	elapsed := time.Since(start)
-	require.Nil(t, snap)
-	require.Equal(t, "cycle in flight", reason)
-	require.Less(t, elapsed, p.inFlightWait/2, "Take ignored the canceled context")
-}
-
-// Test_blobPump_TakeWaitReportsCycleAfterItEnds pins the miss reason for a
-// round that waited: the cycle it waited on can finish empty and clear the
-// in-flight flag before the wait expires, and the round still belongs to that
-// cycle rather than to an absent snapshot.
-func Test_blobPump_TakeWaitReportsCycleAfterItEnds(t *testing.T) {
-	ds := &gatedDataSource{release: make(chan struct{}), entered: make(chan struct{}), err: errors.New("boom")}
-	p := testPump(t, ds, newFakeBroadcaster())
-	p.inFlightWait = 500 * time.Millisecond
-
-	p.SetInput(pumpInputFor(2))
-	_, _ = p.Take(t.Context(), 2)
-	select {
-	case <-ds.entered:
-	case <-time.After(tests.WaitTimeout(t)):
-		t.Fatal("DataSource.Observe was never called")
-	}
-
-	// Fail the cycle while the next Take is waiting on it.
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		close(ds.release)
-	}()
-
-	// The reason is resolved inside Take, before its deferred kick starts the
-	// next cycle, so it is the only assertable evidence here: reading inFlight
-	// after Take returns would race that new cycle.
-	snap, reason := p.Take(t.Context(), 2)
-	require.Nil(t, snap)
-	require.Equal(t, "cycle in flight", reason)
 }
 
 func Test_observableStreams(t *testing.T) {
@@ -543,7 +401,7 @@ func Test_blobPump_DisabledIsInert(t *testing.T) {
 		p := testPump(t, ds, nil)
 		p.SetInput(pumpInputFor(2))
 		for i := 0; i < 3; i++ {
-			snap, reason := p.Take(t.Context(), 2)
+			snap, reason := p.Take(2)
 			require.Nil(t, snap)
 			require.Equal(t, "blob pump disabled", reason)
 		}
@@ -555,7 +413,7 @@ func Test_blobPump_DisabledIsInert(t *testing.T) {
 		bc := newFakeBroadcaster()
 		p := testPump(t, nil, bc)
 		p.SetInput(pumpInputFor(2))
-		snap, reason := p.Take(t.Context(), 2)
+		snap, reason := p.Take(2)
 		require.Nil(t, snap)
 		require.Equal(t, "blob pump disabled", reason)
 		require.Zero(t, bc.Broadcasts())
@@ -577,13 +435,13 @@ func Test_blobPump_SurvivesDataSourcePanic(t *testing.T) {
 	p := testPump(t, ds, newFakeBroadcaster())
 
 	p.SetInput(pumpInputFor(2))
-	_, _ = p.Take(t.Context(), 2)
+	_, _ = p.Take(2)
 	require.Eventually(t, func() bool { return ds.calls.Load() >= 1 }, tests.WaitTimeout(t), 10*time.Millisecond)
 	require.Zero(t, p.Cycles())
 
 	// Pump goroutine is still alive: a second kick still reaches the DataSource.
 	p.SetInput(pumpInputFor(3))
-	_, _ = p.Take(t.Context(), 3)
+	_, _ = p.Take(3)
 	require.Eventually(t, func() bool { return ds.calls.Load() >= 2 }, tests.WaitTimeout(t), 10*time.Millisecond)
 	// Take kicks before it returns, so the last kicked cycle may still be
 	// running; it must unwind rather than leave the flag stuck.
@@ -618,14 +476,13 @@ func Test_blobPump_CloseDoesNotHangOnStuckDataSource(t *testing.T) {
 		ds:                 ds,
 		observationTimeout: time.Minute,
 		broadcastTimeout:   time.Second,
-		blobLifetimeRounds: DefaultBlobLifetimeRounds,
 	})
-	require.Equal(t, closeTimeoutSlackMultiplier*time.Minute, p.closeTimeout, "closeTimeout must derive from the longer of the cycle timeouts")
+	require.Equal(t, pumpCloseTimeout, p.closeTimeout, "closeTimeout must not derive from the cycle timeouts")
 	p.closeTimeout = 100 * time.Millisecond
 	p.Start()
 
 	p.SetInput(pumpInputFor(2))
-	p.Take(t.Context(), 2)
+	p.Take(2)
 	select {
 	case <-ds.entered:
 	case <-time.After(tests.WaitTimeout(t)):
@@ -642,77 +499,141 @@ func Test_blobPump_CloseDoesNotHangOnStuckDataSource(t *testing.T) {
 	}
 }
 
-// flakyBroadcaster fails the first failures broadcasts and then delegates. It
-// also runs onAttempt before each call, so a test can move the round forward
-// between attempts.
+// flakyBroadcaster fails the first failures broadcasts and then delegates.
 type flakyBroadcaster struct {
 	*llotest.BlobBroadcastFetcher
-	failures  atomic.Int64
-	onAttempt func(attempt int)
-	attempts  atomic.Int64
+	failures atomic.Int64
+	attempts atomic.Int64
 }
 
 func (f *flakyBroadcaster) BroadcastBlob(ctx context.Context, payload []byte, hint ocr3_1types.BlobExpirationHint) (ocr3_1types.BlobHandle, error) {
-	attempt := int(f.attempts.Add(1))
-	if f.onAttempt != nil {
-		f.onAttempt(attempt)
-	}
+	f.attempts.Add(1)
 	if f.failures.Add(-1) >= 0 {
 		return ocr3_1types.BlobHandle{}, errors.New("broadcast unavailable")
 	}
 	return f.BlobBroadcastFetcher.BroadcastBlob(ctx, payload, hint)
 }
 
-// Test_blobPump_RetriesFailedBroadcast covers the recovery this retry exists
-// for: values gathered fine are not thrown away because the transport refused
-// the first broadcast.
-func Test_blobPump_RetriesFailedBroadcast(t *testing.T) {
+// Test_blobPump_DoesNotRetryFailedBroadcast asserts a failed broadcast ends
+// the cycle with nothing parked, and the next round's kick reads fresh values
+// instead of resending the old ones.
+func Test_blobPump_DoesNotRetryFailedBroadcast(t *testing.T) {
 	ds := mockDS()
 	bc := &flakyBroadcaster{BlobBroadcastFetcher: newFakeBroadcaster()}
 	bc.failures.Store(1)
 
 	p := testPump(t, ds, bc)
 	p.SetInput(pumpInputFor(2))
-	_, _ = p.Take(t.Context(), 2)
+	_, _ = p.Take(2)
+
+	require.Eventually(t, func() bool { return bc.attempts.Load() == 1 && !p.inFlight.Load() }, tests.WaitTimeout(t), 10*time.Millisecond)
+	require.Zero(t, p.Cycles())
+
+	p.SetInput(pumpInputFor(3))
+	snap, _ := p.Take(3)
+	require.Nil(t, snap)
 
 	require.Eventually(t, func() bool { return p.Cycles() >= 1 }, tests.WaitTimeout(t), 10*time.Millisecond)
-	require.EqualValues(t, 2, bc.attempts.Load(), "the failed attempt must be retried, once")
-
-	snap, reason := p.Take(t.Context(), 3)
+	require.EqualValues(t, 2, bc.attempts.Load())
+	snap, reason := p.Take(4)
 	require.NotNil(t, snap, reason)
-	require.EqualValues(t, 2, snap.cycleStartSeqNr, "the retry does not change the round the values were gathered for")
+	require.EqualValues(t, 3, snap.cycleStartSeqNr, "the next cycle gathered fresh values")
 }
 
-// Test_blobPump_BroadcastRetryRefreshesExpiry asserts a retry that lands after
-// the round moved on hands peers a hint derived from the current round, not
-// from the round the values were gathered for.
-func Test_blobPump_BroadcastRetryRefreshesExpiry(t *testing.T) {
-	ds := mockDS()
-	inner := newFakeBroadcaster()
-	bc := &flakyBroadcaster{BlobBroadcastFetcher: inner}
-	bc.failures.Store(1)
+// advancingDataSource publishes a later round to the pump while it observes, as
+// rounds do when DataSource.Observe is slow.
+type advancingDataSource struct {
+	*mockDataSource
+	advance func()
+}
 
-	var p *blobPump
-	bc.onAttempt = func(attempt int) {
-		if attempt == 1 {
-			// Rounds advanced while the first attempt was failing.
-			p.SetInput(pumpInputFor(5))
-		}
+func (a *advancingDataSource) Observe(ctx context.Context, sv protocol.StreamValues, opts DSOpts) error {
+	a.advance()
+	return a.mockDataSource.Observe(ctx, sv, opts)
+}
+
+// Test_blobPump_SkipsBroadcastPastReuseHorizon asserts a cycle that reaches
+// the broadcast after the last round that could reference its values
+// broadcasts nothing, and one that reaches it in time hints the blob to expire
+// at the end of the horizon.
+func Test_blobPump_SkipsBroadcastPastReuseHorizon(t *testing.T) {
+	run := func(t *testing.T, advanceTo uint64) (*blobPump, *llotest.BlobBroadcastFetcher) {
+		inner := newFakeBroadcaster()
+		var p *blobPump
+		ds := &advancingDataSource{mockDataSource: mockDS(), advance: func() { p.SetInput(pumpInputFor(advanceTo)) }}
+		p = testPump(t, ds, inner)
+		p.SetInput(pumpInputFor(2))
+		_, _ = p.Take(2)
+		require.Eventually(t, func() bool { return !p.inFlight.Load() && ds.observeCount() >= 1 }, tests.WaitTimeout(t), 10*time.Millisecond)
+		return p, inner
 	}
-	p = testPump(t, ds, bc)
+
+	t.Run("within the horizon", func(t *testing.T) {
+		p, inner := run(t, 1+MaxStreamValueAgeRounds)
+		require.Eventually(t, func() bool { return p.Cycles() >= 1 }, tests.WaitTimeout(t), 10*time.Millisecond)
+		hints := inner.Hints()
+		require.NotEmpty(t, hints)
+		require.Equal(t, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 2 + MaxStreamValueAgeRounds + blobFetchMarginRounds}, hints[0])
+	})
+
+	t.Run("past the horizon", func(t *testing.T) {
+		p, inner := run(t, 2+MaxStreamValueAgeRounds)
+		require.Zero(t, p.Cycles())
+		require.Empty(t, inner.Hints())
+	})
+}
+
+// stuckBroadcaster blocks every broadcast until its context is done, as a
+// broadcast that cannot collect a quorum does.
+type stuckBroadcaster struct {
+	*llotest.BlobBroadcastFetcher
+	entered chan struct{}
+	cause   chan error
+}
+
+func (b *stuckBroadcaster) BroadcastBlob(ctx context.Context, _ []byte, _ ocr3_1types.BlobExpirationHint) (ocr3_1types.BlobHandle, error) {
+	close(b.entered)
+	<-ctx.Done()
+	b.cause <- context.Cause(ctx)
+	return ocr3_1types.BlobHandle{}, ctx.Err()
+}
+
+// Test_blobPump_CancelsBroadcastPastReuseHorizon asserts a broadcast still in
+// progress when the rounds move past its values' reuse horizon is cancelled,
+// rather than holding the pump until the broadcast deadline.
+func Test_blobPump_CancelsBroadcastPastReuseHorizon(t *testing.T) {
+	bc := &stuckBroadcaster{BlobBroadcastFetcher: newFakeBroadcaster(), entered: make(chan struct{}), cause: make(chan error, 1)}
+	p := testPump(t, mockDS(), bc)
+	p.broadcastTimeout = time.Hour
 	p.SetInput(pumpInputFor(2))
-	_, _ = p.Take(t.Context(), 2)
+	_, _ = p.Take(2)
 
-	require.Eventually(t, func() bool { return p.Cycles() >= 1 }, tests.WaitTimeout(t), 10*time.Millisecond)
-	hints := inner.Hints()
-	require.Len(t, hints, 1)
-	require.Equal(t, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 5 + DefaultBlobLifetimeRounds}, hints[0])
+	select {
+	case <-bc.entered:
+	case <-time.After(tests.WaitTimeout(t)):
+		t.Fatal("BroadcastBlob was never called")
+	}
 
-	// Fetchability moved forward. The cycle the values belong to did not.
-	snap, reason := p.Take(t.Context(), 3)
-	require.NotNil(t, snap, reason)
-	require.EqualValues(t, 2, snap.cycleStartSeqNr)
-	require.EqualValues(t, 5+DefaultBlobLifetimeRounds, snap.blobExpirationHintSeqNr)
+	// A snapshot parked now could still be taken at the last round of the
+	// horizon: the broadcast keeps going.
+	p.SetInput(pumpInputFor(1 + MaxStreamValueAgeRounds))
+	select {
+	case err := <-bc.cause:
+		t.Fatalf("broadcast cancelled within the horizon: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// The last round of the horizon has started, so a snapshot parked now could
+	// only be taken after it.
+	p.SetInput(pumpInputFor(2 + MaxStreamValueAgeRounds))
+	select {
+	case err := <-bc.cause:
+		require.ErrorIs(t, err, errPastReuseHorizon)
+	case <-time.After(tests.WaitTimeout(t)):
+		t.Fatal("broadcast was not cancelled past the horizon")
+	}
+	require.Eventually(t, func() bool { return !p.inFlight.Load() }, tests.WaitTimeout(t), 10*time.Millisecond)
+	require.Zero(t, p.Cycles())
 }
 
 // slowDataSource spends its whole deadline before returning values, as the
@@ -752,62 +673,14 @@ func Test_blobPump_BroadcastHasItsOwnDeadline(t *testing.T) {
 		ds:                 ds,
 		observationTimeout: 20 * time.Millisecond,
 		broadcastTimeout:   tests.WaitTimeout(t),
-		blobLifetimeRounds: DefaultBlobLifetimeRounds,
 	})
 	p.Start()
 	t.Cleanup(func() { assert.True(t, p.Close(), "pump did not stop cleanly") })
 
 	p.SetInput(pumpInputFor(2))
-	_, _ = p.Take(t.Context(), 2)
+	_, _ = p.Take(2)
 
 	require.Eventually(t, func() bool { return p.Cycles() >= 1 }, tests.WaitTimeout(t), 10*time.Millisecond)
-	snap, reason := p.Take(t.Context(), 3)
+	snap, reason := p.Take(3)
 	require.NotNil(t, snap, reason)
-}
-
-// Test_blobPump_BroadcastRetriesAreBounded asserts a transport that stays down
-// costs a bounded number of attempts and parks nothing.
-func Test_blobPump_BroadcastRetriesAreBounded(t *testing.T) {
-	ds := mockDS()
-	bc := &flakyBroadcaster{BlobBroadcastFetcher: newFakeBroadcaster()}
-	bc.failures.Store(1 << 30)
-
-	p := testPump(t, ds, bc)
-	p.SetInput(pumpInputFor(2))
-	_, _ = p.Take(t.Context(), 2)
-
-	require.Eventually(t, func() bool { return bc.attempts.Load() >= BlobBroadcastAttempts }, tests.WaitTimeout(t), 10*time.Millisecond)
-	require.Zero(t, p.Cycles())
-	snap, _ := p.Take(t.Context(), 3)
-	require.Nil(t, snap)
-}
-
-func Test_ResolveBlobLifetimeRounds(t *testing.T) {
-	t.Run("applies the default", func(t *testing.T) {
-		life, err := ResolveBlobLifetimeRounds(0)
-		require.NoError(t, err)
-		assert.Equal(t, uint64(DefaultBlobLifetimeRounds), life)
-	})
-
-	t.Run("rejects a lifetime below the minimum", func(t *testing.T) {
-		_, err := ResolveBlobLifetimeRounds(MinBlobLifetimeRounds - 1)
-		require.ErrorContains(t, err, "below MinBlobLifetimeRounds")
-	})
-
-	t.Run("rejects a lifetime past the maximum", func(t *testing.T) {
-		_, err := ResolveBlobLifetimeRounds(MaxBlobLifetimeRounds + 1)
-		require.ErrorContains(t, err, "exceeds MaxBlobLifetimeRounds")
-	})
-
-	t.Run("accepts the bounds", func(t *testing.T) {
-		for _, v := range []uint64{MinBlobLifetimeRounds, MaxBlobLifetimeRounds} {
-			life, err := ResolveBlobLifetimeRounds(v)
-			require.NoError(t, err)
-			assert.Equal(t, v, life)
-		}
-	})
-
-	t.Run("the default leaves room for reuse", func(t *testing.T) {
-		require.GreaterOrEqual(t, DefaultBlobLifetimeRounds-BlobFetchMarginRounds, SnapshotReuseRounds)
-	})
 }

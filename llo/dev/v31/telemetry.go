@@ -52,7 +52,6 @@ func makeOutcomeTelemetry(out precursor, configDigest ocrtypes.ConfigDigest, seq
 		DonId:                           donID,
 		MinContributions:                uint32(minContributions),
 		StreamsFiltered:                 uint32(freshness.streamsFiltered),    //nolint:gosec // G115 bounded by stream count
-		StreamsFallenBack:               uint32(freshness.streamsFallenBack),  //nolint:gosec // G115 bounded by stream count
 		ContributionsStale:              uint32(freshness.contributionsStale), //nolint:gosec // G115 bounded by N times streams
 	}
 	for id, cd := range out.ChannelDefinitions {
@@ -302,6 +301,7 @@ func (t *attributedObservationTelemeter) makeTelemetry(seqNr, agreedTs uint64, a
 			AgreedObservationTimestampNanoseconds: agreedTs,
 			CycleStartSeqNr:                       ao.obs.CycleStartSeqNr,
 			AgreedCycleStartTimestampNanoseconds:  ao.agreedCycleStartTimestampNanos,
+			ObservedTimestampNanoseconds:          ao.obs.ObservedTimestampNanoseconds,
 		}
 	}
 

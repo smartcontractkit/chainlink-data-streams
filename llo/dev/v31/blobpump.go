@@ -2,6 +2,7 @@ package llo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"strconv"
@@ -24,83 +25,36 @@ import (
 
 // Defaults for the blob pump. See PluginFactoryParams for the overrides.
 const (
-	// BlobFetchMarginRounds is how many rounds a blob must stay fetchable past
-	// the round that references it, so slow or lagging peers can still fetch
-	// it. Take offers a snapshot only while its blob expires at least this many
-	// rounds after the current one.
-	BlobFetchMarginRounds = 3
-	// DefaultBlobLifetimeRounds is the expiration hint passed to BroadcastBlob,
-	// in rounds after the cycle that produced the blob started. After it peers
-	// can no longer fetch the blob and the handle in an observation resolves to
-	// nothing. A snapshot can be offered for BlobLifetimeRounds minus
-	// BlobFetchMarginRounds rounds, so the default leaves room for
-	// SnapshotReuseRounds. It does not bound staleness: the state transition
-	// does, from replicated data (see freshness.go).
-	DefaultBlobLifetimeRounds = BlobFetchMarginRounds + SnapshotReuseRounds
-	// MinBlobLifetimeRounds is the smallest lifetime that lets a snapshot be
-	// offered for one round.
-	MinBlobLifetimeRounds = BlobFetchMarginRounds + 1
-	// MaxBlobLifetimeRounds bounds BlobLifetimeRounds. The pump broadcasts
-	// roughly one blob per round, so the unexpired-blob budget declared to
-	// libocr grows with the lifetime; this keeps that budget sane.
-	MaxBlobLifetimeRounds = 64
-	// BlobBroadcastAttempts is how many times one cycle tries to broadcast the
-	// payload it gathered.
-	BlobBroadcastAttempts = 3
-	// BlobBroadcastRetryBackoff is the wait before the second broadcast attempt,
-	// doubled for each attempt after it. All attempts share the cycle's
-	// broadcast timeout, so this cannot extend how long a cycle runs.
-	BlobBroadcastRetryBackoff = 50 * time.Millisecond
-	// DefaultBlobBroadcastTimeoutMultiplier scales the pump's observation
-	// timeout into the default broadcast timeout. BroadcastBlob returns only
-	// once a quorum of peers has fetched, stored and signed the blob, at least
-	// two network round trips, so it gets its own deadline rather than what
-	// DataSource.Observe left of the observation timeout.
-	DefaultBlobBroadcastTimeoutMultiplier = 5
-	// MissStreakLogThreshold is how many consecutive rounds may find no usable
+	// defaultBlobBroadcastTimeout is the deadline of a BroadcastBlob call
+	// unless configured. BroadcastBlob returns only once a quorum of peers has
+	// fetched, stored and signed the blob, at least two network round trips.
+	// Large on purpose: one slow broadcast usually means the next is
+	// slow too and cancellation is ensured by the MaxStreamValueAgeRounds limit.
+	defaultBlobBroadcastTimeout = 10 * time.Second
+	// missStreakLogThreshold is how many consecutive rounds may find no usable
 	// snapshot before the pump escalates from debug to error logging. A node
 	// that never contributes stream values is a silent failure otherwise.
-	MissStreakLogThreshold = 5
-	// BlobReapingMarginRounds is added to blobLifetimeRounds when deriving the
-	// per-oracle unexpired-blob budget, covering blobs that are expired but not
-	// yet reaped (reaping is asynchronous, on the order of tens of seconds).
-	BlobReapingMarginRounds = 16
-	// MinPerOracleUnexpiredBlobCount is the floor for the derived budget.
-	MinPerOracleUnexpiredBlobCount = 32
-	// closeTimeoutSlackMultiplier scales the longer of the pump's observation
-	// and broadcast timeouts into how long Close waits for an in-flight cycle.
-	closeTimeoutSlackMultiplier = 5
-	// minCloseTimeout fixes the minimum time Close waits waits for an in-flight cycle.
-	minCloseTimeout = 1 * time.Second
-	// defaultBlobInFlightWaitFactor scales MaxDurationObservation into how long
-	// Take waits for a cycle that is already in flight to park. Overridden by
-	// PluginFactoryParams.BlobInFlightWaitFactor.
-	defaultBlobInFlightWaitFactor = 8
+	missStreakLogThreshold = 5
+	// blobFetchMarginRounds is how many rounds a blob outlives the last round
+	// that may reference it. Seeders stop serving a blob once its expiry round
+	// commits, so without a margin an honest peer that has not fetched it by
+	// the time the last referencing round commits fails that round and falls
+	// back to state sync.
+	blobFetchMarginRounds = 3
+	// perOracleUnexpiredBlobCount is the per-oracle unexpired blob budget
+	// declared to libocr. Peers count a blob from its offer until libocr reaps
+	// it, not until it expires. libocr learns the committed seqNr about once a
+	// second and reaps after that, so a blob counts for its
+	// MaxStreamValueAgeRounds + blobFetchMarginRounds rounds plus up to about
+	// two seconds. At one blob per 50ms round that is about 50 blobs. A peer
+	// rejects offers past the budget, which fails the broadcast.
+	perOracleUnexpiredBlobCount = 64
+	// pumpCloseTimeout is how long Close waits for an in-flight cycle to
+	// unwind. Close cancels the cycle first, so the wait only matters for a
+	// DataSource or broadcaster that ignores cancellation, and the cycle
+	// deadlines do not apply to it.
+	pumpCloseTimeout = 5 * time.Second
 )
-
-// perOracleUnexpiredBlobCount derives the per-oracle unexpired-blob budget from
-// the configured blob lifetime: one blob per round, plus a reaping margin.
-func perOracleUnexpiredBlobCount(blobLifetimeRounds uint64) int {
-	n := int(blobLifetimeRounds) + BlobReapingMarginRounds
-	return max(n, MinPerOracleUnexpiredBlobCount)
-}
-
-// ResolveBlobLifetimeRounds applies the default to the blob lifetime knob and
-// bounds it to [MinBlobLifetimeRounds, MaxBlobLifetimeRounds]. Shared with
-// plugin config validation so a job spec is rejected at create time rather
-// than at plugin startup.
-func ResolveBlobLifetimeRounds(blobLifetimeRounds uint64) (uint64, error) {
-	if blobLifetimeRounds == 0 {
-		blobLifetimeRounds = DefaultBlobLifetimeRounds
-	}
-	if blobLifetimeRounds < MinBlobLifetimeRounds {
-		return 0, fmt.Errorf("BlobLifetimeRounds (%d) is below MinBlobLifetimeRounds (%d): a snapshot could never be offered with %d rounds of fetch margin", blobLifetimeRounds, MinBlobLifetimeRounds, BlobFetchMarginRounds)
-	}
-	if blobLifetimeRounds > MaxBlobLifetimeRounds {
-		return 0, fmt.Errorf("BlobLifetimeRounds (%d) exceeds MaxBlobLifetimeRounds (%d)", blobLifetimeRounds, MaxBlobLifetimeRounds)
-	}
-	return blobLifetimeRounds, nil
-}
 
 // pumpInput is the round context the pump needs, published by Observation.
 type pumpInput struct {
@@ -125,11 +79,6 @@ type blobSnapshot struct {
 	// travels in the blob payload, where the state transition reads it to
 	// judge the values' age.
 	cycleStartSeqNr uint64
-	// blobExpirationHintSeqNr is the expiration hint given to the blob
-	// transport: peers cannot fetch the blob at or beyond this sequence number.
-	// Not derivable from cycleStartSeqNr, since a broadcast retry recomputes
-	// the hint from the round current at that attempt.
-	blobExpirationHintSeqNr uint64
 	// requestedStreams and observedStreams are how many streams the cycle was
 	// asked for and how many the blob carries a value for (for logging).
 	requestedStreams int
@@ -143,20 +92,20 @@ type blobSnapshot struct {
 // (or discards) a snapshot, so the pump rate tracks the round rate without
 // needing to know deltaRound, and no blob is broadcast that no round asked for.
 // Cycles are serial, so there is never more than one DataSource.Observe in
-// flight. There is deliberately no idle watchdog: a snapshot's fetchability is
-// bounded by sequence number, so refreshing while no rounds are running would
+// flight. There is deliberately no idle watchdog: a snapshot's reuse horizon is
+// counted in sequence numbers, so refreshing while no rounds are running would
 // only pile up blobs.
 //
 // The latest parked snapshot is kept until a newer one parks, and may be
 // referenced by several rounds: a cycle that runs longer than a round costs
-// nothing as long as the previous values are still fetchable, instead of a
+// nothing while the previous snapshot is within its reuse horizon, instead of a
 // round with no stream values. A newly parked snapshot always replaces the
 // previous one, taken or not.
 //
 // The pump does not judge whether a snapshot's values are still fresh. That
 // decision is the state transition's, taken from replicated data so every
 // oracle keeps the same values (see freshness.go). Take checks one thing only:
-// that peers will still be able to fetch the blob.
+// that the round is within the snapshot's reuse horizon.
 type blobPump struct {
 	blobPumpParams
 	lggr logger.Logger
@@ -177,10 +126,15 @@ type blobPump struct {
 	// referenced records whether a round has already taken it.
 	latest     *blobSnapshot
 	referenced bool
-	// cycleEnded is closed when the in-flight cycle ends, parked or not, and
-	// replaced for the next one. Take waits on it.
-	cycleEnded chan struct{}
+	// cancelCycle cancels the cycle in flight, nil when none is. cycleHorizon
+	// is the last round that can reference that cycle's values.
+	cancelCycle  context.CancelCauseFunc
+	cycleHorizon uint64
 }
+
+// errPastReuseHorizon is the cause a cycle is cancelled with once the rounds
+// have moved past the last one that could reference its values.
+var errPastReuseHorizon = errors.New("rounds moved past the reuse horizon of the values in flight")
 
 // blobPumpParams is the pump's configuration, resolved by the factory.
 type blobPumpParams struct {
@@ -191,12 +145,8 @@ type blobPumpParams struct {
 	verboseLogging bool
 	// observationTimeout is the deadline given to DataSource.Observe.
 	observationTimeout time.Duration
-	// broadcastTimeout bounds every broadcast attempt of a cycle together.
+	// broadcastTimeout is the deadline of a cycle's BroadcastBlob call.
 	broadcastTimeout time.Duration
-	// blobLifetimeRounds is the fetchability bound. See DefaultBlobLifetimeRounds.
-	blobLifetimeRounds uint64
-	// inFlightWait bounds how long Take waits for an in-flight cycle to park.
-	inFlightWait time.Duration
 }
 
 func newBlobPump(lggr logger.Logger, params blobPumpParams) *blobPump {
@@ -205,11 +155,10 @@ func newBlobPump(lggr logger.Logger, params blobPumpParams) *blobPump {
 		blobPumpParams: params,
 		lggr:           logger.Sugared(lggr).Named("BlobPump"),
 		trigger:        make(chan struct{}, 1),
-		cycleEnded:     make(chan struct{}),
 		ctx:            ctx,
 		cancel:         cancel,
 		metrics:        newBlobPumpMetrics(params.donID),
-		closeTimeout:   max(max(params.observationTimeout, params.broadcastTimeout)*closeTimeoutSlackMultiplier, minCloseTimeout),
+		closeTimeout:   pumpCloseTimeout,
 	}
 }
 
@@ -254,47 +203,49 @@ func (p *blobPump) Close() bool {
 	}
 }
 
-// SetInput publishes the round context for subsequent cycles. Cheap; called
-// from Observation before Take.
+// SetInput publishes the round context for subsequent cycles. Called from
+// Observation before Take. It also cancels the cycle in flight once in reaches
+// the last round of that cycle's reuse horizon. A snapshot that parks now is
+// first taken by the next round, past the horizon, so finishing a slow
+// broadcast would only keep the pump from a fresh read.
 func (p *blobPump) SetInput(in pumpInput) {
 	p.mu.Lock()
 	p.input = in
+	if p.cancelCycle != nil && in.seqNr >= p.cycleHorizon {
+		p.cancelCycle(errPastReuseHorizon)
+	}
 	p.mu.Unlock()
 }
 
-// Take returns the latest parked snapshot if peers can still fetch its blob at
-// seqNr, and always kicks the next cycle: kicking on a discard as well as on a
-// hit is what stops a single unusable snapshot from stalling the pump forever.
-// The second return value is the reason a snapshot was not returned, for
-// logging.
+// Take returns the latest parked snapshot if seqNr is within its reuse
+// horizon, and always kicks the next cycle: kicking on a discard as well as on
+// a hit is what stops a single unusable snapshot from stalling the pump
+// forever. The second return value is the reason a snapshot was not returned,
+// for logging.
 //
 // A snapshot stays offered until a newer one parks, so a round may take what
-// an earlier round already took. A round that finds nothing new while a cycle
-// is running waits up to inFlightWait for the cycle to end, or until ctx is
-// done, and then falls back to what is parked.
-func (p *blobPump) Take(ctx context.Context, seqNr uint64) (*blobSnapshot, string) {
+// an earlier round already took. Take never waits for a cycle in flight: the
+// round reuses what is parked, and Observation never blocks on the pump.
+func (p *blobPump) Take(seqNr uint64) (*blobSnapshot, string) {
 	if !p.enabled() {
 		return nil, "blob pump disabled"
 	}
 
 	defer p.kick()
-	snap, reused, waited := p.take(ctx, seqNr, p.inFlightWait)
+	snap, reused := p.take()
 
 	switch {
 	case snap == nil && !p.observable():
 		return nil, "nothing to observe this round"
 	case snap == nil:
 		p.miss()
-		if waited || p.inFlight.Load() {
+		if p.inFlight.Load() {
 			return nil, "cycle in flight"
 		}
 		return nil, "no snapshot parked"
-	case !snap.isFetchableAtSeqNr(seqNr):
+	case !snap.isWithinReuseHorizon(seqNr):
 		p.miss()
-		return nil, fmt.Sprintf("snapshot blob expires too soon for peers to fetch (cycleStartSeqNr=%d blobExpirationHintSeqNr=%d seqNr=%d margin=%d)", snap.cycleStartSeqNr, snap.blobExpirationHintSeqNr, seqNr, BlobFetchMarginRounds)
-	case !snap.isWithinRoundAgeAtSeqNr(seqNr):
-		p.miss()
-		return nil, fmt.Sprintf("snapshot is past the stream value age bound (cycleStartSeqNr=%d seqNr=%d maxAgeRounds=%d)", snap.cycleStartSeqNr, seqNr, MaxStreamValueAgeRounds)
+		return nil, fmt.Sprintf("snapshot is past the reuse horizon (cycleStartSeqNr=%d seqNr=%d maxAgeRounds=%d)", snap.cycleStartSeqNr, seqNr, MaxStreamValueAgeRounds)
 	default:
 		p.missStreak.Store(0)
 		if reused {
@@ -311,57 +262,25 @@ func (p *blobPump) observable() bool {
 	return p.input.observable()
 }
 
-// take returns the latest usable snapshot and marks it referenced, reporting
-// whether an earlier round had already referenced it. When nothing new is
-// parked and a cycle is in flight it first waits up to timeout for that cycle
-// to end, early if ctx is done or the pump shuts down. A snapshot no round can
-// reference any more counts as nothing new, so the wait also covers the
-// handover from an expiring snapshot to the one in flight.
-func (p *blobPump) take(ctx context.Context, seqNr uint64, timeout time.Duration) (snap *blobSnapshot, reused, waited bool) {
+// take returns the latest parked snapshot and marks it referenced, reporting
+// whether an earlier round had already referenced it.
+func (p *blobPump) take() (snap *blobSnapshot, reused bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	nothingNew := p.latest == nil || p.referenced || !p.latest.isUsableAtSeqNr(seqNr)
-	if timeout > 0 && nothingNew && p.inFlight.Load() {
-		waited = true
-		ended := p.cycleEnded
-		p.mu.Unlock()
-		waitCtx, cancel := context.WithTimeout(ctx, timeout)
-		select {
-		case <-ended:
-		case <-waitCtx.Done():
-		case <-p.ctx.Done():
-		}
-		cancel()
-		p.mu.Lock()
-	}
-
 	if p.latest == nil {
-		return nil, false, waited
+		return nil, false
 	}
 	reused = p.referenced
 	p.referenced = true
-	return p.latest, reused, waited
+	return p.latest, reused
 }
 
-// isFetchableAtSeqNr reports whether a round at seqNr may reference the
-// snapshot: its blob must stay fetchable for BlobFetchMarginRounds more
-// rounds. libocr expires a blob once the committed seqNr reaches the hint, so
-// a round at seqNr can fetch a blob while seqNr <= hint. The margin covers
-// peers that fetch late.
-func (s *blobSnapshot) isFetchableAtSeqNr(seqNr uint64) bool {
-	return seqNr <= s.blobExpirationHintSeqNr && s.blobExpirationHintSeqNr-seqNr >= BlobFetchMarginRounds
-}
-
-// isWithinRoundAgeAtSeqNr reports whether a round at seqNr would still pass the
-// state transition's round age bound for the snapshot.
-func (s *blobSnapshot) isWithinRoundAgeAtSeqNr(seqNr uint64) bool {
+// isWithinReuseHorizon reports whether a round at seqNr may reference the
+// snapshot: at most MaxStreamValueAgeRounds after its cycle started, the
+// oldest the state transition accepts by round count. The blob expires then
+// (see broadcast).
+func (s *blobSnapshot) isWithinReuseHorizon(seqNr uint64) bool {
 	return seqNr >= s.cycleStartSeqNr && seqNr-s.cycleStartSeqNr <= MaxStreamValueAgeRounds
-}
-
-// isUsableAtSeqNr reports whether a round at seqNr may reference the snapshot.
-func (s *blobSnapshot) isUsableAtSeqNr(seqNr uint64) bool {
-	return s.isFetchableAtSeqNr(seqNr) && s.isWithinRoundAgeAtSeqNr(seqNr)
 }
 
 // park makes a snapshot the one Take offers. The newest snapshot always wins,
@@ -373,31 +292,14 @@ func (p *blobPump) park(snap *blobSnapshot) {
 	p.mu.Unlock()
 }
 
-// beginCycle marks a cycle in flight. endCycle clears it and releases every
-// Take waiting on it. Both run under mu so a Take never captures the channel of
-// a cycle that has already ended.
-func (p *blobPump) beginCycle() {
-	p.mu.Lock()
-	p.inFlight.Store(true)
-	p.mu.Unlock()
-}
-
-func (p *blobPump) endCycle() {
-	p.mu.Lock()
-	p.inFlight.Store(false)
-	close(p.cycleEnded)
-	p.cycleEnded = make(chan struct{})
-	p.mu.Unlock()
-}
-
 // miss records a round that found no usable snapshot when one was expected.
 // Sustained misses means this node is not contributing at all. Record misses
-// and log when above MissStreakLogThreshold.
+// and log when above missStreakLogThreshold.
 func (p *blobPump) miss() {
 	p.metrics.misses.Inc()
-	if streak := p.missStreak.Add(1); streak >= MissStreakLogThreshold && streak%MissStreakLogThreshold == 0 {
+	if streak := p.missStreak.Add(1); streak >= missStreakLogThreshold && streak%missStreakLogThreshold == 0 {
 		p.lggr.Errorw("Blob pump has found no usable snapshot for consecutive rounds; this node is contributing no stream values",
-			"missStreak", streak, "misses", p.Misses(), "cycles", p.Cycles(), "blobLifetimeRounds", p.blobLifetimeRounds)
+			"missStreak", streak, "misses", p.Misses(), "cycles", p.Cycles())
 	}
 }
 
@@ -496,22 +398,40 @@ func (p *blobPump) safeCycle() {
 }
 
 // cycle runs one observation and parks the result. A failed cycle parks
-// nothing: the previous snapshot stays offered while fetchable, and a round
-// that finds none emits an observation without stream values.
+// nothing: the previous snapshot stays offered within its reuse horizon, and a
+// round that finds none emits an observation without stream values.
 func (p *blobPump) cycle() {
-	p.mu.Lock()
-	in := p.input
-	p.mu.Unlock()
-
-	if !p.enabled() || !in.observable() {
+	if !p.enabled() {
 		return
 	}
+	ctx, cancel := context.WithCancelCause(p.ctx)
+	defer cancel(nil)
 
-	p.beginCycle()
-	defer p.endCycle()
+	// Read the input and register the cancel under one lock, so a SetInput
+	// past the horizon either precedes the read or sees the cycle.
+	p.mu.Lock()
+	in := p.input
+	if !in.observable() {
+		p.mu.Unlock()
+		return
+	}
+	p.cancelCycle, p.cycleHorizon = cancel, in.seqNr+MaxStreamValueAgeRounds
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.cancelCycle = nil
+		p.mu.Unlock()
+	}()
 
-	snap, err := p.observeStreamValuesAndBroadcastBlob(in)
+	p.inFlight.Store(true)
+	defer p.inFlight.Store(false)
+
+	snap, err := p.observeStreamValuesAndBroadcastBlob(ctx, in)
 	if err != nil {
+		if errors.Is(context.Cause(ctx), errPastReuseHorizon) {
+			p.lggr.Debugw("Blob pump cycle abandoned; rounds moved past the reuse horizon of its values", "seqNr", in.seqNr, "err", err)
+			return
+		}
 		p.lggr.Warnw("Blob pump cycle failed; round will observe no stream values", "err", err, "seqNr", in.seqNr, "streams", len(in.streams))
 		return
 	}
@@ -520,11 +440,11 @@ func (p *blobPump) cycle() {
 	p.park(snap)
 
 	if p.verboseLogging {
-		p.lggr.Debugw("Blob pump parked snapshot", "seqNr", in.seqNr, "cycleStartSeqNr", snap.cycleStartSeqNr, "blobExpirationHintSeqNr", snap.blobExpirationHintSeqNr, "requestedStreams", snap.requestedStreams, "observedStreams", snap.observedStreams, "handleBytes", len(snap.blobHandleBytes))
+		p.lggr.Debugw("Blob pump parked snapshot", "seqNr", in.seqNr, "cycleStartSeqNr", snap.cycleStartSeqNr, "requestedStreams", snap.requestedStreams, "observedStreams", snap.observedStreams, "handleBytes", len(snap.blobHandleBytes))
 	}
 }
 
-func (p *blobPump) observeStreamValuesAndBroadcastBlob(in pumpInput) (*blobSnapshot, error) {
+func (p *blobPump) observeStreamValuesAndBroadcastBlob(ctx context.Context, in pumpInput) (*blobSnapshot, error) {
 	sv := make(protocol.StreamValues, len(in.streams))
 	for _, sid := range in.streams {
 		sv[sid] = nil
@@ -532,9 +452,12 @@ func (p *blobPump) observeStreamValuesAndBroadcastBlob(in pumpInput) (*blobSnaps
 
 	observedAt := time.Now()
 	opts := datasource.NewDSOpts(p.verboseLogging, in.seqNr, p.configDigest, observedAt, in.lifeCycleStage)
-	if err := p.observe(sv, opts); err != nil {
+	if err := p.observe(ctx, sv, opts); err != nil {
 		return nil, fmt.Errorf("DataSource.Observe error: %w", err)
 	}
+	// Stamped once Observe returns, the latest the values can have been read.
+	// Peers clamp it against their agreed timestamps.
+	readAt := uint64(time.Now().UnixNano()) //nolint:gosec // G115 positive since 1970
 	// Broadcast only the requested streams. Peers reject an observation over
 	// MaxObservationStreamValuesLength, so unrequested keys from the
 	// DataSource could void this node's whole contribution.
@@ -554,7 +477,7 @@ func (p *blobPump) observeStreamValuesAndBroadcastBlob(in pumpInput) (*blobSnaps
 		}
 	}
 
-	payload, err := marshalStreamValues(sv, in.seqNr)
+	payload, err := marshalStreamValues(sv, in.seqNr, readAt)
 	if err != nil {
 		return nil, err
 	}
@@ -565,9 +488,9 @@ func (p *blobPump) observeStreamValuesAndBroadcastBlob(in pumpInput) (*blobSnaps
 	// The broadcast gets its own deadline. The data source scales its cache to
 	// the observation timeout, and may spend all of it, so sharing that budget
 	// would leave the broadcast too little time to collect a quorum.
-	broadcastCtx, cancel := context.WithTimeout(p.ctx, p.broadcastTimeout)
+	broadcastCtx, cancel := context.WithTimeout(ctx, p.broadcastTimeout)
 	defer cancel()
-	handle, expirationHintSeqNr, err := p.broadcast(broadcastCtx, payload, in.seqNr)
+	handle, err := p.broadcast(broadcastCtx, payload, in.seqNr)
 	if err != nil {
 		return nil, err
 	}
@@ -577,64 +500,44 @@ func (p *blobPump) observeStreamValuesAndBroadcastBlob(in pumpInput) (*blobSnaps
 	}
 
 	return &blobSnapshot{
-		blobHandleBytes:         handleBytes,
-		cycleStartSeqNr:         in.seqNr,
-		blobExpirationHintSeqNr: expirationHintSeqNr,
-		requestedStreams:        len(in.streams),
-		observedStreams:         observed,
+		blobHandleBytes:  handleBytes,
+		cycleStartSeqNr:  in.seqNr,
+		requestedStreams: len(in.streams),
+		observedStreams:  observed,
 	}, nil
 }
 
 // observe runs DataSource.Observe under the observation timeout.
-func (p *blobPump) observe(sv protocol.StreamValues, opts datasource.DSOpts) error {
-	ctx, cancel := context.WithTimeout(p.ctx, p.observationTimeout)
+func (p *blobPump) observe(ctx context.Context, sv protocol.StreamValues, opts datasource.DSOpts) error {
+	ctx, cancel := context.WithTimeout(ctx, p.observationTimeout)
 	defer cancel()
 	return p.ds.Observe(ctx, sv, opts)
 }
 
-// broadcast hands the payload to the blob transport, retrying a failed
-// broadcast within the cycle's broadcast timeout, and returns the handle together
-// with the expiration hint it was broadcast under.
+// broadcast hands the payload to the blob transport and returns the handle. A
+// failed broadcast is not retried: libocr already re-offers and re-fetches
+// missing chunks within one BroadcastBlob call. After a quota rejection the
+// peers that accepted the offer already count the blob against this node's
+// quota, and after a timeout a retry would resend older values while keeping
+// the pump from a fresh read, which the next round kicks anyway.
 //
-// cycleStartSeqNr is the round the values were gathered for. The expiration hint is
-// recomputed per attempt from the latest round published by Observation, so a
-// retry that lands rounds later does not hand peers a blob that expires as of
-// a sequence number already behind them. The hint only moves forward, and it
-// bounds fetchability, not staleness: how stale the values themselves may be is
-// decided by the state transition from cycleStartSeqNr, which a retry does not
-// change.
-func (p *blobPump) broadcast(ctx context.Context, payload []byte, cycleStartSeqNr uint64) (ocr3_1types.BlobHandle, uint64, error) {
-	var lastErr error
-	for attempt := 1; attempt <= BlobBroadcastAttempts; attempt++ {
-		expiresAt := max(cycleStartSeqNr, p.latestSeqNr()) + p.blobLifetimeRounds
-		handle, err := p.bbf.BroadcastBlob(ctx, payload, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: expiresAt})
-		if err == nil {
-			if attempt > 1 {
-				p.lggr.Infow("Blob broadcast succeeded after retry", "attempt", attempt, "cycleStartSeqNr", cycleStartSeqNr, "expiresAt", expiresAt)
-			}
-			return handle, expiresAt, nil
-		}
-		lastErr = err
-		if attempt == BlobBroadcastAttempts {
-			break
-		}
-		backoff := BlobBroadcastRetryBackoff << (attempt - 1)
-		p.lggr.Warnw("Blob broadcast failed; retrying within this cycle", "attempt", attempt, "attempts", BlobBroadcastAttempts, "backoff", backoff, "cycleStartSeqNr", cycleStartSeqNr, "err", err)
-		select {
-		case <-ctx.Done():
-			return ocr3_1types.BlobHandle{}, 0, fmt.Errorf("BroadcastBlob error: %w (last attempt: %w)", ctx.Err(), lastErr)
-		case <-time.After(backoff):
-		}
+// cycleStartSeqNr is the round the values were gathered for. The last round
+// that may reference the blob is cycleStartSeqNr + MaxStreamValueAgeRounds.
+// It expires blobFetchMarginRounds later, so a peer that is a few rounds
+// behind can still fetch it. A peer further behind catches up through state
+// sync, which needs no blob. Once the rounds reach the end of that horizon
+// SetInput cancels ctx, so a cycle that reaches the broadcast late broadcasts
+// nothing and a broadcast in progress ends.
+func (p *blobPump) broadcast(ctx context.Context, payload []byte, cycleStartSeqNr uint64) (ocr3_1types.BlobHandle, error) {
+	if ctx.Err() != nil {
+		return ocr3_1types.BlobHandle{}, fmt.Errorf("not broadcasting: %w", context.Cause(ctx))
 	}
-	return ocr3_1types.BlobHandle{}, 0, fmt.Errorf("BroadcastBlob error after %d attempts: %w", BlobBroadcastAttempts, lastErr)
-}
-
-// latestSeqNr is the most recent round Observation published, which may be
-// ahead of the round a cycle started for.
-func (p *blobPump) latestSeqNr() uint64 {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.input.seqNr
+	expiresAt := cycleStartSeqNr + MaxStreamValueAgeRounds + blobFetchMarginRounds
+	handle, err := p.bbf.BroadcastBlob(ctx, payload, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: expiresAt})
+	if err != nil {
+		return ocr3_1types.BlobHandle{}, fmt.Errorf("BroadcastBlob error: %w", err)
+	}
+	return handle, nil
 }
 
 // dropUnobservable unsets every value peers would reject on decode, such as one
@@ -658,11 +561,11 @@ func dropUnobservable(sv protocol.StreamValues, lggr logger.Logger, seqNr uint64
 	}
 }
 
-// marshalStreamValues serializes stream values and the seqNr the cycle that
-// gathered them started in into the blob payload proto, framed by
-// encodeBlobPayload (which compresses it when that shrinks the payload).
-// Returns nil when nothing was observed.
-func marshalStreamValues(sv protocol.StreamValues, cycleStartSeqNr uint64) ([]byte, error) {
+// marshalStreamValues serializes stream values, the seqNr the cycle that
+// gathered them started in and the time Observe returned them into the blob
+// payload proto, framed by encodeBlobPayload (which compresses it when that
+// shrinks the payload). Returns nil when nothing was observed.
+func marshalStreamValues(sv protocol.StreamValues, cycleStartSeqNr, observedTimestampNanos uint64) ([]byte, error) {
 	pb, err := streamValuesToProto(sv)
 	if err != nil {
 		return nil, err
@@ -671,7 +574,11 @@ func marshalStreamValues(sv protocol.StreamValues, cycleStartSeqNr uint64) ([]by
 		return nil, nil
 	}
 
-	raw, err := deterministicMarshal.Marshal(&protocol.LLOBlobPayloadProto{CycleStartSeqNr: cycleStartSeqNr, StreamValues: pb})
+	raw, err := deterministicMarshal.Marshal(&protocol.LLOBlobPayloadProto{
+		CycleStartSeqNr:              cycleStartSeqNr,
+		StreamValues:                 pb,
+		ObservedTimestampNanoseconds: observedTimestampNanos,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal stream values: %w", err)
 	}

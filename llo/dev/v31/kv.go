@@ -200,11 +200,11 @@ func loadColdKVState(r ocr3_1types.KeyValueStateReader, cache *protocol.ChannelC
 		carryForward:          map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue{},
 	}
 
-	lc, err := r.Read(keyLifecycle)
+	stage, err := readLifecycle(r)
 	if err != nil {
-		return nil, fmt.Errorf("read lifecycle: %w", err)
+		return nil, err
 	}
-	s.lifeCycleStage = llotypes.LifeCycleStage(lc)
+	s.lifeCycleStage = stage
 
 	seqNrBytes, err := r.Read(keyChannelSeqNr)
 	if err != nil {
@@ -378,6 +378,34 @@ func readHotState(r ocr3_1types.KeyValueStateReader, s *kvState, lggr logger.Log
 		s.carryForward[sa.StreamID][agg] = tsv
 	}
 	return nil
+}
+
+// readLifecycle reads the persisted lifecycle stage.
+func readLifecycle(r ocr3_1types.KeyValueStateReader) (llotypes.LifeCycleStage, error) {
+	lc, err := r.Read(keyLifecycle)
+	if err != nil {
+		return "", fmt.Errorf("read lifecycle: %w", err)
+	}
+	return llotypes.LifeCycleStage(lc), nil
+}
+
+// readValidAfter reads only the validAfter watermarks from the r/agg record.
+// It leaves the carry-forward aggregates encoded, which a retired round never
+// reads.
+func readValidAfter(r ocr3_1types.KeyValueStateReader) (map[llotypes.ChannelID]uint64, error) {
+	validAfter := map[llotypes.ChannelID]uint64{}
+	b, err := readKVRecord(r, keyHotState, "hot state")
+	if err != nil || b == nil {
+		return validAfter, err
+	}
+	pb := &protocol.LLOHotStateProto{}
+	if err := proto.Unmarshal(b, pb); err != nil {
+		return nil, fmt.Errorf("unmarshal hot state: %w", err)
+	}
+	for _, va := range pb.ValidAfterNanoseconds {
+		validAfter[va.ChannelID] = va.ValidAfterNanoseconds
+	}
+	return validAfter, nil
 }
 
 // writeLifecycle persists the lifecycle stage.

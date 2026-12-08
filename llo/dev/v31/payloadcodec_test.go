@@ -93,7 +93,7 @@ func Test_BlobPayload_MarshalStreamValuesRoundTrip(t *testing.T) {
 	for i := uint32(0); i < 500; i++ {
 		sv[i] = protocol.ToDecimal(decimal.NewFromInt(int64(i)))
 	}
-	payload, err := marshalStreamValues(sv, 1)
+	payload, err := marshalStreamValues(sv, 1, 0)
 	require.NoError(t, err)
 	require.Equal(t, payloadCodecZstd, payload[0])
 
