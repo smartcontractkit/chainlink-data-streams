@@ -33,11 +33,14 @@ import (
 //     This is the limit the pump's local round gate used to enforce, now
 //     visible to every oracle.
 //   - time age: roundTs minus the read time, limited by
-//     MaxStreamValueAgeIntervals round intervals. The read time is clamped to
-//     [agreedTs[cycleStartSeqNr] - one round interval, roundTs], so a sender
-//     can claim neither a read after this round nor one far before its cycle
-//     started. The interval below absorbs clock skew against the agreed
-//     median. A blob without a read time uses agreedTs[cycleStartSeqNr], a
+//     MaxStreamValueAgeIntervals round intervals. The read time is capped at
+//     roundTs, so a sender cannot claim a read after this round. It has no
+//     lower clamp: a sender claiming an earlier read only ages its own
+//     contribution, and a clamp to the cycle start's agreed timestamp would
+//     hide the age of a snapshot gathered during an abandoned attempt, since
+//     that timestamp belongs to the retry. A sender whose clock runs behind
+//     the agreed median looks older by its skew. A blob without a read time
+//     uses agreedTs[cycleStartSeqNr], a
 //     lower bound on when the values were gathered, since the cycle started
 //     after the previous round committed. Either way it catches a stall: seqNr
 //     stands still while time passes, so round age alone would call values
@@ -207,7 +210,7 @@ func selectFreshContributions(
 				stats.staleByRounds++
 				continue
 			}
-			readTs := readTimestamp(c.observedTimestampNanos, cycleTs, roundTs, roundInterval)
+			readTs := readTimestamp(c.observedTimestampNanos, cycleTs, roundTs)
 			if maxAge > 0 && roundTs > readTs && roundTs-readTs > maxAge {
 				stats.staleByTime++
 				continue
@@ -233,15 +236,19 @@ func selectFreshContributions(
 }
 
 // readTimestamp returns the read time a contribution in the window is judged
-// by: the sender's own, clamped to [cycleTs - roundInterval, roundTs], or
-// cycleTs, the agreed timestamp of its cycle's round, when the blob carries
-// none.
-func readTimestamp(observed, cycleTs, roundTs uint64, roundInterval time.Duration) uint64 {
+// by: the sender's own, capped at roundTs, or cycleTs, the agreed timestamp of
+// its cycle's round, when the blob carries none.
+//
+// There is no lower clamp. The agreed timestamp of a cycle start is that of
+// the attempt that committed, so a snapshot gathered during an abandoned
+// attempt of the same seqNr would be lifted to the retry's time and its age
+// hidden. A sender that claims an earlier read only makes its own
+// contribution look older.
+func readTimestamp(observed, cycleTs, roundTs uint64) uint64 {
 	if observed == 0 {
 		return cycleTs
 	}
-	lo := cycleTs - min(cycleTs, uint64(roundInterval)) //nolint:gosec // G115 positive duration
-	return min(max(observed, lo), roundTs)
+	return min(observed, roundTs)
 }
 
 // leaveOutLagging clears keep for the fresh contributions whose cycle started
