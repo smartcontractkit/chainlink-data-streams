@@ -61,12 +61,12 @@ import (
 // not the read times, which come from each sender's clock and so differ by
 // clock skew between honest nodes. Let pivot be the minContributions-th
 // freshest contribution by that timestamp. A contribution whose cycle started
-// more than one round interval before the pivot's is lagging and left out. The
-// limit follows the DON's actual cadence and cycle length: when every node is
-// fast, a snapshot reused by a slow node does not pull the aggregate back, and
-// when every node is slow the pivot is old too and nothing is left out. A
-// stream whose fresh contributions cannot reach minContributions keeps them
-// all.
+// more than one and a half round intervals before the pivot's is lagging and
+// left out. The limit follows the DON's actual cadence and cycle length: when
+// every node is fast, a snapshot reused by a slow node does not pull the
+// aggregate back, and when every node is slow the pivot is old too and nothing
+// is left out. A stream whose fresh contributions cannot reach minContributions
+// keeps them all.
 //
 // While the round interval is unknown, in round 2 or while
 // agreedObservationTimestamp holds the agreed timestamp against a regressing
@@ -252,11 +252,11 @@ func readTimestamp(observed, cycleTs, roundTs uint64) uint64 {
 }
 
 // leaveOutLagging clears keep for the fresh contributions whose cycle started
-// more than one roundInterval before the minContributions-th freshest one. It
-// returns how many it cleared, and leaves everything in when fresh cannot
-// exceed minContributions or the interval is unknown. fresh lists indexes into
-// contributions and is reordered, freshest first. ts holds the agreed
-// timestamp of each fresh contribution's cycle start.
+// more than one and a half roundIntervals before the minContributions-th
+// freshest one. It returns how many it cleared, and leaves everything in when
+// fresh cannot exceed minContributions or the interval is unknown. fresh lists
+// indexes into contributions and is reordered, freshest first. ts holds the
+// agreed timestamp of each fresh contribution's cycle start.
 func leaveOutLagging(contributions []streamContribution, fresh []int, ts []uint64, keep []bool, roundInterval time.Duration, minContributions int) int {
 	if roundInterval <= 0 || minContributions <= 0 || len(fresh) <= minContributions {
 		return 0
@@ -265,7 +265,8 @@ func leaveOutLagging(contributions []streamContribution, fresh []int, ts []uint6
 		return cmp.Or(cmp.Compare(ts[y], ts[x]), cmp.Compare(contributions[y].cycleStartSeqNr, contributions[x].cycleStartSeqNr))
 	})
 	pivot := fresh[minContributions-1]
-	slack := uint64(roundInterval) //nolint:gosec // G115 positive duration
+	// One round behind often exceeds the median interval, so allow 1.5.
+	slack := uint64(roundInterval) * 3 / 2 //nolint:gosec // G115 positive duration
 	lagging := 0
 	for _, i := range fresh[minContributions:] {
 		if ts[i]+slack < ts[pivot] {
