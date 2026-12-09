@@ -456,7 +456,7 @@ func (p *blobPump) observeStreamValuesAndBroadcastBlob(ctx context.Context, in p
 		return nil, fmt.Errorf("DataSource.Observe error: %w", err)
 	}
 	// Stamped once Observe returns, the latest the values can have been read.
-	// Peers clamp it against their agreed timestamps.
+	// Peers cap it at the round's agreed timestamp.
 	readAt := uint64(time.Now().UnixNano()) //nolint:gosec // G115 positive since 1970
 	// Broadcast only the requested streams. Peers reject an observation over
 	// MaxObservationStreamValuesLength, so unrequested keys from the

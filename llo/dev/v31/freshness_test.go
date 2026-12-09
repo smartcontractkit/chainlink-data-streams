@@ -94,14 +94,10 @@ func Test_roundIntervalEstimate(t *testing.T) {
 
 func Test_readTimestamp(t *testing.T) {
 	const cycleTs, roundTs = uint64(10_000), uint64(15_000)
-	const interval = 1000 * time.Nanosecond
-	require.Equal(t, cycleTs, readTimestamp(0, cycleTs, roundTs, interval), "no read time uses the cycle's agreed timestamp")
-	require.Equal(t, uint64(12_000), readTimestamp(12_000, cycleTs, roundTs, interval), "within range")
-	require.Equal(t, uint64(9_500), readTimestamp(9_500, cycleTs, roundTs, interval), "up to one interval early absorbs skew")
-	require.Equal(t, uint64(9_000), readTimestamp(1, cycleTs, roundTs, interval), "far before the cycle is clamped up")
-	require.Equal(t, roundTs, readTimestamp(99_999, cycleTs, roundTs, interval), "after this round is clamped down")
-	require.Equal(t, cycleTs, readTimestamp(1, cycleTs, roundTs, 0), "no skew allowance while the interval is unknown")
-	require.Equal(t, uint64(1), readTimestamp(1, 500, roundTs, interval), "the lower clamp does not underflow")
+	require.Equal(t, cycleTs, readTimestamp(0, cycleTs, roundTs), "no read time uses the cycle's agreed timestamp")
+	require.Equal(t, uint64(12_000), readTimestamp(12_000, cycleTs, roundTs), "within range")
+	require.Equal(t, uint64(1), readTimestamp(1, cycleTs, roundTs), "a read before the cycle start is kept, so its age shows")
+	require.Equal(t, roundTs, readTimestamp(99_999, cycleTs, roundTs), "after this round is capped")
 }
 
 func Test_selectFreshContributions(t *testing.T) {
@@ -290,6 +286,18 @@ func Test_selectFreshContributions(t *testing.T) {
 		c.observedTimestampNanos = observed
 		return c
 	}
+
+	t.Run("a snapshot from an abandoned attempt keeps its age", func(t *testing.T) {
+		// An attempt at round 20 was abandoned and the retry committed much
+		// later, so agreedTs[20] is the retry's. A snapshot gathered during the
+		// abandoned attempt carries cycle start 20 and its real read time,
+		// which must not be lifted to the retry's timestamp.
+		abandonedRead := roundTs - uint64(MaxStreamValueAgeIntervals)*sec - 1
+		in := map[llotypes.StreamID][]streamContribution{1: {contribution(1, 20), contribution(2, 20), contribution(3, 20), read(9, 20, abandonedRead)}}
+		out, stats := selectFreshContributions(in, seqNr, roundTs, window, interval, 3)
+		require.Equal(t, []int64{1, 2, 3}, values(out[1]))
+		require.Equal(t, 1, stats.staleByTime)
+	})
 
 	t.Run("a read after a stall is fresh but lags a later cycle", func(t *testing.T) {
 		// As in the stall above, but the cycle that started in round 19 read its

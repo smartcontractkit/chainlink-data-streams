@@ -131,8 +131,8 @@
 // returned its values (LLOBlobPayloadProto), the hot state carries the agreed
 // timestamps of the last few rounds, and each contribution is held to a round
 // age and a time age derived from those (freshness.go). The read time is
-// clamped against the agreed timestamps, so a sender cannot claim one past the
-// round or far before its cycle. Within that limit, a stream leaves out the
+// capped at the round's agreed timestamp, so a sender cannot claim one past
+// the round. Within that limit, a stream leaves out the
 // contributions whose cycle started more than a round interval before those of
 // its freshest ones, as long as the rest reach the contribution floor. Lagging
 // compares agreed timestamps rather than read times, so clock skew between
