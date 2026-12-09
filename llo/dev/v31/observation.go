@@ -13,6 +13,7 @@ import (
 
 	"github.com/smartcontractkit/libocr/offchainreporting2plus/ocr3_1types"
 	ocrtypes "github.com/smartcontractkit/libocr/offchainreporting2plus/types"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -238,6 +239,13 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 			if err != nil {
 				return Observation{}, err
 			}
+			n, err := countBlobStreamValues(raw)
+			if err != nil {
+				return Observation{}, fmt.Errorf("unmarshal blob payload: %w", err)
+			}
+			if n > protocol.MaxObservationStreamValuesLength {
+				return Observation{}, fmt.Errorf("blob payload has too many stream values: %d (max %d)", n, protocol.MaxObservationStreamValuesLength)
+			}
 			chunk := &protocol.LLOBlobPayloadProto{}
 			if err := proto.Unmarshal(raw, chunk); err != nil {
 				return Observation{}, fmt.Errorf("unmarshal blob payload: %w", err)
@@ -286,6 +294,29 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 	}
 
 	return obs, nil
+}
+
+var blobStreamValuesField = (&protocol.LLOBlobPayloadProto{}).ProtoReflect().Descriptor().Fields().ByName("streamValues").Number()
+
+// countBlobStreamValues counts the streamValues entries without decoding them.
+func countBlobStreamValues(raw []byte) (int, error) {
+	n := 0
+	for len(raw) > 0 {
+		num, typ, l := protowire.ConsumeTag(raw)
+		if l < 0 {
+			return 0, protowire.ParseError(l)
+		}
+		raw = raw[l:]
+		if num == blobStreamValuesField && typ == protowire.BytesType {
+			n++
+		}
+		l = protowire.ConsumeFieldValue(num, typ, raw)
+		if l < 0 {
+			return 0, protowire.ParseError(l)
+		}
+		raw = raw[l:]
+	}
+	return n, nil
 }
 
 func observationFromProto(main *protocol.LLOObservationProto) (Observation, error) {
