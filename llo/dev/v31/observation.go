@@ -458,5 +458,12 @@ func streamValueFromProtoAllowNil(pb *protocol.LLOStreamValue) (protocol.StreamV
 	if pb == nil {
 		return nil, nil
 	}
-	return protocol.UnmarshalObservedProtoStreamValue(pb)
+	sv, err := protocol.UnmarshalObservedProtoStreamValue(pb)
+	if err != nil {
+		return nil, err
+	}
+	if v, ok := sv.(*protocol.TimestampedStreamValue); ok && v.StreamValue.Type() != protocol.LLOStreamValue_Decimal {
+		return nil, fmt.Errorf("nested stream value on TimestampedStreamValue must be a Decimal, got: %v", v.StreamValue.Type())
+	}
+	return sv, nil
 }
