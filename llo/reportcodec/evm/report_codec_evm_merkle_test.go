@@ -3,17 +3,22 @@ package evm
 import (
 	"crypto/ecdsa"
 	"encoding/binary"
+	"fmt"
+	"math/bits"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/smartcontractkit/chainlink-common/pkg/logger"
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
 	"github.com/smartcontractkit/libocr/commontypes"
 	ocr2types "github.com/smartcontractkit/libocr/offchainreporting2plus/types"
 
 	protocol "github.com/smartcontractkit/chainlink-data-streams/llo/protocol"
+	"github.com/smartcontractkit/chainlink-data-streams/rpc"
 )
 
 // Test_ReportCodecEVMMerkle_Pack checks a packed report the way an onchain
@@ -176,4 +181,90 @@ func Test_ReportCodecEVMMerkle_Pack(t *testing.T) {
 		_, err := ReportCodecEVMMerkle{}.Pack(digest, seqNr, []byte{0xff}, sigs)
 		require.Error(t, err)
 	})
+}
+
+// Test_ReportCodecEVMMerkle_PayloadSizeVsLegacy measures how much larger a v3
+// report is in transmission when it is signed as a Merkle leaf rather than on
+// its own. The report bytes and signatures are the same in both.
+//
+// The ABI payload adds leafCount, leafIndex, channelId and reportFormat as four
+// words, plus the proof as an offset, a length and one word per sibling. The
+// TransmitRequest sent to the data engine wraps the payload with the same
+// overhead for both. The transmit queue row stores the encoded Merkle report,
+// leaf and proof, in place of the bare v3 report.
+func Test_ReportCodecEVMMerkle_PayloadSizeVsLegacy(t *testing.T) {
+	digest := ocr2types.ConfigDigest{0x00, 0x09, 0xaa}
+	seqNr := uint64(42)
+	const donID = 100002
+	const numSigs = 6
+
+	report := newValidPremiumLegacyReport()
+	feedID := [32]byte{0x00, 0x03, 0x01}
+	cd := llotypes.ChannelDefinition{Opts: llotypes.ChannelOpts(fmt.Sprintf(`{"baseUSDFee":"10.50","expirationWindow":60,"feedId":"0x%x","multiplier":10}`, feedID))}
+	cache := protocol.NewOptsCache()
+	cache.Set(report.ChannelID, cd.Opts)
+	legacyCodec := NewReportCodecPremiumLegacy(logger.Test(t), donID)
+	v3Report, err := legacyCodec.Encode(report, cd, cache)
+	require.NoError(t, err)
+
+	sigs := make([]ocr2types.AttributedOnchainSignature, numSigs)
+	for i := range sigs {
+		sig := make([]byte, 65)
+		sig[0], sig[64] = byte(i+1), 27 //nolint:gosec // test
+
+		sigs[i] = ocr2types.AttributedOnchainSignature{Signature: sig, Signer: commontypes.OracleID(i)} //nolint:gosec // test
+	}
+
+	wireSize := func(format llotypes.ReportFormat, payload []byte) int {
+		b, err := proto.Marshal(&rpc.TransmitRequest{Payload: payload, ReportFormat: uint32(format)})
+		require.NoError(t, err)
+		return len(b)
+	}
+	pct := func(diff, base int) float64 { return 100 * float64(diff) / float64(base) }
+
+	legacyPayload, err := legacyCodec.Pack(digest, seqNr, v3Report, sigs)
+	require.NoError(t, err)
+	legacyWire := wireSize(llotypes.ReportFormatEVMPremiumLegacy, legacyPayload)
+	t.Logf("legacy: %d signatures, stored report %d bytes, payload %d bytes, TransmitRequest %d bytes", numSigs, len(v3Report), len(legacyPayload), legacyWire)
+
+	for _, leafCount := range []int{1, 2, 3, 16, 100, 1000, 4096, protocol.MaxMerkleBundleLeaves} {
+		t.Run(fmt.Sprintf("leaves=%d", leafCount), func(t *testing.T) {
+			bundle := &protocol.LLOMerkleBundleProto{Family: uint32(llotypes.ReportFormatEVMMerkle)}
+			for i := range leafCount {
+				bundle.Leaves = append(bundle.Leaves, &protocol.LLOMerkleLeafProto{
+					ChannelID:    uint32(i + 1), //nolint:gosec // test
+					ReportFormat: uint32(llotypes.ReportFormatEVMPremiumLegacy),
+					Report:       v3Report,
+				})
+			}
+			reports, err := protocol.ExpandMerkleBundle(bundle)
+			require.NoError(t, err)
+
+			// Leaf 0 has a sibling at every level, so its proof is the longest.
+			depth := bits.Len32(uint32(leafCount - 1)) //nolint:gosec // test
+			require.Len(t, reports[0].Proof, depth)
+
+			encoded, err := protocol.EncodeMerkleReport(reports[0])
+			require.NoError(t, err)
+			merklePayload, err := ReportCodecEVMMerkle{}.Pack(digest, seqNr, encoded, sigs)
+			require.NoError(t, err)
+
+			payloadDiff := len(merklePayload) - len(legacyPayload)
+			assert.Equal(t, 4*32+2*32+32*depth, payloadDiff)
+
+			merkleWire := wireSize(llotypes.ReportFormatEVMMerkle, merklePayload)
+			wireDiff := merkleWire - legacyWire
+			assert.Equal(t, payloadDiff, wireDiff)
+
+			// Each proof hash costs a tag, a length and 32 bytes.
+			storedDiff := len(encoded) - len(v3Report)
+			assert.GreaterOrEqual(t, storedDiff, 34*depth)
+
+			t.Logf("depth %2d: stored report %4d bytes (+%3d, +%5.1f%%), payload %4d bytes (+%3d, +%4.1f%%), TransmitRequest %4d bytes (+%3d, +%4.1f%%)",
+				depth,
+				len(encoded), storedDiff, pct(storedDiff, len(v3Report)),
+				len(merklePayload), payloadDiff, pct(payloadDiff, len(legacyPayload)),
+				merkleWire, wireDiff, pct(wireDiff, legacyWire))
+		})
+	}
 }
