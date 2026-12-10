@@ -3,9 +3,11 @@ package dataengine
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/smartcontractkit/libocr/offchainreporting2plus/ocr3types"
 	"github.com/smartcontractkit/libocr/offchainreporting2plus/types"
@@ -61,9 +63,11 @@ func Test_server_transmit_EVMMerkle(t *testing.T) {
 
 func Test_transmitter_TransmitBatch(t *testing.T) {
 	mt := &transmitter{
-		lggr:     logger.Sugared(logger.Test(t)),
-		servers:  map[string]*server{"a": {}, "b": {}},
-		commitCh: make(chan []*Transmission, 1),
+		lggr:        logger.Sugared(logger.Test(t)),
+		servers:     map[string]*server{"a": {}, "b": {}},
+		commitCh:    make(chan []*Transmission, 2),
+		commitSem:   semaphore.NewWeighted(4),
+		commitLimit: 4,
 	}
 
 	reports := make([]ocr3types.ReportWithInfo[llotypes.ReportInfo], 3)
@@ -90,9 +94,16 @@ func Test_transmitter_TransmitBatch(t *testing.T) {
 	}
 	assert.Equal(t, map[string]int{"a": 3, "b": 3}, perServer)
 
-	// A full commit channel fails the batch once the context is done.
-	mt.commitCh <- nil
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+	// The batch of 6 transmissions is above the limit of 4 and holds all of
+	// it, so the next batch waits until the context is done.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
 	require.ErrorContains(t, mt.TransmitBatch(ctx, types.ConfigDigest{1}, 7, reports, nil), "failed to add transmission batch to commit channel")
+	assert.Empty(t, mt.commitCh)
+
+	// Releasing the weight, as the commit loop does after transmit, admits
+	// the next batch.
+	mt.commitSem.Release(mt.commitWeight(len(batch)))
+	require.NoError(t, mt.TransmitBatch(t.Context(), types.ConfigDigest{1}, 7, reports, nil))
+	require.Len(t, mt.commitCh, 1)
 }
