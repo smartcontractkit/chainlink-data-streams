@@ -401,7 +401,6 @@ func (mt *transmitter) spawnCommitLoops() {
 		go func() {
 			defer mt.wg.Done()
 
-			var err error
 			ctx, cancel := mt.stopCh.NewCtx()
 			defer cancel()
 
@@ -418,6 +417,8 @@ func (mt *transmitter) spawnCommitLoops() {
 			defer ticker.Stop()
 
 			for {
+				// err holds only this iteration's transmit result.
+				var err error
 				select {
 				case <-ctx.Done():
 					// Persist the buffered and still queued transmissions, so
@@ -436,7 +437,7 @@ func (mt *transmitter) spawnCommitLoops() {
 						closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Second)
 						defer closeCancel()
 						if err = mt.orm.Insert(closeCtx, transmissions); err != nil {
-							mt.lggr.Error("Error persisting records when stopping", "error", err)
+							mt.lggr.Errorw("Error persisting records when stopping", "err", err)
 						}
 						release()
 					}
@@ -458,7 +459,7 @@ func (mt *transmitter) spawnCommitLoops() {
 				}
 
 				if err != nil {
-					mt.lggr.Error("Error transmitting records", "error", err)
+					mt.lggr.Errorw("Error transmitting records", "err", err)
 				}
 			}
 		}()
