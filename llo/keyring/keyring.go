@@ -166,8 +166,8 @@ func (okr *onchainKeyring) merkleSigningMessage(digest types.ConfigDigest, seqNr
 	if err != nil {
 		return protocol.MerkleHash{}, err
 	}
-	if bundle.Family != r.Info.ReportFormat {
-		return protocol.MerkleHash{}, fmt.Errorf("bundle family %s does not match report format %s", bundle.Family, r.Info.ReportFormat)
+	if bundle.Family() != r.Info.ReportFormat {
+		return protocol.MerkleHash{}, fmt.Errorf("bundle family %s does not match report format %s", bundle.Family(), r.Info.ReportFormat)
 	}
-	return protocol.MerkleSigningMessage(digest, seqNr, bundle.Family, bundle.LeafCount, bundle.Root), nil
+	return protocol.MerkleSigningMessage(digest, seqNr, bundle.Family(), bundle.LeafCount(), bundle.Root()), nil
 }

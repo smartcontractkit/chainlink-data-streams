@@ -161,7 +161,10 @@ func (t merkleTree) proof(index int) [][]byte {
 	var proof [][]byte
 	for _, level := range t[:len(t)-1] {
 		if sibling := index ^ 1; sibling < len(level) {
-			proof = append(proof, level[sibling][:])
+			// Copy the hash, so a proof never aliases a tree that a cached
+			// MerkleBundle shares across callers.
+			h := level[sibling]
+			proof = append(proof, h[:])
 		}
 		index /= 2
 	}
