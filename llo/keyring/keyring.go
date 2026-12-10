@@ -68,7 +68,7 @@ func (okr *onchainKeyring) PublicKey() types.OnchainPublicKey {
 		return onchainPublicKey
 	}
 	for i := 1; i < len(keys); i++ {
-		if keys[i] != keys[i-1] {
+		if !bytes.Equal(keys[i].PublicKey(), keys[i-1].PublicKey()) {
 			onchainPublicKey = append(onchainPublicKey, keys[i].PublicKey()...)
 		}
 	}

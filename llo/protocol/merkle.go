@@ -37,8 +37,8 @@ const (
 	// MerkleSigningDomain prefixes the message a bundle root is signed under.
 	MerkleSigningDomain = "LLO_MERKLE_V1"
 
-	// MaxMerkleBundleLeaves bounds the leaves of one bundle. It is a safety
-	// bound on bundles decoded from bytes, independent of the channel cap: a
+	// MaxMerkleBundleLeaves limits the leaves of one bundle. It is a safety
+	// limit on bundles decoded from bytes, independent of the channel cap: a
 	// bundle is one report, so the libocr report count does not force it. Tree
 	// build time and memory grow linearly with the leaves, about 1 microsecond
 	// and 64 bytes per leaf, so a full bundle builds in about 15 ms and caches
@@ -116,8 +116,8 @@ func be32(v uint32) []byte { return binary.BigEndian.AppendUint32(nil, v) }
 
 // MerkleLeafHash returns the leaf hash of leaf in a bundle of family.
 func MerkleLeafHash(family llotypes.ReportFormat, leaf *LLOMerkleLeafProto) MerkleHash {
-	reportHash := keccak(leaf.Report)
-	return keccak([]byte{merkleLeafPrefix}, be32(uint32(family)), be32(leaf.ReportFormat), be32(leaf.ChannelID), reportHash[:])
+	reportHash := keccak(leaf.GetReport())
+	return keccak([]byte{merkleLeafPrefix}, be32(uint32(family)), be32(leaf.GetReportFormat()), be32(leaf.GetChannelID()), reportHash[:])
 }
 
 func merkleNodeHash(left, right MerkleHash) MerkleHash {
@@ -248,10 +248,18 @@ func verifyMerkleLeaf(family llotypes.ReportFormat, leaf *LLOMerkleLeafProto) er
 	return nil
 }
 
+// bundleTree checks every leaf, since exported callers may pass a bundle that
+// DecodeMerkleBundle did not check, and builds the tree over them.
 func bundleTree(bundle *LLOMerkleBundleProto) (merkleTree, error) {
+	if bundle == nil {
+		return nil, errors.New("nil merkle bundle")
+	}
 	family := llotypes.ReportFormat(bundle.Family)
 	leaves := make([]MerkleHash, len(bundle.Leaves))
 	for i, leaf := range bundle.Leaves {
+		if err := verifyMerkleLeaf(family, leaf); err != nil {
+			return nil, fmt.Errorf("merkle bundle leaf %d: %w", i, err)
+		}
 		leaves[i] = MerkleLeafHash(family, leaf)
 	}
 	return newMerkleTree(leaves)
@@ -277,7 +285,7 @@ func ExpandMerkleBundle(bundle *LLOMerkleBundleProto) ([]*LLOMerkleReportProto, 
 }
 
 func expandMerkleBundle(bundle *LLOMerkleBundleProto, tree merkleTree) []*LLOMerkleReportProto {
-	leafCount := uint32(len(bundle.Leaves)) //nolint:gosec // bounded by MaxMerkleBundleLeaves on decode
+	leafCount := uint32(len(bundle.Leaves)) //nolint:gosec // limited by MaxMerkleBundleLeaves on decode
 	reports := make([]*LLOMerkleReportProto, len(bundle.Leaves))
 	for i, leaf := range bundle.Leaves {
 		reports[i] = &LLOMerkleReportProto{

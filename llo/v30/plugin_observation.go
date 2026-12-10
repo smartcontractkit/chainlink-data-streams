@@ -230,15 +230,19 @@ func sortChannelIDs(cids []llotypes.ChannelID) {
 // on its own, so it never votes for such a channel, which a channel
 // definitions cache shared with a v31 instance can hold. A history_backfill
 // channel that targets a reverted channel is reverted with it, or admission
-// would fail for the whole set on a target v30 leaves out.
+// would fail for the whole set on a target v30 leaves out. A tombstone is kept
+// with its scheme dropped, so v30 can retire a channel v31 signs in a bundle.
 func withoutSigningSchemes(committed, expected llotypes.ChannelDefinitions) (llotypes.ChannelDefinitions, []llotypes.ChannelID) {
 	var out llotypes.ChannelDefinitions
 	var unsupported []llotypes.ChannelID
-	revert := func(channelID llotypes.ChannelID) {
+	clone := func() {
 		if out == nil {
 			// expected may share its backing map with the previous outcome.
 			out = maps.Clone(expected)
 		}
+	}
+	revert := func(channelID llotypes.ChannelID) {
+		clone()
 		if prev, ok := committed[channelID]; ok && prev.SigningScheme == llotypes.SigningSchemeDefault {
 			out[channelID] = prev
 		} else {
@@ -247,7 +251,17 @@ func withoutSigningSchemes(committed, expected llotypes.ChannelDefinitions) (llo
 		unsupported = append(unsupported, channelID)
 	}
 	for channelID, cd := range expected {
-		if cd.SigningScheme != llotypes.SigningSchemeDefault {
+		switch {
+		case cd.SigningScheme == llotypes.SigningSchemeDefault:
+		case cd.Tombstone:
+			// A tombstone is never signed, so v30 drops its scheme and
+			// commits it. v30 does not encode the scheme in observations,
+			// so keeping it would make the expected definition differ from
+			// the committed one every round.
+			clone()
+			cd.SigningScheme = llotypes.SigningSchemeDefault
+			out[channelID] = cd
+		default:
 			revert(channelID)
 		}
 	}

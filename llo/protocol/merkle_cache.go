@@ -8,7 +8,7 @@ import (
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
 )
 
-// merkleBundleCacheSize bounds the bundles remembered. libocr verifies every
+// merkleBundleCacheSize limits the bundles remembered. libocr verifies every
 // peer's signature over the same bundle and the transmitter expands it after
 // attestation, so a few recent rounds are enough to build each tree once.
 const merkleBundleCacheSize = 32
@@ -69,7 +69,7 @@ func (c *merkleBundleCache) load(b []byte) (*MerkleBundle, error) {
 	}
 	entry := &MerkleBundle{
 		Family:    llotypes.ReportFormat(bundle.Family),
-		LeafCount: uint32(len(bundle.Leaves)), //nolint:gosec // bounded by MaxMerkleBundleLeaves on decode
+		LeafCount: uint32(len(bundle.Leaves)), //nolint:gosec // limited by MaxMerkleBundleLeaves on decode
 		Root:      tree.root(),
 		tree:      tree,
 	}
