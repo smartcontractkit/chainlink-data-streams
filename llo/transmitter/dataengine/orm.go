@@ -31,7 +31,7 @@ type orm struct {
 	donID uint32
 }
 
-// insertBatchRows bounds the rows of one INSERT. Each row binds 10 parameters
+// insertBatchRows limits the rows of one INSERT. Each row binds 10 parameters
 // and Postgres accepts at most 65535 in one statement.
 const insertBatchRows = 5000
 
@@ -88,17 +88,25 @@ func (o *orm) Insert(ctx context.Context, transmissions []*Transmission) error {
 		}
 	}
 
-	for batch := range slices.Chunk(records, insertBatchRows) {
-		_, err := o.ds.NamedExecContext(ctx, `
+	insert := func(ds sqlutil.DataSource) error {
+		for batch := range slices.Chunk(records, insertBatchRows) {
+			_, err := ds.NamedExecContext(ctx, `
 	INSERT INTO llo_mercury_transmit_queue (don_id, server_url, config_digest, seq_nr, report, lifecycle_stage, report_format, signatures, signers, transmission_hash)
 		VALUES (:don_id, :server_url, :config_digest, :seq_nr, :report, :lifecycle_stage, :report_format, :signatures, :signers, :transmission_hash)
 		ON CONFLICT (transmission_hash) DO NOTHING
 	`, batch)
-		if err != nil {
-			return fmt.Errorf("llo orm: failed to insert transmissions: %w", err)
+			if err != nil {
+				return fmt.Errorf("llo orm: failed to insert transmissions: %w", err)
+			}
 		}
+		return nil
 	}
-	return nil
+	if len(records) <= insertBatchRows {
+		return insert(o.ds)
+	}
+	// Insert all chunks or none, so a failed insert leaves no rows that the
+	// caller never queued.
+	return sqlutil.TransactDataSource(ctx, o.ds, nil, insert)
 }
 
 // Delete deletes the given transmissions

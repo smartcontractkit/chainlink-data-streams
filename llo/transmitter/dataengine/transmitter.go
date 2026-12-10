@@ -58,6 +58,14 @@ var (
 	},
 		[]string{"donID", "serverURL"},
 	)
+	promTransmitEncodeErrorCount = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "llo",
+		Subsystem: "mercurytransmitter",
+		Name:      "transmit_encode_error_count",
+		Help:      "Number of transmissions dropped because they could not be encoded",
+	},
+		[]string{"donID", "serverURL"},
+	)
 )
 
 type Transmission struct {
