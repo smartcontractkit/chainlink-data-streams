@@ -412,11 +412,23 @@ func (mt *transmitter) spawnCommitLoops() {
 			for {
 				select {
 				case <-ctx.Done():
-					if len(transmissions) >= buff {
+					// Persist the buffered and still queued transmissions, so
+					// the next boot sends what Transmit already accepted. Close
+					// shuts the transmit queues before stopCh, so only insert.
+					for drained := false; !drained; {
+						select {
+						case batch := <-mt.commitCh:
+							transmissions = append(transmissions, batch...)
+							weight += mt.commitWeight(len(batch))
+						default:
+							drained = true
+						}
+					}
+					if len(transmissions) > 0 {
 						closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Second)
 						defer closeCancel()
-						if err = mt.transmit(closeCtx, transmissions); err != nil {
-							mt.lggr.Error("Error transmitting records when stopping", "error", err)
+						if err = mt.orm.Insert(closeCtx, transmissions); err != nil {
+							mt.lggr.Error("Error persisting records when stopping", "error", err)
 						}
 						release()
 					}
