@@ -81,3 +81,13 @@ func Test_ChannelHashV2(t *testing.T) {
 		}
 	})
 }
+
+func Test_ChannelHashV2_Unmarshalable(t *testing.T) {
+	// A string field that is not valid UTF-8 fails to marshal. Such channels
+	// must not share one hash.
+	cd := func(id llotypes.ChannelID) ChannelDefinitionWithID {
+		return ChannelDefinitionWithID{ChannelID: id, ChannelDefinition: llotypes.ChannelDefinition{SigningScheme: "\xff"}}
+	}
+	assert.NotEqual(t, ChannelHashV2(cd(1)), ChannelHashV2(cd(2)))
+	assert.Equal(t, ChannelHashV2(cd(1)), ChannelHashV2(cd(1)))
+}

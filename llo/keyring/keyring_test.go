@@ -245,3 +245,15 @@ func Test_Keyring_EVMMerkle(t *testing.T) {
 		require.EqualError(t, err, "bundle family evm_merkle does not match report format evm_streamlined")
 	})
 }
+
+func Test_Keyring_PublicKey_DeduplicatesByBytes(t *testing.T) {
+	// Separate Key values with the same public key, as when one format maps
+	// to a key bundle loaded apart from the others.
+	ks := map[llotypes.ReportFormat]Key{
+		llotypes.ReportFormatEVMPremiumLegacy: &mockKey{format: llotypes.ReportFormatEVMPremiumLegacy, maxSignatureLen: 2},
+		llotypes.ReportFormatEVMMerkle:        &mockKey{format: llotypes.ReportFormatEVMMerkle, maxSignatureLen: 2},
+		llotypes.ReportFormatJSON:             &mockKey{format: llotypes.ReportFormatJSON, maxSignatureLen: 3},
+	}
+	kr := NewOnchainKeyring(logger.Test(t), ks, 2)
+	assert.Equal(t, types.OnchainPublicKey{255, 255, 255, 255, 255}, kr.PublicKey())
+}

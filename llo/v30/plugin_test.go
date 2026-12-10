@@ -259,4 +259,17 @@ func Test_withoutSigningSchemes(t *testing.T) {
 	got, unsupported = withoutSigningSchemes(committed, expected)
 	assert.Equal(t, committed, got)
 	assert.Equal(t, []llotypes.ChannelID{2, 4}, unsupported)
+
+	// A tombstone keeps its place with the scheme dropped, so v30 can retire
+	// a channel that v31 signs in a bundle.
+	tombstone := merkle
+	tombstone.Tombstone = true
+	plainTombstone := plain
+	plainTombstone.Tombstone = true
+	committed = llotypes.ChannelDefinitions{1: plain, 2: plain}
+	expected = llotypes.ChannelDefinitions{1: plain, 2: tombstone}
+	got, unsupported = withoutSigningSchemes(committed, expected)
+	assert.Equal(t, llotypes.ChannelDefinitions{1: plain, 2: plainTombstone}, got)
+	assert.Empty(t, unsupported)
+	assert.Equal(t, tombstone, expected[2], "the input must not be modified")
 }

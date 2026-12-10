@@ -425,3 +425,20 @@ func FuzzMerkleReport(f *testing.F) {
 		}
 	})
 }
+
+func Test_MerkleBundle_UncheckedInput(t *testing.T) {
+	// The exported helpers check a bundle that DecodeMerkleBundle did not.
+	for name, bundle := range map[string]*LLOMerkleBundleProto{
+		"nil bundle":      nil,
+		"nil leaf":        {Family: uint32(evmMerkle), Leaves: []*LLOMerkleLeafProto{testLeaves(1)[0], nil}},
+		"non member leaf": {Family: uint32(evmMerkle), Leaves: []*LLOMerkleLeafProto{{ChannelID: 1, ReportFormat: uint32(llotypes.ReportFormatJSON)}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := MerkleBundleRoot(bundle)
+			require.Error(t, err)
+			_, err = ExpandMerkleBundle(bundle)
+			require.Error(t, err)
+		})
+	}
+	assert.NotPanics(t, func() { MerkleLeafHash(evmMerkle, nil) })
+}
