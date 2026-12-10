@@ -2,6 +2,7 @@ package dataengine
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
+	"github.com/smartcontractkit/chainlink-common/pkg/utils/tests"
 
 	"github.com/smartcontractkit/chainlink-data-streams/llo/protocol"
 	"github.com/smartcontractkit/chainlink-data-streams/llo/reportcodec/evm"
@@ -106,4 +108,44 @@ func Test_transmitter_TransmitBatch(t *testing.T) {
 	mt.commitSem.Release(mt.commitWeight(len(batch)))
 	require.NoError(t, mt.TransmitBatch(t.Context(), types.ConfigDigest{1}, 7, reports, nil))
 	require.Len(t, mt.commitCh, 1)
+}
+
+func Test_server_transmitLoop_dropsMalformedMerkle(t *testing.T) {
+	transmit := make(chan *rpc.TransmitRequest, 1)
+	c := &MockGRPCClient{TransmitF: func(_ context.Context, in *rpc.TransmitRequest) (*rpc.TransmitResponse, error) {
+		transmit <- in
+		return &rpc.TransmitResponse{}, nil
+	}}
+	s := newServer(logger.Test(t), false, mockCfg{}, c, &insertRecorderORM{}, sURL)
+	q := newMockQ()
+	s.q = q
+	encodeErrors := counterValue(t, s.transmitEncodeErrorCount)
+
+	stopCh := make(chan struct{})
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+	go s.spawnTransmitLoop(stopCh, wg, "0")
+	defer func() {
+		close(stopCh)
+		q.Close()
+		wg.Wait()
+	}()
+
+	unencodable := makeValidTransmission()
+	unencodable.Report.Info.ReportFormat = llotypes.ReportFormatEVMMerkle
+	unencodable.Report.Report = []byte("not a merkle report")
+	q.Push(unencodable)
+	valid := makeValidTransmission()
+	q.Push(valid)
+
+	// The loop drops the unencodable report instead of pushing it back, so
+	// the queue is empty once the valid report goes out.
+	select {
+	case req := <-transmit:
+		assert.Equal(t, uint32(valid.Report.Info.ReportFormat), req.ReportFormat)
+	case <-time.After(tests.WaitTimeout(t)):
+		t.Fatal("expected the valid report to be sent")
+	}
+	assert.Empty(t, q.ch)
+	assert.InDelta(t, encodeErrors+1, counterValue(t, s.transmitEncodeErrorCount), 0)
 }

@@ -165,6 +165,23 @@ func TestORM(t *testing.T) {
 	})
 }
 
+// TestORM_InsertIsAtomic needs a database of its own, since the shared test
+// database runs every test in one transaction that a failed insert aborts.
+func TestORM_InsertIsAtomic(t *testing.T) {
+	ctx := t.Context()
+	orm := NewORM(testutils.NewIndependentSqlxDB(t), 103)
+
+	const n = insertBatchRows + 10
+	transmissions := makeSampleTransmissions(n, sURL)
+	// report is NOT NULL, so the last row fails the second chunk.
+	transmissions[n-1].Report.Report = nil
+	require.ErrorContains(t, orm.Insert(ctx, transmissions), "failed to insert transmissions")
+
+	result, err := orm.Get(ctx, sURL, n+1, 0)
+	require.NoError(t, err)
+	require.Empty(t, result)
+}
+
 // TestORM_PruneSkipsRowsLockedByDelete checks that Prune does not wait for rows that a concurrent Delete has
 // locked. Delete removes rows by transmission_hash while Prune walks them by seq_nr, so without
 // FOR UPDATE SKIP LOCKED the two delete paths can hold locks on rows the other wants and deadlock (40P01).
