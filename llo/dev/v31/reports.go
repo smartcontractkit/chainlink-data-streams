@@ -3,6 +3,7 @@ package llo
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -133,7 +134,7 @@ func (p *Plugin) Reports(ctx context.Context, seqNr uint64, rawPrecursor ocr3_1t
 				continue
 			}
 			emitted := func() { p.captureReportTelemetry(reportForEncode, targetCD, targetCD.Streams, out.LifeCycleStage) }
-			if leaf {
+			if leaf && slices.Contains(out.SigningFamilies, family) {
 				bundler.add(family, cid, opts.TargetChannelID, targetCD.ReportFormat, encoded, emitted)
 				continue
 			}
@@ -189,7 +190,10 @@ func (p *Plugin) Reports(ctx context.Context, seqNr uint64, rawPrecursor ocr3_1t
 		// Telemetry is captured only for a report that is emitted, which for a
 		// leaf is once it is in a bundle.
 		emitted := func() { p.captureReportTelemetry(report, cd, streams, out.LifeCycleStage) }
-		if leaf {
+		// A leaf of a family too few oracles advertise is signed as a report
+		// of its own, as on a build without signing schemes, so every oracle
+		// returns the same report list.
+		if leaf && slices.Contains(out.SigningFamilies, family) {
 			bundler.add(family, cid, cid, cd.ReportFormat, encoded, emitted)
 			continue
 		}

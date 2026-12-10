@@ -257,6 +257,9 @@ message LLOPrecursorProto {
     repeated LLOStreamAggregate streamAggregates = 5;
     uint64 channelStateSeqNr = 6;
     repeated uint32 reportableChannelIDs = 7;
+    // signingFamilies are the signing families that enough oracles advertise
+    // to sign a bundle, sorted ascending. Reports bundles only these.
+    repeated uint32 signingFamilies = 8;
 }
 
 // LLOCodecSupportProto is the v31 KeyValueState record (c/codecs) holding the

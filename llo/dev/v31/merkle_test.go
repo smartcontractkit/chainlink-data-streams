@@ -51,8 +51,14 @@ func merkleChannel(format llotypes.ReportFormat, scheme llotypes.SigningScheme) 
 	}
 }
 
-// merklePrecursor is a round in which every channel of defs is reportable.
+// merklePrecursor is a round in which every channel of defs is reportable and
+// enough oracles advertise the EVM signing family to bundle it.
 func merklePrecursor(t *testing.T, stage llotypes.LifeCycleStage, defs llotypes.ChannelDefinitions) []byte {
+	t.Helper()
+	return merklePrecursorWithFamilies(t, stage, defs, []llotypes.ReportFormat{llotypes.ReportFormatEVMMerkle})
+}
+
+func merklePrecursorWithFamilies(t *testing.T, stage llotypes.LifeCycleStage, defs llotypes.ChannelDefinitions, families []llotypes.ReportFormat) []byte {
 	t.Helper()
 	ids := make([]llotypes.ChannelID, 0, len(defs))
 	validAfter := map[llotypes.ChannelID]uint64{}
@@ -71,6 +77,7 @@ func merklePrecursor(t *testing.T, stage llotypes.LifeCycleStage, defs llotypes.
 			100: {llotypes.AggregatorMedian: protocol.ToDecimal(decimal.NewFromInt(1))},
 		},
 		ReportableChannelIDs: ids,
+		SigningFamilies:      families,
 	})
 	require.NoError(t, err)
 	return prec
@@ -137,6 +144,22 @@ func Test_Reports_MerkleBundle(t *testing.T) {
 		assert.True(t, protocol.IsStagingMarker(rwis[3].ReportWithInfo.Info, rwis[3].ReportWithInfo.Report))
 	})
 
+	t.Run("without enough supporters every channel is signed on its own", func(t *testing.T) {
+		// The report list must equal what a build without signing schemes
+		// returns, so oracles on either build sign the same reports.
+		legacy := llotypes.ChannelDefinitions{}
+		for id, cd := range defs {
+			cd.SigningScheme = llotypes.SigningSchemeDefault
+			legacy[id] = cd
+		}
+		want, err := merklePlugin(t, leafCodec{}).Reports(ctx, 3, merklePrecursorWithFamilies(t, protocol.LifeCycleStageProduction, legacy, nil))
+		require.NoError(t, err)
+		got, err := merklePlugin(t, leafCodec{}).Reports(ctx, 3, merklePrecursorWithFamilies(t, protocol.LifeCycleStageProduction, defs, nil))
+		require.NoError(t, err)
+		require.Len(t, got, len(defs))
+		assert.Equal(t, want, got)
+	})
+
 	t.Run("an unknown scheme is not emitted", func(t *testing.T) {
 		p := merklePlugin(t, leafCodec{})
 		rwis, err := p.Reports(ctx, 3, merklePrecursor(t, protocol.LifeCycleStageProduction, llotypes.ChannelDefinitions{
@@ -186,4 +209,38 @@ func Test_Reports_MerkleOversizedLeafHasNoTelemetry(t *testing.T) {
 
 	require.Len(t, rtCh, 1)
 	assert.Equal(t, uint32(1), (<-rtCh).ChannelId)
+}
+
+func Test_bundleableFamilies(t *testing.T) {
+	support := map[llotypes.ReportFormat]int{
+		llotypes.ReportFormatEVMMerkle:            3,
+		llotypes.ReportFormatEVMABIEncodeUnpacked: 4,
+	}
+	// F=1 needs 3 supporters, and only signing families are returned.
+	assert.Equal(t, []llotypes.ReportFormat{llotypes.ReportFormatEVMMerkle}, bundleableFamilies(support, 1))
+	support[llotypes.ReportFormatEVMMerkle] = 2
+	assert.Empty(t, bundleableFamilies(support, 1))
+}
+
+func Test_supportedReportFormats_SigningFamilies(t *testing.T) {
+	codecs := map[llotypes.ReportFormat]protocol.ReportCodec{llotypes.ReportFormatJSON: reportcodec.JSONReportCodec{}}
+	assert.Equal(t, map[llotypes.ReportFormat]struct{}{llotypes.ReportFormatJSON: {}}, supportedReportFormats(codecs, nil))
+
+	// A family is advertised next to the codecs. A format that is not a
+	// family is never advertised as one.
+	families := map[llotypes.ReportFormat]struct{}{llotypes.ReportFormatEVMMerkle: {}, llotypes.ReportFormatEVMStreamlined: {}}
+	assert.Equal(t, map[llotypes.ReportFormat]struct{}{llotypes.ReportFormatJSON: {}, llotypes.ReportFormatEVMMerkle: {}}, supportedReportFormats(codecs, families))
+}
+
+func Test_supportVotesForEffectiveFormats_SigningFamily(t *testing.T) {
+	votes := map[llotypes.ReportFormat]int{
+		llotypes.ReportFormatEVMMerkle:            3,
+		llotypes.ReportFormatEVMABIEncodeUnpacked: 4,
+		llotypes.ReportFormatJSON:                 4,
+	}
+	// The family counts only while an effective channel bundles into it.
+	plain := llotypes.ChannelDefinitions{1: merkleChannel(llotypes.ReportFormatEVMABIEncodeUnpacked, llotypes.SigningSchemeDefault)}
+	assert.Equal(t, map[llotypes.ReportFormat]int{llotypes.ReportFormatEVMABIEncodeUnpacked: 4}, supportVotesForEffectiveFormats(votes, plain))
+	merkle := llotypes.ChannelDefinitions{1: merkleChannel(llotypes.ReportFormatEVMABIEncodeUnpacked, llotypes.SigningSchemeMerkle)}
+	assert.Equal(t, map[llotypes.ReportFormat]int{llotypes.ReportFormatEVMABIEncodeUnpacked: 4, llotypes.ReportFormatEVMMerkle: 3}, supportVotesForEffectiveFormats(votes, merkle))
 }
