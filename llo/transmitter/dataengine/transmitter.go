@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/smartcontractkit/libocr/offchainreporting2plus/ocr3types"
 	"github.com/smartcontractkit/libocr/offchainreporting2plus/types"
@@ -127,6 +128,13 @@ type transmitter struct {
 	// commitCh carries the transmissions of one Transmit or TransmitBatch
 	// call, for every server, per send.
 	commitCh chan []*Transmission
+	// commitSem limits the transmissions held in commitCh and in the commit
+	// loop buffers to commitLimit, so a stalled database blocks TransmitBatch
+	// instead of growing memory. A batch weighs its transmission count,
+	// capped at commitLimit, so a batch above the limit waits for the
+	// commit path to drain.
+	commitSem   *semaphore.Weighted
+	commitLimit int64
 }
 
 type Opts struct {
@@ -151,6 +159,7 @@ func newTransmitter(opts Opts) *transmitter {
 		sLggr := sugared.Named(fmt.Sprintf("%q", serverURL)).With("serverURL", serverURL)
 		servers[serverURL] = newServer(sLggr, opts.VerboseLogging, opts.Cfg, client, opts.ORM, serverURL)
 	}
+	commitLimit := int64(1000 * len(servers))
 	return &transmitter{
 		services.StateMachine{},
 		sugared.Named("LLOMercuryTransmitter"),
@@ -162,7 +171,9 @@ func newTransmitter(opts Opts) *transmitter {
 		opts.FromAccount,
 		make(services.StopChan),
 		&sync.WaitGroup{},
-		make(chan []*Transmission, 1000*len(servers)),
+		make(chan []*Transmission, commitLimit),
+		semaphore.NewWeighted(commitLimit),
+		commitLimit,
 	}
 }
 
@@ -260,8 +271,8 @@ func (mt *transmitter) Transmit(
 
 // TransmitBatch enqueues reports that share a digest, seqNr and signatures,
 // such as the reports of one Merkle bundle, for every server in one send
-// to the commit loops. Like Transmit it returns once the batch is queued, so a
-// large batch costs one channel slot rather than one per report.
+// to the commit loops. Like Transmit it returns once the batch is queued. It
+// blocks while the queued transmissions are at commitLimit.
 func (mt *transmitter) TransmitBatch(
 	ctx context.Context,
 	digest types.ConfigDigest,
@@ -282,9 +293,18 @@ func (mt *transmitter) TransmitBatch(
 				})
 			}
 		}
+		if len(transmissions) == 0 {
+			return
+		}
+		weight := mt.commitWeight(len(transmissions))
+		if err = mt.commitSem.Acquire(ctx, weight); err != nil {
+			err = fmt.Errorf("failed to add transmission batch to commit channel: %w", err)
+			return
+		}
 		select {
 		case mt.commitCh <- transmissions:
 		case <-ctx.Done():
+			mt.commitSem.Release(weight)
 			err = fmt.Errorf("failed to add transmission batch to commit channel: %w", ctx.Err())
 		}
 	})
@@ -294,6 +314,11 @@ func (mt *transmitter) TransmitBatch(
 	}
 
 	return err
+}
+
+// commitWeight returns the commitSem weight of a batch of n transmissions.
+func (mt *transmitter) commitWeight(n int) int64 {
+	return min(int64(n), mt.commitLimit)
 }
 
 func (mt *transmitter) transmit(ctx context.Context, transmissions []*Transmission) error {
@@ -372,8 +397,15 @@ func (mt *transmitter) spawnCommitLoops() {
 			ctx, cancel := mt.stopCh.NewCtx()
 			defer cancel()
 
-			buff := cap(mt.commitCh) / 10
+			buff := int(mt.commitLimit / 10)
 			transmissions := make([]*Transmission, 0, buff)
+			// weight is the commitSem weight held by transmissions.
+			var weight int64
+			release := func() {
+				mt.commitSem.Release(weight)
+				weight = 0
+				transmissions = make([]*Transmission, 0, buff)
+			}
 			ticker := time.NewTicker(commitInterval)
 			defer ticker.Stop()
 
@@ -386,20 +418,22 @@ func (mt *transmitter) spawnCommitLoops() {
 						if err = mt.transmit(closeCtx, transmissions); err != nil {
 							mt.lggr.Error("Error transmitting records when stopping", "error", err)
 						}
+						release()
 					}
 					return
 
 				case <-ticker.C:
 					if len(transmissions) > 0 {
 						err = mt.transmit(ctx, transmissions)
-						transmissions = make([]*Transmission, 0, buff)
+						release()
 					}
 
 				case batch := <-mt.commitCh:
 					transmissions = append(transmissions, batch...)
+					weight += mt.commitWeight(len(batch))
 					if len(transmissions) >= buff {
 						err = mt.transmit(ctx, transmissions)
-						transmissions = make([]*Transmission, 0, buff)
+						release()
 					}
 				}
 
