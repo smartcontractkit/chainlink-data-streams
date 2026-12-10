@@ -1779,6 +1779,21 @@ func Test_Precursor_ReportableChannelIDs_RoundTrip(t *testing.T) {
 	require.ErrorContains(t, err, "not strictly ascending")
 }
 
+func Test_Precursor_SigningFamilies_RoundTrip(t *testing.T) {
+	b, err := encodePrecursor(precursor{SigningFamilies: []llotypes.ReportFormat{llotypes.ReportFormatEVMMerkle}})
+	require.NoError(t, err)
+	got, err := decodePrecursor(b)
+	require.NoError(t, err)
+	assert.Equal(t, []llotypes.ReportFormat{llotypes.ReportFormatEVMMerkle}, got.SigningFamilies)
+
+	raw, err := proto.Marshal(&protocol.LLOPrecursorProto{SigningFamilies: []uint32{9, 9}})
+	require.NoError(t, err)
+	framed, err := framePrecursor(raw)
+	require.NoError(t, err)
+	_, err = decodePrecursor(framed)
+	require.ErrorContains(t, err, "signing families not strictly ascending")
+}
+
 // supportAfter returns the codec support per report format that the round after
 // a StateTransition reads, from the persisted c/codecs record.
 func supportAfter(t *testing.T, p *Plugin, kv ocr3_1types.KeyValueStateReader) map[llotypes.ReportFormat]int {
@@ -1933,6 +1948,40 @@ func Test_StateTransition_CodecSupportAccumulatesAcrossRounds(t *testing.T) {
 	prec, err := decodePrecursor(precBytes)
 	require.NoError(t, err)
 	require.Equal(t, []llotypes.ChannelID{1}, prec.ReportableChannelIDs)
+}
+
+func Test_StateTransition_SigningFamiliesNeedQuorum(t *testing.T) {
+	ctx := tests.Context(t)
+	p := testPlugin(t)
+	kv := newMemKV()
+
+	_, err := p.StateTransition(ctx, 1, ocrtypes.AttributedQuery{}, []ocrtypes.AttributedObservation{ao(0, nil), ao(1, nil), ao(2, nil)}, kv, testBlobs)
+	require.NoError(t, err)
+	require.NoError(t, writeChannelState(kv, 1, llotypes.ChannelDefinitions{
+		1: {
+			ReportFormat:  llotypes.ReportFormatEVMABIEncodeUnpacked,
+			Streams:       []llotypes.Stream{{StreamID: 1, Aggregator: llotypes.AggregatorMedian}},
+			SigningScheme: llotypes.SigningSchemeMerkle,
+		},
+	}))
+
+	family := mustEncodeObs(t, Observation{ObservationTimestampNanoseconds: 1, SupportedReportFormats: formatSet(llotypes.ReportFormatEVMMerkle)})
+	none := mustEncodeObs(t, Observation{ObservationTimestampNanoseconds: 1, SupportedReportFormats: formatSet()})
+
+	// Two of the 2f+1 = 3 supporters needed: nothing is bundled.
+	precBytes, err := p.StateTransition(ctx, 2, ocrtypes.AttributedQuery{}, []ocrtypes.AttributedObservation{ao(0, family), ao(1, family), ao(2, none)}, kv, testBlobs)
+	require.NoError(t, err)
+	prec, err := decodePrecursor(precBytes)
+	require.NoError(t, err)
+	assert.Empty(t, prec.SigningFamilies)
+
+	// A third oracle advertises the family. Oracle 1 is not observed this
+	// round, so its last advertisement still counts.
+	precBytes, err = p.StateTransition(ctx, 3, ocrtypes.AttributedQuery{}, []ocrtypes.AttributedObservation{ao(0, family), ao(2, family), ao(3, none)}, kv, testBlobs)
+	require.NoError(t, err)
+	prec, err = decodePrecursor(precBytes)
+	require.NoError(t, err)
+	assert.Equal(t, []llotypes.ReportFormat{llotypes.ReportFormatEVMMerkle}, prec.SigningFamilies)
 }
 
 // One oracle padding its observation with unused report formats must not be

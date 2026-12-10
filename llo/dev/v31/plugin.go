@@ -52,7 +52,12 @@ type Plugin struct {
 	// ReportCodecs must not change after construction: ChannelAnalysisCache
 	// keys the facts derived from them by definition alone.
 	ReportCodecs map[llotypes.ReportFormat]protocol.ReportCodec
-	DonID        uint32
+	// SigningFamilies are the signing families this oracle can sign a bundle
+	// of, which needs the family key in its keyring. They are advertised with
+	// the report codecs, and Reports bundles a family only once 2f+1 oracles
+	// advertise it.
+	SigningFamilies map[llotypes.ReportFormat]struct{}
+	DonID           uint32
 	// freshnessMetrics is set by the factory. Nil records nothing.
 	freshnessMetrics *freshnessMetrics
 	// precursorMetrics is set by the factory. Nil records nothing.
@@ -244,19 +249,25 @@ func (p *Plugin) Observation(ctx context.Context, seqNr uint64, _ ocrtypes.Attri
 	// voteOnChannels above is deliberately unaware of p.ReportCodecs: whether a
 	// channel can be encoded DON-wide is decided from these advertisements in
 	// the state transition, not locally per voter.
-	obs.SupportedReportFormats = supportedReportFormats(p.ReportCodecs)
+	obs.SupportedReportFormats = supportedReportFormats(p.ReportCodecs, p.SigningFamilies)
 
 	return encodeObservation(obs, handles)
 }
 
 // supportedReportFormats lists the report formats this node can encode, taken
-// from the codecs it was constructed with. Truncated to the advertisable bound
-// so the observation stays within its size budget; a real codec map is far
-// smaller than the bound, so this never fires in practice.
-func supportedReportFormats(codecs map[llotypes.ReportFormat]protocol.ReportCodec) map[llotypes.ReportFormat]struct{} {
-	sorted := make([]llotypes.ReportFormat, 0, len(codecs))
+// from the codecs it was constructed with, and the signing families it can
+// sign a bundle of. Truncated to the advertisable limit so the observation
+// stays within its size budget; a real codec map is far smaller than the
+// limit, so this never fires in practice.
+func supportedReportFormats(codecs map[llotypes.ReportFormat]protocol.ReportCodec, families map[llotypes.ReportFormat]struct{}) map[llotypes.ReportFormat]struct{} {
+	sorted := make([]llotypes.ReportFormat, 0, len(codecs)+len(families))
 	for format := range codecs {
 		sorted = append(sorted, format)
+	}
+	for family := range families {
+		if protocol.IsMerkleFamily(family) {
+			sorted = append(sorted, family)
+		}
 	}
 	// Truncation must not depend on map iteration order: every node with the
 	// same codecs has to advertise the same set.

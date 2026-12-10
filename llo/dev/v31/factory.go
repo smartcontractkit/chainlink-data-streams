@@ -31,6 +31,11 @@ type PluginFactoryParams struct {
 	logger.Logger
 	protocol.OnchainConfigCodec
 	ReportCodecs map[llotypes.ReportFormat]protocol.ReportCodec
+	// SigningFamilies are the signing families this oracle's keyring holds a
+	// key for, such as llotypes.ReportFormatEVMMerkle. Leave a family out when
+	// its key is not configured: channels that sign with it are then bundled
+	// only once 2f+1 other oracles advertise it.
+	SigningFamilies map[llotypes.ReportFormat]struct{}
 	// OutcomeTelemetryCh, if set, receives one telemetry struct per production
 	// StateTransition (and staging, with CaptureStagingTelemetry) in rounds
 	// where this oracle is one of the f+1 rotating emitters.
@@ -144,6 +149,7 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 		OracleID:                            cfg.OracleID,
 		RetirementReportCodec:               f.RetirementReportCodec,
 		ReportCodecs:                        f.ReportCodecs,
+		SigningFamilies:                     f.SigningFamilies,
 		DonID:                               f.DonID,
 		OutcomeTelemetryCh:                  f.OutcomeTelemetryCh,
 		ReportTelemetryCh:                   f.ReportTelemetryCh,

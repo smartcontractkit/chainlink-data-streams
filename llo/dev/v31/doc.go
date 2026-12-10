@@ -234,9 +234,20 @@
 // key, and so the transmit queue and TransmitRequest recognise reports by
 // report_format without a schema or wire change.
 //
-// There is no protocol version gate. A build that predates the field drops it
-// and votes a different channel hash, so set the scheme only once every oracle
-// runs a build that knows it. v3.0 does not support the scheme and never votes
+// Bundling is gated on advertised support rather than a protocol version. An
+// oracle advertises a family with its report codecs (SigningFamilies) when its
+// build signs bundles of the family and its keyring holds the family key, and
+// the advertisements accumulate in c/codecs like codec support. StateTransition
+// carries the families at least 2f+1 oracles advertise in the precursor, and
+// Reports bundles only those. Below that, a leaf is signed as a report of its
+// own, in place, which is how a build that predates the scheme lays it out, so
+// every oracle returns the same report list during a rolling upgrade, and an
+// oracle without the key never has to sign a bundle the DON depends on.
+//
+// The definition itself is not gated. A build that predates the field drops it
+// and votes a different channel hash, so a change that sets the scheme commits
+// only once 2f+1 oracles run a build that knows it. Until then the committed
+// definition stays in effect. v3.0 does not support the scheme and never votes
 // for a channel that sets it.
 //
 // # Stream history

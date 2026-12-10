@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -281,6 +282,7 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 	unreportable := &unreportableTally{}
 	support := supportVotesForEffectiveFormats(countSupportByFormat(codecSupport), effective)
 	out.ReportableChannelIDs = out.reportableChannels(p.DefaultMinReportIntervalNanoseconds, p.F, support, prev.opts, unreportable)
+	out.SigningFamilies = bundleableFamilies(support, p.F)
 	unreportable.log(p.Logger, "StateTransition", seqNr)
 	unreportable.count(p.DonID)
 
@@ -530,8 +532,31 @@ func supportVotesForEffectiveFormats(votes map[llotypes.ReportFormat]int, effect
 		if n, ok := votes[cd.ReportFormat]; ok {
 			pruned[cd.ReportFormat] = n
 		}
+		// Keep the support of the signing family a channel bundles into.
+		if family, leaf, err := protocol.SigningFamily(cd); err == nil && leaf {
+			if n, ok := votes[family]; ok {
+				pruned[family] = n
+			}
+		}
 	}
 	return pruned
+}
+
+// bundleableFamilies returns the sorted signing families that at least 2f+1
+// oracles advertise. An oracle advertises a family only when its build signs
+// bundles of it and its keyring holds the family key. Below that, a bundle
+// would be signed by too few oracles: oracles on an older build lay the
+// channels out as reports of their own, so their report list differs, and an
+// oracle without the key cannot sign it.
+func bundleableFamilies(support map[llotypes.ReportFormat]int, f int) []llotypes.ReportFormat {
+	var families []llotypes.ReportFormat
+	for format, supporters := range support {
+		if protocol.IsMerkleFamily(format) && supporters >= 2*f+1 {
+			families = append(families, format)
+		}
+	}
+	slices.Sort(families)
+	return families
 }
 
 // applyChannelVotes applies remove/add votes with a >F threshold, in ascending
