@@ -578,14 +578,6 @@ func (p *Plugin) fetchBlobsDecodeAndValidateObservation(ctx context.Context, seq
 	if len(observation.StreamValues) > protocol.MaxObservationStreamValuesLength {
 		return Observation{}, fmt.Errorf("StreamValues is too long: %v vs %v", len(observation.StreamValues), protocol.MaxObservationStreamValuesLength)
 	}
-	for _, streamValue := range observation.StreamValues {
-		if v, ok := streamValue.(*protocol.TimestampedStreamValue); ok {
-			if v.StreamValue.Type() != protocol.LLOStreamValue_Decimal {
-				return Observation{}, fmt.Errorf("nested stream value on TimestampedStreamValue must be a Decimal, got: %v", v.StreamValue.Type())
-			}
-		}
-	}
-
 	return observation, nil
 }
 

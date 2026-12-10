@@ -187,3 +187,28 @@ func Test_BlobPayloadCache_BoundedByEntryCount(t *testing.T) {
 	}
 	require.Len(t, c.entries, maxMemoizedPayloads)
 }
+
+func Test_FetchBlobs_RejectsTooManyStreamValuesBeforeDecoding(t *testing.T) {
+	ctx := tests.Context(t)
+	bc := newFakeBroadcaster()
+
+	// cycleStartSeqNr = 1, then one empty map entry too many.
+	raw := []byte{0x08, 0x01}
+	for i := 0; i <= protocol.MaxObservationStreamValuesLength; i++ {
+		raw = append(raw, 0x12, 0x00)
+	}
+	payload, err := encodeBlobPayload(raw)
+	require.NoError(t, err)
+	handle, err := bc.BroadcastBlob(ctx, payload, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 100})
+	require.NoError(t, err)
+	handleBytes, err := handle.MarshalBinary()
+	require.NoError(t, err)
+	enc, err := encodeObservation(Observation{ObservationTimestampNanoseconds: 1}, [][]byte{handleBytes})
+	require.NoError(t, err)
+
+	cache := newBlobPayloadCache()
+	_, err = fetchBlobsAndDecodeObservation(ctx, enc, bc, cache.round(7))
+	require.ErrorContains(t, err, "too many stream values")
+	_, ok := cache.round(7).get(handleBytes)
+	require.False(t, ok, "a rejected payload must not be memoized")
+}

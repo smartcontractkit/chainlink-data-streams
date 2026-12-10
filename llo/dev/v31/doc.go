@@ -132,9 +132,9 @@
 // timestamps of the last few rounds, and each contribution is held to a round
 // age and a time age derived from those (freshness.go). The read time is
 // capped at the round's agreed timestamp, so a sender cannot claim one past
-// the round. Within that limit, a stream leaves out the
-// contributions whose cycle started more than a round interval before those of
-// its freshest ones, as long as the rest reach the contribution floor. Lagging
+// the round. Within that limit, a stream leaves out the contributions whose
+// cycle started more than one and a half round intervals before those of its
+// freshest ones, as long as the rest reach the contribution floor. Lagging
 // compares agreed timestamps rather than read times, so clock skew between
 // honest senders does not leave any of them out. A stream whose fresh
 // contributions cannot reach the floor has no aggregate that round.
