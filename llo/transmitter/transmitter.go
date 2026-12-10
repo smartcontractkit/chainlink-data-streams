@@ -238,8 +238,8 @@ func expandMerkleBundle(bundleReport ocr3types.ReportWithInfo[llotypes.ReportInf
 	if err != nil {
 		return nil, fmt.Errorf("failed to expand %s bundle: %w", bundleReport.Info.ReportFormat, err)
 	}
-	if bundle.Family != bundleReport.Info.ReportFormat {
-		return nil, fmt.Errorf("failed to expand %s bundle: bundle is of family %s", bundleReport.Info.ReportFormat, bundle.Family)
+	if bundle.Family() != bundleReport.Info.ReportFormat {
+		return nil, fmt.Errorf("failed to expand %s bundle: bundle is of family %s", bundleReport.Info.ReportFormat, bundle.Family())
 	}
 	merkleReports, err := bundle.Expand(bundleReport.Report)
 	if err != nil {

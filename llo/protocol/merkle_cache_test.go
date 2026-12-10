@@ -13,7 +13,8 @@ import (
 
 func Test_merkleBundleCache(t *testing.T) {
 	t.Parallel()
-	c := newMerkleBundleCache(2)
+	// Room for two single leaf bundles.
+	c := newMerkleBundleCache(2 * (1 + merkleBundleEntryLeaves))
 	bundles := make([][]byte, 3)
 	for i := range bundles {
 		b, err := EncodeMerkleBundle(&LLOMerkleBundleProto{
@@ -39,6 +40,7 @@ func Test_merkleBundleCache(t *testing.T) {
 		}
 		assert.Len(t, c.entries, 2)
 		assert.Len(t, c.order, 2)
+		assert.Equal(t, 2*(1+merkleBundleEntryLeaves), c.weight)
 		assert.NotContains(t, c.entries, sha256.Sum256(bundles[0]))
 	})
 
@@ -53,7 +55,7 @@ func Test_merkleBundleCache(t *testing.T) {
 		require.NoError(t, err)
 		expanded, err := ExpandMerkleBundle(decoded)
 		require.NoError(t, err)
-		assert.Equal(t, root, loaded.Root)
+		assert.Equal(t, root, loaded.Root())
 		assert.True(t, proto.Equal(expanded[0], reports[0]))
 		assert.Len(t, reports, len(expanded))
 	})
@@ -71,5 +73,35 @@ func Test_merkleBundleCache(t *testing.T) {
 		require.NoError(t, err)
 		_, err = loaded.Expand(other)
 		require.EqualError(t, err, "bundle does not match the loaded merkle tree")
+	})
+
+	big, err := EncodeMerkleBundle(&LLOMerkleBundleProto{
+		Family: uint32(llotypes.ReportFormatEVMMerkle),
+		Leaves: []*LLOMerkleLeafProto{
+			{ChannelID: 1, ReportFormat: uint32(llotypes.ReportFormatEVMStreamlined)},
+			{ChannelID: 2, ReportFormat: uint32(llotypes.ReportFormatEVMStreamlined)},
+		},
+	})
+	require.NoError(t, err)
+
+	t.Run("evicts by leaves, not entries", func(t *testing.T) {
+		// Two leaves weigh more than one single leaf bundle, so loading it
+		// evicts both cached bundles.
+		_, err := c.load(big)
+		require.NoError(t, err)
+		assert.Len(t, c.entries, 1)
+		assert.Equal(t, 2+merkleBundleEntryLeaves, c.weight)
+	})
+
+	t.Run("proofs do not alias the cached tree", func(t *testing.T) {
+		loaded, err := c.load(big)
+		require.NoError(t, err)
+		reports, err := loaded.Expand(big)
+		require.NoError(t, err)
+		require.Len(t, reports[0].Proof, 1)
+		reports[0].Proof[0][0] ^= 0xff
+		again, err := loaded.Expand(big)
+		require.NoError(t, err)
+		assert.NotEqual(t, reports[0].Proof, again[0].Proof)
 	})
 }
