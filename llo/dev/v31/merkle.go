@@ -41,8 +41,8 @@ func (b *merkleBundler) add(family llotypes.ReportFormat, source, channelID llot
 	})
 }
 
-// bundles returns one bundle report per family, split by size, in family
-// order. Leaves are in the order they were added, which is ascending
+// bundles returns the bundle reports of each family, split by size and by the
+// family's leaf limit, in family order. Leaves are in the order they were added, which is ascending
 // reportable channel ID. A family that fails to encode emits none of its
 // leaves, and the other families are unaffected.
 func (b *merkleBundler) bundles(p *Plugin, seqNr uint64, stage llotypes.LifeCycleStage) []ocr3types.ReportPlus[llotypes.ReportInfo] {
@@ -59,7 +59,7 @@ func (b *merkleBundler) bundles(p *Plugin, seqNr uint64, stage llotypes.LifeCycl
 		for i, l := range pending {
 			leaves[i] = l.leaf
 		}
-		encoded, oversized, err := protocol.SplitMerkleBundle(family, leaves, MaxReportBytes)
+		encoded, oversized, err := protocol.SplitMerkleBundle(family, leaves, MaxReportBytes, protocol.MerkleBundleLeafLimit(family))
 		if err != nil {
 			for _, l := range pending {
 				p.reportNotEmitted(seqNr, l.source, llotypes.ReportFormat(l.leaf.ReportFormat), "merkle_bundle_encode_failed", "family", family, "err", err)

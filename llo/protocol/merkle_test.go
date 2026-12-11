@@ -333,7 +333,7 @@ func Test_SplitMerkleBundle(t *testing.T) {
 	familySize := len(mustEncodeBundle(t, &LLOMerkleBundleProto{Family: uint32(evmMerkle)}))
 
 	t.Run("fits in one bundle", func(t *testing.T) {
-		bundles, oversized, err := SplitMerkleBundle(evmMerkle, leaves, 1<<20)
+		bundles, oversized, err := SplitMerkleBundle(evmMerkle, leaves, 1<<20, MaxMerkleBundleLeaves)
 		require.NoError(t, err)
 		assert.Empty(t, oversized)
 		require.Len(t, bundles, 1)
@@ -342,7 +342,7 @@ func Test_SplitMerkleBundle(t *testing.T) {
 
 	t.Run("splits by size, in order", func(t *testing.T) {
 		maxBytes := familySize + 7*leafSize
-		bundles, oversized, err := SplitMerkleBundle(evmMerkle, leaves, maxBytes)
+		bundles, oversized, err := SplitMerkleBundle(evmMerkle, leaves, maxBytes, MaxMerkleBundleLeaves)
 		require.NoError(t, err)
 		assert.Empty(t, oversized)
 		require.Greater(t, len(bundles), 1)
@@ -368,7 +368,7 @@ func Test_SplitMerkleBundle(t *testing.T) {
 	t.Run("oversized leaf is left out", func(t *testing.T) {
 		big := &LLOMerkleLeafProto{ChannelID: 99, ReportFormat: uint32(llotypes.ReportFormatEVMStreamlined), Report: make([]byte, 200)}
 		input := []*LLOMerkleLeafProto{leaves[0], big, leaves[1]}
-		bundles, oversized, err := SplitMerkleBundle(evmMerkle, input, 100)
+		bundles, oversized, err := SplitMerkleBundle(evmMerkle, input, 100, MaxMerkleBundleLeaves)
 		require.NoError(t, err)
 		assert.Equal(t, []int{1}, oversized)
 		require.Len(t, bundles, 1)
@@ -378,11 +378,55 @@ func Test_SplitMerkleBundle(t *testing.T) {
 	})
 
 	t.Run("no leaves", func(t *testing.T) {
-		bundles, oversized, err := SplitMerkleBundle(evmMerkle, nil, 100)
+		bundles, oversized, err := SplitMerkleBundle(evmMerkle, nil, 100, MaxMerkleBundleLeaves)
 		require.NoError(t, err)
 		assert.Empty(t, bundles)
 		assert.Empty(t, oversized)
 	})
+
+	t.Run("splits by leaf limit, in order", func(t *testing.T) {
+		bundles, oversized, err := SplitMerkleBundle(evmMerkle, leaves, 1<<20, 16)
+		require.NoError(t, err)
+		assert.Empty(t, oversized)
+		require.Len(t, bundles, 4)
+
+		var all []*LLOMerkleLeafProto
+		for i, b := range bundles {
+			decoded, err := DecodeMerkleBundle(b)
+			require.NoError(t, err)
+			want := 16
+			if i == len(bundles)-1 {
+				want = len(leaves) - 3*16
+			}
+			assert.Len(t, decoded.Leaves, want, "bundle %d", i)
+			all = append(all, decoded.Leaves...)
+		}
+		require.Len(t, all, len(leaves))
+		for i := range leaves {
+			assert.True(t, proto.Equal(leaves[i], all[i]))
+		}
+	})
+
+	t.Run("the byte cap binds before the leaf limit", func(t *testing.T) {
+		maxBytes := familySize + 7*leafSize
+		byBytes, _, err := SplitMerkleBundle(evmMerkle, leaves, maxBytes, MaxMerkleBundleLeaves)
+		require.NoError(t, err)
+		both, _, err := SplitMerkleBundle(evmMerkle, leaves, maxBytes, 16)
+		require.NoError(t, err)
+		assert.Equal(t, byBytes, both)
+	})
+
+	t.Run("leaf limit out of range", func(t *testing.T) {
+		for _, maxLeaves := range []int{0, -1, MaxMerkleBundleLeaves + 1} {
+			_, _, err := SplitMerkleBundle(evmMerkle, leaves, 1<<20, maxLeaves)
+			require.EqualError(t, err, fmt.Sprintf("merkle bundle leaf limit %d, expected between 1 and %d", maxLeaves, MaxMerkleBundleLeaves))
+		}
+	})
+}
+
+func Test_MerkleBundleLeafLimit(t *testing.T) {
+	assert.Equal(t, 64, MerkleBundleLeafLimit(evmMerkle))
+	assert.Equal(t, MaxMerkleBundleLeaves, MerkleBundleLeafLimit(llotypes.ReportFormatEVMABIEncodeUnpacked))
 }
 
 func mustEncodeBundle(t *testing.T, bundle *LLOMerkleBundleProto) []byte {

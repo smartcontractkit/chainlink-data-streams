@@ -192,6 +192,35 @@ func Test_Reports_MerkleBundleSplitsBySize(t *testing.T) {
 	assert.Equal(t, []llotypes.ChannelID{1, 2, 3}, ids)
 }
 
+func Test_Reports_MerkleBundleSplitsByLeafLimit(t *testing.T) {
+	limit := protocol.MerkleBundleLeafLimit(llotypes.ReportFormatEVMMerkle)
+	n := 2*limit + 3
+	defs := llotypes.ChannelDefinitions{}
+	for i := 1; i <= n; i++ {
+		defs[llotypes.ChannelID(i)] = merkleChannel(llotypes.ReportFormatEVMABIEncodeUnpacked, llotypes.SigningSchemeMerkle) //nolint:gosec // test channel IDs
+	}
+	rwis, err := merklePlugin(t, leafCodec{}).Reports(t.Context(), 3, merklePrecursor(t, protocol.LifeCycleStageProduction, defs))
+	require.NoError(t, err)
+	require.Len(t, rwis, 3)
+
+	var ids []llotypes.ChannelID
+	for i, rwi := range rwis {
+		leaves := bundleOf(t, rwi).Leaves
+		want := limit
+		if i == len(rwis)-1 {
+			want = 3
+		}
+		assert.Len(t, leaves, want, "bundle %d", i)
+		for _, leaf := range leaves {
+			ids = append(ids, leaf.ChannelID)
+		}
+	}
+	require.Len(t, ids, n)
+	for i, id := range ids {
+		assert.Equal(t, llotypes.ChannelID(i+1), id) //nolint:gosec // test channel IDs
+	}
+}
+
 func Test_Reports_MerkleOversizedLeafHasNoTelemetry(t *testing.T) {
 	p := merklePlugin(t, leafCodec{size: MaxReportBytes})
 	rtCh := make(chan *protocol.LLOReportTelemetry, 8)
