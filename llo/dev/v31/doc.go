@@ -209,7 +209,8 @@
 // A channel with SigningScheme "merkle" is not signed one report at a time.
 // Reports puts the reports of all such channels into one bundle per signing
 // family (merkle.go), after the per report channels and before the staging
-// marker, split by size to fit MaxReportBytes. The keyring signs the bundle's
+// marker, split by size to fit MaxReportBytes and by the family's leaf limit
+// (protocol.MerkleBundleLeafLimit, 64 for EVM). The keyring signs each bundle's
 // Merkle root once, and the transmitter expands the attested bundle into one
 // report per channel with its proof. See protocol/merkle.go for the tree and
 // the signed message.

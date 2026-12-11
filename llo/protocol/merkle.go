@@ -44,12 +44,31 @@ const (
 	// and 64 bytes per leaf, so a full bundle builds in about 15 ms and caches
 	// in about 1 MB.
 	//
-	// SplitMerkleBundle starts a new bundle at the byte cap, which binds first
-	// for reports of a few hundred bytes. When raising the channel cap, prefer
-	// more leaves per bundle over more bundles, and review the limits derived
-	// from the channel cap first.
+	// MerkleBundleLeafLimit sets how many leaves a built bundle holds, at most
+	// this value. Raising this one only widens what a decoder accepts.
 	MaxMerkleBundleLeaves = 16384
+
+	// evmMerkleBundleLeafLimit limits the leaves of one EVM bundle. Each
+	// halving shortens every onchain proof by one hash, about 840 gas, and
+	// doubles the root signatures per round. At 64 a report costs about 4.2k
+	// less gas to verify than in a 2000 leaf bundle, and signature traffic
+	// stays about 98% below signing each report.
+	evmMerkleBundleLeafLimit = 64
 )
+
+// MerkleBundleLeafLimit returns the most leaves one bundle of family holds.
+// Every oracle must split bundles the same way to sign the same roots, so the
+// limit is part of the protocol, not node configuration. Changing it changes
+// the bundles of every round, and oracles on either side of the change sign
+// different roots until all run the same value.
+func MerkleBundleLeafLimit(family llotypes.ReportFormat) int {
+	switch family {
+	case llotypes.ReportFormatEVMMerkle:
+		return evmMerkleBundleLeafLimit
+	default:
+		return MaxMerkleBundleLeaves
+	}
+}
 
 // MerkleHash is a node of the tree.
 type MerkleHash = [32]byte
@@ -333,9 +352,13 @@ func DecodeMerkleReport(b []byte) (*LLOMerkleReportProto, MerkleHash, error) {
 }
 
 // SplitMerkleBundle encodes leaves, in order, into as few consecutive bundles
-// of family as keep each encoded bundle within maxBytes. A leaf that does not
-// fit in a bundle on its own is left out and its index returned in oversized.
-func SplitMerkleBundle(family llotypes.ReportFormat, leaves []*LLOMerkleLeafProto, maxBytes int) (bundles [][]byte, oversized []int, err error) {
+// of family as keep each encoded bundle within maxBytes and maxLeaves leaves.
+// A leaf that does not fit in a bundle on its own is left out and its index
+// returned in oversized.
+func SplitMerkleBundle(family llotypes.ReportFormat, leaves []*LLOMerkleLeafProto, maxBytes, maxLeaves int) (bundles [][]byte, oversized []int, err error) {
+	if maxLeaves < 1 || maxLeaves > MaxMerkleBundleLeaves {
+		return nil, nil, fmt.Errorf("merkle bundle leaf limit %d, expected between 1 and %d", maxLeaves, MaxMerkleBundleLeaves)
+	}
 	familyField := 0
 	if family != 0 {
 		familyField = protowire.SizeTag(1) + protowire.SizeVarint(uint64(family))
@@ -361,7 +384,7 @@ func SplitMerkleBundle(family llotypes.ReportFormat, leaves []*LLOMerkleLeafProt
 			oversized = append(oversized, i)
 			continue
 		}
-		if size+leafSize > maxBytes || len(current) == MaxMerkleBundleLeaves {
+		if size+leafSize > maxBytes || len(current) == maxLeaves {
 			if err := flush(); err != nil {
 				return nil, nil, err
 			}
