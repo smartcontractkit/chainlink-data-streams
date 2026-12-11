@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -466,7 +467,14 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 			if sv == nil {
 				continue
 			}
-			tally.streamObservations[id] = append(tally.streamObservations[id], streamContribution{
+			contributions := tally.streamObservations[id]
+			if len(contributions) == 1 {
+				// A stream two observations carry usually comes from all of
+				// them. Waiting for the second keeps one faulty oracle's junk
+				// stream IDs from reserving a slot per oracle each.
+				contributions = slices.Grow(contributions, len(aos)-1)
+			}
+			tally.streamObservations[id] = append(contributions, streamContribution{
 				value:                  sv,
 				cycleStartSeqNr:        observation.CycleStartSeqNr,
 				observedTimestampNanos: observation.ObservedTimestampNanoseconds,

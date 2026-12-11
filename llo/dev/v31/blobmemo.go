@@ -34,8 +34,10 @@ const maxMemoizedPayloads = ocrtypes.MaxOracles * maxObservationBlobHandles
 // contributing at most maxObservationDecompressedBytes, and the whole map is
 // dropped when the sequence number advances.
 //
-// Decoded stream values are treated as immutable: a hit copies the map entries
-// into the observation rather than handing out the memoized map.
+// Decoded stream values are treated as immutable. An observation that cites
+// one blob shares the memoized map, so nothing may write to an observation's
+// stream values after decode. An observation that cites several blobs merges
+// them into a copy.
 //
 // The memo enforces its own budget (maxMemoizedPayloadBytes) and simply declines
 // to store beyond it. Declining is safe because memoization is an optimization,

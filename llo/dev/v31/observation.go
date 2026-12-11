@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
@@ -216,6 +217,9 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 	// blob gains a faulty oracle nothing it could not get by submitting the
 	// same values itself.
 	budget := maxObservationDecompressedBytes
+	// sharedValues is set while obs.StreamValues is the memo's own map (see
+	// blobPayloadCache), which must be copied before another blob is merged in.
+	sharedValues := false
 	for _, h := range handles {
 		entry, ok := memo.get(h.key)
 		if ok {
@@ -285,11 +289,18 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 		} else if obs.ObservedTimestampNanoseconds != entry.observedTimestampNanos {
 			return Observation{}, fmt.Errorf("observation references blobs from different reads: observed at %d and %d", obs.ObservedTimestampNanoseconds, entry.observedTimestampNanos)
 		}
-		if obs.StreamValues == nil {
-			obs.StreamValues = make(protocol.StreamValues, len(entry.values))
-		}
-		for id, sv := range entry.values {
-			obs.StreamValues[id] = sv
+		switch {
+		case obs.StreamValues == nil:
+			obs.StreamValues = entry.values
+			sharedValues = true
+		case sharedValues:
+			merged := make(protocol.StreamValues, len(obs.StreamValues)+len(entry.values))
+			maps.Copy(merged, obs.StreamValues)
+			obs.StreamValues = merged
+			sharedValues = false
+			fallthrough
+		default:
+			maps.Copy(obs.StreamValues, entry.values)
 		}
 	}
 

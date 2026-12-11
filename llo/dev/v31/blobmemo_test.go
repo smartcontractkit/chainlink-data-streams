@@ -212,3 +212,34 @@ func Test_FetchBlobs_RejectsTooManyStreamValuesBeforeDecoding(t *testing.T) {
 	_, ok := cache.round(7).get(handleBytes)
 	require.False(t, ok, "a rejected payload must not be memoized")
 }
+
+// An observation that cites one blob shares the memoized map. One that cites
+// two must merge them into a copy and leave the first blob's map as decoded.
+func Test_BlobPayloadCache_MergeCopies(t *testing.T) {
+	ctx := tests.Context(t)
+	bc := newFakeBroadcaster()
+	handle := func(sv protocol.StreamValues) []byte {
+		payload, err := marshalStreamValues(sv, 1, 0)
+		require.NoError(t, err)
+		h, err := bc.BroadcastBlob(ctx, payload, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 100})
+		require.NoError(t, err)
+		b, err := h.MarshalBinary()
+		require.NoError(t, err)
+		return b
+	}
+	first := handle(protocol.StreamValues{1: protocol.ToDecimal(decimal.NewFromInt(1))})
+	second := handle(protocol.StreamValues{2: protocol.ToDecimal(decimal.NewFromInt(2))})
+	single, err := encodeObservation(Observation{ObservationTimestampNanoseconds: 1}, [][]byte{first})
+	require.NoError(t, err)
+	both, err := encodeObservation(Observation{ObservationTimestampNanoseconds: 1}, [][]byte{first, second})
+	require.NoError(t, err)
+
+	memo := newBlobPayloadCache().round(7)
+	merged, err := fetchBlobsAndDecodeObservation(ctx, both, bc, memo)
+	require.NoError(t, err)
+	require.Len(t, merged.StreamValues, 2)
+
+	alone, err := fetchBlobsAndDecodeObservation(ctx, single, bc, memo)
+	require.NoError(t, err)
+	require.Len(t, alone.StreamValues, 1, "merging the second blob must not write into the first blob's memoized map")
+}
