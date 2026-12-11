@@ -199,40 +199,87 @@ func selectFreshContributions(
 	stats := freshnessStats{maxStreamValueAge: time.Duration(maxAge), roundInterval: roundInterval} //nolint:gosec // G115 bounded above
 	out := make(map[llotypes.StreamID][]protocol.StreamValue, len(byStream))
 
+	// A contribution's cycle and read time are its observation's, so streams
+	// with contributions from the same observations get the same verdict. Most
+	// streams have a contribution from every observation. The last verdict for
+	// each contribution count is kept for any later stream whose contribution
+	// times match it.
+	verdicts := make(map[int]*freshnessVerdict)
 	for sid, contributions := range byStream {
-		// keep marks the contributions this stream aggregates.
-		keep := make([]bool, len(contributions))
-		fresh := make([]int, 0, len(contributions))
-		freshTs := make([]uint64, len(contributions))
-		for i, c := range contributions {
-			cycleTs, inWindow := agreedTimestampAt(window, seqNr, c.cycleStartSeqNr)
-			if !inWindow {
-				stats.staleByRounds++
-				continue
-			}
-			readTs := readTimestamp(c.observedTimestampNanos, cycleTs, roundTs)
-			if maxAge > 0 && roundTs > readTs && roundTs-readTs > maxAge {
-				stats.staleByTime++
-				continue
-			}
-			keep[i] = true
-			fresh = append(fresh, i)
-			freshTs[i] = cycleTs
+		v := verdicts[len(contributions)]
+		if v == nil || !v.matches(contributions) {
+			v = judgeContributions(contributions, seqNr, roundTs, window, roundInterval, maxAge, minContributions)
+			verdicts[len(contributions)] = v
 		}
-		stats.contributionsLagging += leaveOutLagging(contributions, fresh, freshTs, keep, roundInterval, minContributions)
-		if stale := len(contributions) - len(fresh); stale > 0 {
-			stats.contributionsStale += stale
+		stats.staleByRounds += v.staleByRounds
+		stats.staleByTime += v.staleByTime
+		stats.contributionsLagging += v.lagging
+		if v.stale > 0 {
+			stats.contributionsStale += v.stale
 			stats.streamsFiltered++
 		}
-		values := make([]protocol.StreamValue, 0, len(contributions))
+		values := make([]protocol.StreamValue, 0, len(contributions)-v.stale-v.lagging)
 		for i, c := range contributions {
-			if keep[i] {
+			if v.keep[i] {
 				values = append(values, c.value)
 			}
 		}
 		out[sid] = values
 	}
 	return out, stats
+}
+
+// contributionTime is what the freshness of a contribution depends on.
+type contributionTime struct {
+	cycleStartSeqNr, observedTimestampNanos uint64
+}
+
+// freshnessVerdict is the selection for one sequence of contribution times.
+type freshnessVerdict struct {
+	times []contributionTime
+	// keep marks the contributions the stream aggregates.
+	keep                                       []bool
+	staleByRounds, staleByTime, stale, lagging int
+}
+
+func (v *freshnessVerdict) matches(contributions []streamContribution) bool {
+	if len(v.times) != len(contributions) {
+		return false
+	}
+	for i, c := range contributions {
+		if v.times[i] != (contributionTime{c.cycleStartSeqNr, c.observedTimestampNanos}) {
+			return false
+		}
+	}
+	return true
+}
+
+func judgeContributions(contributions []streamContribution, seqNr, roundTs uint64, window []uint64, roundInterval time.Duration, maxAge uint64, minContributions int) *freshnessVerdict {
+	v := &freshnessVerdict{
+		times: make([]contributionTime, len(contributions)),
+		keep:  make([]bool, len(contributions)),
+	}
+	fresh := make([]int, 0, len(contributions))
+	freshTs := make([]uint64, len(contributions))
+	for i, c := range contributions {
+		v.times[i] = contributionTime{c.cycleStartSeqNr, c.observedTimestampNanos}
+		cycleTs, inWindow := agreedTimestampAt(window, seqNr, c.cycleStartSeqNr)
+		if !inWindow {
+			v.staleByRounds++
+			continue
+		}
+		readTs := readTimestamp(c.observedTimestampNanos, cycleTs, roundTs)
+		if maxAge > 0 && roundTs > readTs && roundTs-readTs > maxAge {
+			v.staleByTime++
+			continue
+		}
+		v.keep[i] = true
+		fresh = append(fresh, i)
+		freshTs[i] = cycleTs
+	}
+	v.lagging = leaveOutLagging(contributions, fresh, freshTs, v.keep, roundInterval, minContributions)
+	v.stale = len(contributions) - len(fresh)
+	return v
 }
 
 // readTimestamp returns the read time a contribution in the window is judged
