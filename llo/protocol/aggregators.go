@@ -103,7 +103,16 @@ func medianAggregator(values []StreamValue, minContributions int, countSkippedTi
 			// inside the honest value range, so refuse to produce one.
 			return nil, fmt.Errorf("not enough contributions to calculate median: got %d, need %d", len(observations), minContributions)
 		}
-		sort.Slice(observations, func(i, j int) bool { return observations[i].Cmp(observations[j]) < 0 })
+		if sameExponent(observations) {
+			// With one exponent, equal values are identical, so tie order
+			// can't change the pick. With mixed exponents 1.0 and 1.00 tie,
+			// and the pick rests on sort.Slice's tie order, which every node
+			// must share. slices.SortFunc breaks ties the same way today, but
+			// nothing promises that.
+			slices.SortFunc(observations, func(a, b decimal.Decimal) int { return a.Cmp(b) })
+		} else {
+			sort.Slice(observations, func(i, j int) bool { return observations[i].Cmp(observations[j]) < 0 })
+		}
 		// We use a "rank-k" median here, instead one could average in case of
 		// an even number of observations.
 		// In the case of an even number, the higher value is chosen.
@@ -241,7 +250,28 @@ func canonicalDecimal(d decimal.Decimal) decimal.Decimal {
 	return decimal.NewFromBigInt(coef, exp)
 }
 
+func sameExponent(ds []decimal.Decimal) bool {
+	for _, d := range ds[1:] {
+		if d.Exponent() != ds[0].Exponent() {
+			return false
+		}
+	}
+	return true
+}
+
 func mostCommonType(values []StreamValue) (LLOStreamValue_Type, []StreamValue) {
+	// Contributions nearly always share one type. The result is then that
+	// type and the non-nil values in order, which needs no bucket map.
+	if typ, n, ok := soleType(values); ok {
+		bucket := make([]StreamValue, 0, n)
+		for _, value := range values {
+			if value != nil {
+				bucket = append(bucket, value)
+			}
+		}
+		return typ, bucket
+	}
+
 	// Initialize variables to track the most common type
 	buckets := make(map[LLOStreamValue_Type][]StreamValue)
 	var mostCommonType LLOStreamValue_Type
@@ -260,6 +290,23 @@ func mostCommonType(values []StreamValue) (LLOStreamValue_Type, []StreamValue) {
 	}
 
 	return mostCommonType, largestBucket
+}
+
+// soleType reports the type of the non-nil values and how many there are, if
+// there is at least one and they all share it.
+func soleType(values []StreamValue) (typ LLOStreamValue_Type, n int, ok bool) {
+	for _, value := range values {
+		if value == nil {
+			continue
+		}
+		t := value.Type()
+		if n > 0 && t != typ {
+			return 0, 0, false
+		}
+		typ = t
+		n++
+	}
+	return typ, n, n > 0
 }
 
 func QuoteAggregator(values []StreamValue, minContributions int) (StreamValue, error) {
