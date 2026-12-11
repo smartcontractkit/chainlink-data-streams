@@ -2,6 +2,7 @@ package dataengine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -95,11 +96,13 @@ type server struct {
 
 	evmPremiumLegacyPacker ReportPacker
 	evmStreamlinedPacker   ReportPacker
+	evmMerklePacker        ReportPacker
 	jsonPacker             ReportPacker
 
 	transmitSuccessCount            prometheus.Counter
 	transmitDuplicateCount          prometheus.Counter
 	transmitConnectionErrorCount    prometheus.Counter
+	transmitEncodeErrorCount        prometheus.Counter
 	transmitQueueInsertErrorCount   prometheus.Counter
 	transmitQueuePushErrorCount     prometheus.Counter
 	transmitConcurrentTransmitGauge prometheus.Gauge
@@ -136,10 +139,12 @@ func newServer(lggr logger.Logger, verboseLogging bool, cfg QueueConfig, client 
 		serverURL,
 		evm.NewReportCodecPremiumLegacy(codecLggr, pm.DonID()),
 		evm.NewReportCodecStreamlined(codecLggr),
+		evm.ReportCodecEVMMerkle{},
 		reportcodec.JSONReportCodec{},
 		promTransmitSuccessCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitDuplicateCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitConnectionErrorCount.WithLabelValues(donIDStr, serverURL),
+		promTransmitEncodeErrorCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitQueueInsertErrorCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitQueuePushErrorCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitConcurrentTransmitGauge.WithLabelValues(donIDStr, serverURL),
@@ -221,6 +226,11 @@ func (s *server) spawnTransmitLoop(stopCh services.StopChan, wg *sync.WaitGroup,
 			if ctx.Err() != nil {
 				// only canceled on transmitter close so we can exit
 				return false
+			} else if errors.Is(err, errEncode) {
+				s.transmitEncodeErrorCount.Inc()
+				lggr.Errorw("Transmit report failed; dropping report that cannot be encoded", "err", err)
+				s.pm.AsyncDelete(t.Hash())
+				return true
 			} else if err != nil {
 				s.transmitConnectionErrorCount.Inc()
 				s.rateLimitedLogError(lggr, "Transmit report failed", err.Error())
@@ -316,6 +326,10 @@ func (s *server) resetConsecutiveTransmitFailures() {
 	s.consecutiveTransmitErrorMu.Unlock()
 }
 
+// errEncode marks a transmission that this build can never pack. Retrying it
+// cannot succeed, so the transmit loop drops it.
+var errEncode = errors.New("encode failed")
+
 func (s *server) transmit(ctx context.Context, t *Transmission) (*rpc.TransmitRequest, *rpc.TransmitResponse, error) {
 	var payload []byte
 	var err error
@@ -327,12 +341,14 @@ func (s *server) transmit(ctx context.Context, t *Transmission) (*rpc.TransmitRe
 		payload, err = s.evmPremiumLegacyPacker.Pack(t.ConfigDigest, t.SeqNr, t.Report.Report, t.Sigs)
 	case llotypes.ReportFormatEVMStreamlined:
 		payload, err = s.evmStreamlinedPacker.Pack(t.ConfigDigest, t.SeqNr, t.Report.Report, t.Sigs)
+	case llotypes.ReportFormatEVMMerkle:
+		payload, err = s.evmMerklePacker.Pack(t.ConfigDigest, t.SeqNr, t.Report.Report, t.Sigs)
 	default:
-		return nil, nil, fmt.Errorf("Transmit failed; don't know how to Pack unsupported report format: %q", t.Report.Info.ReportFormat)
+		return nil, nil, fmt.Errorf("Transmit failed; %w: don't know how to Pack unsupported report format: %q", errEncode, t.Report.Info.ReportFormat)
 	}
 
 	if err != nil {
-		return nil, nil, fmt.Errorf("Transmit: encode failed; %w", err)
+		return nil, nil, fmt.Errorf("Transmit: %w; %w", errEncode, err)
 	}
 
 	req := &rpc.TransmitRequest{

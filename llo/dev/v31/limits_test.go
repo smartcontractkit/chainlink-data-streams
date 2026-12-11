@@ -533,6 +533,7 @@ func TestLimits_PrecursorWorstCaseFitsDeclared(t *testing.T) {
 		StreamAggregates:                aggregates,
 		ChannelStateSeqNr:               math.MaxUint64,
 		ReportableChannelIDs:            reportable,
+		SigningFamilies:                 []llotypes.ReportFormat{llotypes.ReportFormatEVMMerkle},
 	})
 	require.NoError(t, err)
 	// Admission must keep the raw precursor under the limit on its own:

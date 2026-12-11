@@ -37,6 +37,10 @@ type precursor struct {
 	// the next round advances validAfter from the same decision, so the two
 	// cannot disagree.
 	ReportableChannelIDs []llotypes.ChannelID
+	// SigningFamilies is the sorted set of signing families that at least 2f+1
+	// oracles advertise (see bundleableFamilies). Reports bundles the leaves
+	// of these families and signs the others as reports of their own.
+	SigningFamilies []llotypes.ReportFormat
 }
 
 // encodePrecursor marshals and frames the precursor. libocr digests these
@@ -119,6 +123,11 @@ func marshalPrecursor(p precursor) ([]byte, error) {
 		slices.Sort(pb.ReportableChannelIDs)
 	}
 
+	for _, family := range p.SigningFamilies {
+		pb.SigningFamilies = append(pb.SigningFamilies, uint32(family))
+	}
+	slices.Sort(pb.SigningFamilies)
+
 	b, err := deterministicMarshal.Marshal(pb)
 	if err != nil {
 		return nil, fmt.Errorf("marshal precursor: %w", err)
@@ -166,6 +175,12 @@ func decodePrecursor(b ocr3_1types.ReportsPlusPrecursor) (precursor, error) {
 			}
 			p.ReportableChannelIDs = append(p.ReportableChannelIDs, id)
 		}
+	}
+	for i, family := range pb.SigningFamilies {
+		if i > 0 && family <= pb.SigningFamilies[i-1] {
+			return precursor{}, fmt.Errorf("signing families not strictly ascending at index %d", i)
+		}
+		p.SigningFamilies = append(p.SigningFamilies, llotypes.ReportFormat(family))
 	}
 	for _, sa := range pb.StreamAggregates {
 		sv, err := protocol.UnmarshalProtoStreamValue(sa.StreamValue)

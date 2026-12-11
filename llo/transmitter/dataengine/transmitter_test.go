@@ -11,6 +11,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/smartcontractkit/libocr/commontypes"
 	"github.com/smartcontractkit/libocr/offchainreporting2plus/types"
@@ -319,4 +320,74 @@ func Test_Transmitter_runQueueLoop(t *testing.T) {
 		close(stopCh)
 		wg.Wait()
 	})
+}
+
+type insertRecorderORM struct {
+	ORM
+	mu       sync.Mutex
+	inserted []*Transmission
+	// failures is the number of Insert calls left to fail.
+	failures int
+}
+
+func (o *insertRecorderORM) Insert(_ context.Context, transmissions []*Transmission) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.failures > 0 {
+		o.failures--
+		return errors.New("insert failed")
+	}
+	o.inserted = append(o.inserted, transmissions...)
+	return nil
+}
+
+func (o *insertRecorderORM) DonID() uint32 { return 0 }
+
+func Test_Transmitter_commitLoopPersistsOnStop(t *testing.T) {
+	orm := &insertRecorderORM{}
+	mt := newTransmitter(Opts{
+		Lggr:    logger.Test(t),
+		Cfg:     mockCfg{},
+		Clients: map[string]rpc.Client{sURL: &MockGRPCClient{}},
+		ORM:     orm,
+	})
+	require.NoError(t, mt.StartOnce("SimulateTransmitterStart", func() error { return nil }))
+
+	// Queue batches below the flush size, then stop before the loop runs.
+	for seqNr := range uint64(3) {
+		require.NoError(t, mt.Transmit(t.Context(), makeSampleConfigDigest(), seqNr, makeSampleReport(), nil))
+	}
+	close(mt.stopCh)
+	mt.spawnCommitLoops()
+	mt.wg.Wait()
+
+	assert.Len(t, orm.inserted, 3)
+	assert.Empty(t, mt.commitCh)
+	assert.True(t, mt.commitSem.TryAcquire(mt.commitLimit), "the loop must release every queued weight")
+}
+
+func Test_Transmitter_commitLoopLogsEachErrorOnce(t *testing.T) {
+	lggr, observedLogs := logger.TestObserved(t, zapcore.ErrorLevel)
+	orm := &insertRecorderORM{failures: 1}
+	mt := newTransmitter(Opts{
+		Lggr:    lggr,
+		Cfg:     mockCfg{},
+		Clients: map[string]rpc.Client{sURL: &MockGRPCClient{}},
+		ORM:     orm,
+	})
+	require.NoError(t, mt.StartOnce("SimulateTransmitterStart", func() error {
+		mt.spawnCommitLoops()
+		return nil
+	}))
+
+	require.NoError(t, mt.Transmit(t.Context(), makeSampleConfigDigest(), 1, makeSampleReport(), nil))
+	require.Eventually(t, func() bool {
+		return observedLogs.FilterMessage("Error transmitting records").Len() == 1
+	}, tests.WaitTimeout(t), commitInterval/5)
+
+	// Later ticks have nothing to transmit and must not log the old error.
+	time.Sleep(5 * commitInterval)
+	close(mt.stopCh)
+	mt.wg.Wait()
+	assert.Equal(t, 1, observedLogs.FilterMessage("Error transmitting records").Len())
 }

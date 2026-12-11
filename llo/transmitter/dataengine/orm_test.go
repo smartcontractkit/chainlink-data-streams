@@ -145,6 +145,41 @@ func TestORM(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, result, 5)
 	})
+
+	t.Run("Insert splits rows beyond the bind parameter limit", func(t *testing.T) {
+		donID := uint32(102)
+		orm := NewORM(db, donID)
+
+		// 10 parameters per row, so this exceeds the 65535 Postgres allows in
+		// one statement.
+		const n = 7000
+		// A server URL of its own keeps the transmission hashes apart from
+		// the rows other subtests insert.
+		serverURL := "wss://mercuryserver.test/insert-batches"
+		transmissions := makeSampleTransmissions(n, serverURL)
+		require.NoError(t, orm.Insert(ctx, transmissions))
+
+		result, err := orm.Get(ctx, serverURL, n+1, 0)
+		require.NoError(t, err)
+		require.Len(t, result, n)
+	})
+}
+
+// TestORM_InsertIsAtomic needs a database of its own, since the shared test
+// database runs every test in one transaction that a failed insert aborts.
+func TestORM_InsertIsAtomic(t *testing.T) {
+	ctx := t.Context()
+	orm := NewORM(testutils.NewIndependentSqlxDB(t), 103)
+
+	const n = insertBatchRows + 10
+	transmissions := makeSampleTransmissions(n, sURL)
+	// report is NOT NULL, so the last row fails the second chunk.
+	transmissions[n-1].Report.Report = nil
+	require.ErrorContains(t, orm.Insert(ctx, transmissions), "failed to insert transmissions")
+
+	result, err := orm.Get(ctx, sURL, n+1, 0)
+	require.NoError(t, err)
+	require.Empty(t, result)
 }
 
 // TestORM_PruneSkipsRowsLockedByDelete checks that Prune does not wait for rows that a concurrent Delete has
