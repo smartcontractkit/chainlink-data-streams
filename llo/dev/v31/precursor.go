@@ -3,7 +3,6 @@ package llo
 import (
 	"fmt"
 	"slices"
-	"sort"
 
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
 
@@ -71,39 +70,52 @@ func marshalPrecursor(p precursor) ([]byte, error) {
 		pb.ChannelState = b
 	}
 
-	if len(p.ValidAfterNanoseconds) > 0 {
-		pb.ValidAfterNanoseconds = make([]*protocol.LLOChannelIDAndValidAfterNanosecondsProto, 0, len(p.ValidAfterNanoseconds))
-		for id, va := range p.ValidAfterNanoseconds {
-			pb.ValidAfterNanoseconds = append(pb.ValidAfterNanoseconds, &protocol.LLOChannelIDAndValidAfterNanosecondsProto{
-				ChannelID:             id,
-				ValidAfterNanoseconds: va,
-			})
+	// Each repeated field is built in ascending key order from one backing
+	// array. Sorting the built messages and allocating them one by one would
+	// be most of the cost of marshalling a large precursor.
+	if n := len(p.ValidAfterNanoseconds); n > 0 {
+		ids := make([]llotypes.ChannelID, 0, n)
+		for id := range p.ValidAfterNanoseconds {
+			ids = append(ids, id)
 		}
-		sort.Slice(pb.ValidAfterNanoseconds, func(i, j int) bool {
-			return pb.ValidAfterNanoseconds[i].ChannelID < pb.ValidAfterNanoseconds[j].ChannelID
-		})
+		slices.Sort(ids)
+		entries := make([]protocol.LLOChannelIDAndValidAfterNanosecondsProto, n)
+		pb.ValidAfterNanoseconds = make([]*protocol.LLOChannelIDAndValidAfterNanosecondsProto, n)
+		for i, id := range ids {
+			entries[i].ChannelID = id
+			entries[i].ValidAfterNanoseconds = p.ValidAfterNanoseconds[id]
+			pb.ValidAfterNanoseconds[i] = &entries[i]
+		}
 	}
 
 	if len(p.StreamAggregates) > 0 {
+		sids := make([]llotypes.StreamID, 0, len(p.StreamAggregates))
+		total := 0
 		for sid, aggregates := range p.StreamAggregates {
-			for agg, v := range aggregates {
-				pbSv, err := protocol.StreamValueToProto(v)
+			sids = append(sids, sid)
+			total += len(aggregates)
+		}
+		slices.Sort(sids)
+		entries := make([]protocol.LLOStreamAggregate, total)
+		pb.StreamAggregates = make([]*protocol.LLOStreamAggregate, 0, total)
+		aggs := make([]llotypes.Aggregator, 0, 4)
+		for _, sid := range sids {
+			aggregates := p.StreamAggregates[sid]
+			aggs = aggs[:0]
+			for agg := range aggregates {
+				aggs = append(aggs, agg)
+			}
+			slices.Sort(aggs)
+			for _, agg := range aggs {
+				pbSv, err := protocol.StreamValueToProto(aggregates[agg])
 				if err != nil {
 					return nil, fmt.Errorf("stream %d aggregator %v: %w", sid, agg, err)
 				}
-				pb.StreamAggregates = append(pb.StreamAggregates, &protocol.LLOStreamAggregate{
-					StreamID:    sid,
-					StreamValue: pbSv,
-					Aggregator:  uint32(agg),
-				})
+				e := &entries[len(pb.StreamAggregates)]
+				e.StreamID, e.StreamValue, e.Aggregator = sid, pbSv, uint32(agg)
+				pb.StreamAggregates = append(pb.StreamAggregates, e)
 			}
 		}
-		sort.Slice(pb.StreamAggregates, func(i, j int) bool {
-			if pb.StreamAggregates[i].StreamID == pb.StreamAggregates[j].StreamID {
-				return pb.StreamAggregates[i].Aggregator < pb.StreamAggregates[j].Aggregator
-			}
-			return pb.StreamAggregates[i].StreamID < pb.StreamAggregates[j].StreamID
-		})
 	}
 
 	if len(p.ReportableChannelIDs) > 0 {
