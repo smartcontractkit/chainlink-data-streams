@@ -113,11 +113,11 @@ func TestLimits_HotStateWorstCaseFitsPerKeyLimit(t *testing.T) {
 	require.Equal(t, protocol.MaxPersistedAggregates, len(carry)*len(aggregators))
 
 	validAfter := make(map[llotypes.ChannelID]uint64, protocol.MaxOutcomeChannelDefinitionsLength)
-	reportable := make(map[llotypes.ChannelID]bool, protocol.MaxOutcomeChannelDefinitionsLength)
+	reportable := make([]llotypes.ChannelID, 0, protocol.MaxOutcomeChannelDefinitionsLength)
 	for i := range protocol.MaxOutcomeChannelDefinitionsLength {
-		cid := llotypes.ChannelID(math.MaxUint32 - i)
+		cid := llotypes.ChannelID(math.MaxUint32 - protocol.MaxOutcomeChannelDefinitionsLength + 1 + i)
 		validAfter[cid] = maxTimestamp
-		reportable[cid] = true
+		reportable = append(reportable, cid)
 	}
 
 	// A full window of maximal agreed timestamps.

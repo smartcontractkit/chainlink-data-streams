@@ -146,7 +146,7 @@ func Test_Golden_KVRecords(t *testing.T) {
 	require.NoError(t, writeHotState(kv,
 		p.ObservationTimestampNanoseconds,
 		p.ValidAfterNanoseconds,
-		map[llotypes.ChannelID]bool{3: true, 1: false, 2: true},
+		[]llotypes.ChannelID{2, 3},
 		map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue{
 			300: {llotypes.AggregatorQuote: {ObservedAtNanoseconds: 3, StreamValue: &protocol.Quote{
 				Bid:       decimal.NewFromInt(1010),

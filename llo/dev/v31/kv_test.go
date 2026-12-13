@@ -3,6 +3,8 @@ package llo
 import (
 	"encoding/binary"
 	"errors"
+	"math/rand/v2"
+	"sort"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -137,7 +139,7 @@ func Test_KVRecords_DeterministicAndRoundTrip(t *testing.T) {
 		2: {ReportFormat: llotypes.ReportFormatJSON, Streams: []llotypes.Stream{{StreamID: 200, Aggregator: llotypes.AggregatorMode}}},
 	}
 	validAfter := map[llotypes.ChannelID]uint64{3: 30, 1: 10, 2: 20}
-	reportable := map[llotypes.ChannelID]bool{3: true, 1: false, 2: true}
+	reportable := []llotypes.ChannelID{2, 3}
 	carry := map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue{
 		200: {llotypes.AggregatorMode: {ObservedAtNanoseconds: 2, StreamValue: protocol.ToDecimal(decimal.NewFromInt(2))}},
 		100: {llotypes.AggregatorMedian: {ObservedAtNanoseconds: 1, StreamValue: protocol.ToDecimal(decimal.NewFromInt(1))}},
@@ -416,4 +418,87 @@ func Test_ChannelCache_GenesisThenChangeIsVisible(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), after.channelStateSeqNr)
 	require.Contains(t, after.channelDefinitions, llotypes.ChannelID(1))
+}
+
+// encodeHotState writes the bytes the writer before it wrote, which built a
+// message per entry and sorted the messages.
+func Test_EncodeHotState_MatchesMessageSort(t *testing.T) {
+	reference := func(observedAt uint64, validAfter map[llotypes.ChannelID]uint64, reportable []llotypes.ChannelID, carry map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue, window []uint64) []byte {
+		pb := &protocol.LLOHotStateProto{ObservationTimestampNanoseconds: observedAt, RecentAgreedTimestampsNanoseconds: window}
+		for id, va := range validAfter {
+			pb.ValidAfterNanoseconds = append(pb.ValidAfterNanoseconds, &protocol.LLOChannelIDAndValidAfterNanosecondsProto{ChannelID: id, ValidAfterNanoseconds: va})
+		}
+		sort.Slice(pb.ValidAfterNanoseconds, func(i, j int) bool {
+			return pb.ValidAfterNanoseconds[i].ChannelID < pb.ValidAfterNanoseconds[j].ChannelID
+		})
+		pb.ReportableChannelIDs = append(pb.ReportableChannelIDs, reportable...)
+		for sid, aggregates := range carry {
+			for agg, tsv := range aggregates {
+				if tsv == nil {
+					continue
+				}
+				value, err := tsv.MarshalBinary()
+				require.NoError(t, err)
+				pb.StreamAggregates = append(pb.StreamAggregates, &protocol.LLOStreamAggregate{StreamID: sid, StreamValue: &protocol.LLOStreamValue{Type: tsv.Type(), Value: value}, Aggregator: uint32(agg)})
+			}
+		}
+		sort.Slice(pb.StreamAggregates, func(i, j int) bool {
+			if pb.StreamAggregates[i].StreamID == pb.StreamAggregates[j].StreamID {
+				return pb.StreamAggregates[i].Aggregator < pb.StreamAggregates[j].Aggregator
+			}
+			return pb.StreamAggregates[i].StreamID < pb.StreamAggregates[j].StreamID
+		})
+		if len(pb.StreamAggregates) > protocol.MaxPersistedAggregates {
+			pb.StreamAggregates = pb.StreamAggregates[:protocol.MaxPersistedAggregates]
+		}
+		b, err := deterministicMarshal.Marshal(pb)
+		require.NoError(t, err)
+		return b
+	}
+
+	rng := rand.New(rand.NewPCG(7, 8))
+	aggs := []llotypes.Aggregator{llotypes.AggregatorMedian, llotypes.AggregatorMode, llotypes.AggregatorQuote}
+	for round := range 40 {
+		validAfter := map[llotypes.ChannelID]uint64{}
+		var reportable []llotypes.ChannelID
+		for cid := range llotypes.ChannelID(rng.IntN(300)) {
+			validAfter[cid*7] = rng.Uint64()
+			if rng.IntN(2) == 0 {
+				reportable = append(reportable, cid*7)
+			}
+		}
+		streams := rng.IntN(200)
+		if round == 0 {
+			// Past the cap, so the same pairs must be dropped.
+			streams = protocol.MaxPersistedAggregates/len(aggs) + 50
+		}
+		carry := map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue{}
+		for sid := range llotypes.StreamID(streams) {
+			byAgg := map[llotypes.Aggregator]*protocol.TimestampedStreamValue{}
+			for _, agg := range aggs {
+				switch r := rng.IntN(4); {
+				case round == 0:
+					byAgg[agg] = &protocol.TimestampedStreamValue{ObservedAtNanoseconds: uint64(sid), StreamValue: protocol.ToDecimal(decimal.New(1, 0))}
+				case r == 0:
+				case r == 1:
+					byAgg[agg] = nil
+				default:
+					byAgg[agg] = &protocol.TimestampedStreamValue{ObservedAtNanoseconds: rng.Uint64(), StreamValue: protocol.ToDecimal(decimal.New(rng.Int64(), -int32(rng.IntN(18))))}
+				}
+			}
+			carry[sid*3] = byAgg
+		}
+		window := make([]uint64, rng.IntN(5))
+		for i := range window {
+			window[i] = rng.Uint64()
+		}
+		got, err := encodeHotState(12_345, validAfter, reportable, carry, window, logger.Nop())
+		require.NoError(t, err)
+		if round == 0 {
+			var pb protocol.LLOHotStateProto
+			require.NoError(t, proto.Unmarshal(got, &pb))
+			require.Len(t, pb.StreamAggregates, protocol.MaxPersistedAggregates)
+		}
+		require.Equal(t, reference(12_345, validAfter, reportable, carry, window), got, "round %d", round)
+	}
 }
