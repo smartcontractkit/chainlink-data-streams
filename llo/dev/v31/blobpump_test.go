@@ -1,8 +1,11 @@
 package llo
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"math/big"
 	"sync"
 	"sync/atomic"
@@ -137,6 +140,58 @@ func Test_dropUnobservable(t *testing.T) {
 	require.Len(t, chunk.StreamValues, 1)
 	_, err = streamValueFromProtoAllowNil(chunk.StreamValues[1])
 	require.NoError(t, err)
+}
+
+// referenceCheckObservable is checkObservable without the decimal shortcut. It
+// round trips through the receiver's decode.
+func referenceCheckObservable(v protocol.StreamValue) error {
+	pb, err := protocol.StreamValueToProto(v)
+	if err == nil {
+		_, err = streamValueFromProtoAllowNil(pb)
+	}
+	return err
+}
+
+func observableCases() []protocol.StreamValue {
+	limit := new(big.Int).Lsh(big.NewInt(1), protocol.MaxDecimalCoefficientBits)
+	over := new(big.Int).Lsh(big.NewInt(1), protocol.MaxDecimalCoefficientBits+1)
+	coefs := []*big.Int{big.NewInt(0), big.NewInt(-7), new(big.Int).Sub(limit, big.NewInt(1)), new(big.Int).Neg(new(big.Int).Sub(limit, big.NewInt(1))), limit, over, new(big.Int).Neg(over)}
+	exps := []int32{0, -18, protocol.MaxDecimalExponent, -protocol.MaxDecimalExponent, protocol.MaxDecimalExponent + 1, -protocol.MaxDecimalExponent - 1, math.MinInt32}
+	var cases []protocol.StreamValue
+	for _, c := range coefs {
+		for _, e := range exps {
+			d := decimal.NewFromBigInt(c, e)
+			cases = append(cases,
+				protocol.ToDecimal(d),
+				&protocol.Quote{Bid: d, Benchmark: decimal.NewFromInt(1), Ask: d},
+				&protocol.TimestampedStreamValue{ObservedAtNanoseconds: 1, StreamValue: protocol.ToDecimal(d)})
+		}
+	}
+	return append(cases,
+		(*protocol.Decimal)(nil),
+		protocol.ToDecimal(decimal.Decimal{}),
+		&protocol.TimestampedStreamValue{StreamValue: &protocol.Quote{}},
+		(*protocol.Quote)(nil))
+}
+
+func Test_checkObservable_MatchesDecode(t *testing.T) {
+	for i, v := range observableCases() {
+		require.Equal(t, fmt.Sprint(referenceCheckObservable(v)), fmt.Sprint(checkObservable(v)), "case %d: %v", i, v)
+	}
+}
+
+func FuzzCheckObservable(f *testing.F) {
+	f.Add([]byte{1}, int32(0), false)
+	f.Add(bytes.Repeat([]byte{0xff}, 25), int32(1001), true)
+	f.Add(bytes.Repeat([]byte{0xff}, 25), int32(0), false)
+	f.Fuzz(func(t *testing.T, mag []byte, exp int32, neg bool) {
+		c := new(big.Int).SetBytes(mag)
+		if neg {
+			c.Neg(c)
+		}
+		v := protocol.ToDecimal(decimal.NewFromBigInt(c, exp))
+		require.Equal(t, fmt.Sprint(referenceCheckObservable(v)), fmt.Sprint(checkObservable(v)))
+	})
 }
 
 // Test_blobPump_ReusesSnapshotUntilNewerParks covers reuse: the parked
