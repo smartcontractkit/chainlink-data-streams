@@ -201,15 +201,16 @@ func selectFreshContributions(
 
 	// A contribution's cycle and read time are its observation's, so streams
 	// with contributions from the same observations get the same verdict. Most
-	// streams have a contribution from every observation. The last verdict for
-	// each contribution count is kept for any later stream whose contribution
-	// times match it.
-	verdicts := make(map[int]*freshnessVerdict)
+	// streams have a contribution from every observation. Verdicts are keyed by
+	// a hash of the contribution times and every one is kept, so streams with
+	// different contributors do not evict each other.
+	verdicts := make(map[uint64][]*freshnessVerdict)
 	for sid, contributions := range byStream {
-		v := verdicts[len(contributions)]
-		if v == nil || !v.matches(contributions) {
+		key := hashContributionTimes(contributions)
+		v := findVerdict(verdicts[key], contributions)
+		if v == nil {
 			v = judgeContributions(contributions, seqNr, roundTs, window, roundInterval, maxAge, minContributions)
-			verdicts[len(contributions)] = v
+			verdicts[key] = append(verdicts[key], v)
 		}
 		stats.staleByRounds += v.staleByRounds
 		stats.staleByTime += v.staleByTime
@@ -218,7 +219,7 @@ func selectFreshContributions(
 			stats.contributionsStale += v.stale
 			stats.streamsFiltered++
 		}
-		values := make([]protocol.StreamValue, 0, len(contributions)-v.stale-v.lagging)
+		values := make([]protocol.StreamValue, 0, v.kept)
 		for i, c := range contributions {
 			if v.keep[i] {
 				values = append(values, c.value)
@@ -227,6 +228,31 @@ func selectFreshContributions(
 		out[sid] = values
 	}
 	return out, stats
+}
+
+// hashContributionTimes hashes the times of contributions in order with
+// FNV-1a over their 64-bit words. The hash only picks the bucket. matches
+// decides whether a cached verdict applies, so collisions cost a comparison
+// and never a wrong verdict.
+func hashContributionTimes(contributions []streamContribution) uint64 {
+	const prime = 1099511628211
+	h := uint64(14695981039346656037)
+	for _, c := range contributions {
+		h = (h ^ c.cycleStartSeqNr) * prime
+		h = (h ^ c.observedTimestampNanos) * prime
+	}
+	return h
+}
+
+// findVerdict returns the verdict whose contribution times match
+// contributions, or nil.
+func findVerdict(verdicts []*freshnessVerdict, contributions []streamContribution) *freshnessVerdict {
+	for _, v := range verdicts {
+		if v.matches(contributions) {
+			return v
+		}
+	}
+	return nil
 }
 
 // contributionTime is what the freshness of a contribution depends on.
@@ -238,10 +264,14 @@ type contributionTime struct {
 type freshnessVerdict struct {
 	times []contributionTime
 	// keep marks the contributions the stream aggregates.
-	keep                                       []bool
+	keep []bool
+	// kept counts the true entries of keep.
+	kept                                       int
 	staleByRounds, staleByTime, stale, lagging int
 }
 
+// matches reports whether contributions have the same times, in the same
+// order, as the ones v was judged on. Only then does v apply to them.
 func (v *freshnessVerdict) matches(contributions []streamContribution) bool {
 	if len(v.times) != len(contributions) {
 		return false
@@ -254,6 +284,8 @@ func (v *freshnessVerdict) matches(contributions []streamContribution) bool {
 	return true
 }
 
+// judgeContributions selects the contributions of one stream: it drops those
+// outside the window or older than maxAge, then leaves out the lagging ones.
 func judgeContributions(contributions []streamContribution, seqNr, roundTs uint64, window []uint64, roundInterval time.Duration, maxAge uint64, minContributions int) *freshnessVerdict {
 	v := &freshnessVerdict{
 		times: make([]contributionTime, len(contributions)),
@@ -279,6 +311,11 @@ func judgeContributions(contributions []streamContribution, seqNr, roundTs uint6
 	}
 	v.lagging = leaveOutLagging(contributions, fresh, freshTs, v.keep, roundInterval, minContributions)
 	v.stale = len(contributions) - len(fresh)
+	for _, k := range v.keep {
+		if k {
+			v.kept++
+		}
+	}
 	return v
 }
 
