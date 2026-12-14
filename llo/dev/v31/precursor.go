@@ -70,9 +70,9 @@ func marshalPrecursor(p precursor) ([]byte, error) {
 		pb.ChannelState = b
 	}
 
-	// Each repeated field is built in ascending key order from one backing
-	// array. Sorting the built messages and allocating them one by one would
-	// be most of the cost of marshalling a large precursor.
+	// Build ValidAfterNanoseconds and StreamAggregates in ascending key order
+	// from one backing array each. This avoids allocating every message on its
+	// own and sorting the built messages.
 	if n := len(p.ValidAfterNanoseconds); n > 0 {
 		ids := make([]llotypes.ChannelID, 0, n)
 		for id := range p.ValidAfterNanoseconds {
