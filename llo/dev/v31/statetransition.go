@@ -860,13 +860,6 @@ func (p *Plugin) flushKV(
 		}
 	}
 
-	// Reportability: persist this round's decision so the next round can
-	// advance validAfter faithfully (see prevReportable).
-	reportable := make(map[llotypes.ChannelID]bool, len(out.ReportableChannelIDs))
-	for _, id := range out.ReportableChannelIDs {
-		reportable[id] = true
-	}
-
 	// Stream history: write modified windows, delete pairs no live channel
 	// requires, and rewrite the history index if the stored set changed.
 	if history != nil {
@@ -875,7 +868,9 @@ func (p *Plugin) flushKV(
 		}
 	}
 
-	return writeHotState(kvRW, out.ObservationTimestampNanoseconds, out.ValidAfterNanoseconds, reportable, carryForward, recentAgreedTimestamps, p.Logger)
+	// Reportability is persisted so the next round can advance validAfter
+	// faithfully (see prevReportable).
+	return writeHotState(kvRW, out.ObservationTimestampNanoseconds, out.ValidAfterNanoseconds, out.ReportableChannelIDs, carryForward, recentAgreedTimestamps, p.Logger)
 }
 
 // channelDefinitionsChanged reports whether the channel set or any individual

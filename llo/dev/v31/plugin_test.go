@@ -2464,7 +2464,7 @@ func Test_StateTransition_BackfillValidAfterRequiresPreviousReport(t *testing.T)
 			require.NoError(t, writeChannelState(kv, 1, tc.defs))
 			require.NoError(t, writeHotState(kv, tenSec,
 				map[llotypes.ChannelID]uint64{targetCID: tenSec, backfillCID: 0},
-				map[llotypes.ChannelID]bool{targetCID: false, backfillCID: false},
+				nil,
 				nil, nil, logger.Test(t)))
 
 			// The verdict round.
