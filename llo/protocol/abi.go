@@ -95,11 +95,15 @@ type ABIElement struct {
 // Equivalent to d.Mul(multiplier).BigInt(), which computes 10^k with
 // big.Int.Exp on every call.
 func (e ABIElement) Scale(d decimal.Decimal) *big.Int {
-	v := d.Coefficient()
+	return e.scale(d.Coefficient(), d.Exponent())
+}
+
+// scale is Scale on a coefficient the caller owns, which it overwrites.
+func (e ABIElement) scale(v *big.Int, exponent int32) *big.Int {
 	if e.Multiplier != nil {
 		v.Mul(v, e.Multiplier.ToInt())
 	}
-	switch exp := int64(d.Exponent()); {
+	switch exp := int64(exponent); {
 	case exp > 0:
 		v.Mul(v, powerOfTen(exp))
 	case exp < 0:
@@ -132,7 +136,47 @@ func (e ABIElement) check(d decimal.Decimal, packed bool) error {
 	if packed && e.Type == ABIZeroBytes {
 		return nil
 	}
-	return CheckSolidityInt(e.Scale(d), e.Type)
+	s, err := ParseSolidityInt(e.Type)
+	if err != nil {
+		return err
+	}
+	c := d.Coefficient()
+	if e.fits(c, d.Exponent(), s) {
+		return nil
+	}
+	return s.Check(e.scale(c, d.Exponent()))
+}
+
+// fits returns true only when the bit bound proves the scaled value fits.
+// Multiplication adds at most the multiplier's bit length. Division by
+// 10^k removes at least bitLen(10^k)-1 bits from a nonzero quotient.
+// Division past the table truncates to zero when the product has fewer bits
+// than the largest table entry. Check negative products exactly for unsigned
+// types because they may truncate to zero.
+func (e ABIElement) fits(c *big.Int, exponent int32, s SolidityInt) bool {
+	bits := c.BitLen()
+	negative := c.Sign() < 0
+	if e.Multiplier != nil {
+		m := e.Multiplier.ToInt()
+		bits += m.BitLen()
+		negative = negative != (m.Sign() < 0)
+	}
+	switch k := int64(exponent); {
+	case k > 0:
+		if k >= int64(len(powersOfTen)) {
+			return false
+		}
+		bits += powersOfTen[k].BitLen()
+	case k < 0:
+		if -k >= int64(len(powersOfTen)) {
+			return bits <= powersOfTen[len(powersOfTen)-1].BitLen()-1
+		}
+		bits -= powersOfTen[-k].BitLen() - 1
+	}
+	if s.Signed {
+		return bits <= int(s.Bits)-1
+	}
+	return !negative && bits <= int(s.Bits)
 }
 
 // ABISpec is one entry of an ABI opt: a single element for a scalar value, or
