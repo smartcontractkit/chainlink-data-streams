@@ -91,11 +91,39 @@ type ABIElement struct {
 // Scale applies the multiplier to d and truncates toward zero, which is the
 // integer the codecs encode. A nil multiplier is 1. A negative one flips the
 // sign.
+//
+// Equivalent to d.Mul(multiplier).BigInt(), which computes 10^k with
+// big.Int.Exp on every call.
 func (e ABIElement) Scale(d decimal.Decimal) *big.Int {
-	if e.Multiplier == nil {
-		return d.BigInt()
+	v := d.Coefficient()
+	if e.Multiplier != nil {
+		v.Mul(v, e.Multiplier.ToInt())
 	}
-	return d.Mul(decimal.NewFromBigInt(e.Multiplier.ToInt(), 0)).BigInt()
+	switch exp := int64(d.Exponent()); {
+	case exp > 0:
+		v.Mul(v, powerOfTen(exp))
+	case exp < 0:
+		v.Quo(v, powerOfTen(-exp))
+	}
+	return v
+}
+
+// powersOfTen holds 10^k for the exponents prices and multipliers use.
+var powersOfTen = func() (t [96]*big.Int) {
+	t[0] = big.NewInt(1)
+	for k := 1; k < len(t); k++ {
+		t[k] = new(big.Int).Mul(t[k-1], big.NewInt(10))
+	}
+	return t
+}()
+
+// powerOfTen returns 10^k for k >= 0. A result from the table is shared and
+// must not be written to.
+func powerOfTen(k int64) *big.Int {
+	if k < int64(len(powersOfTen)) {
+		return powersOfTen[k]
+	}
+	return new(big.Int).Exp(big.NewInt(10), big.NewInt(k), nil)
 }
 
 // check returns an error when the scaled d does not fit the element's type.
