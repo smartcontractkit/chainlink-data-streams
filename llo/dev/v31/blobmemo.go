@@ -34,8 +34,10 @@ const maxMemoizedPayloads = ocrtypes.MaxOracles * maxObservationBlobHandles
 // contributing at most maxObservationDecompressedBytes, and the whole map is
 // dropped when the sequence number advances.
 //
-// Decoded stream values are treated as immutable: a hit copies the map entries
-// into the observation rather than handing out the memoized map.
+// Decoded stream values are treated as immutable. An observation that cites
+// one blob shares the memoized map, so nothing may write to an observation's
+// stream values after decode. An observation that cites several blobs merges
+// them into a copy.
 //
 // The memo enforces its own budget (maxMemoizedPayloadBytes) and simply declines
 // to store beyond it. Declining is safe because memoization is an optimization,
@@ -111,27 +113,29 @@ func (r *roundBlobPayloads) get(handle []byte) (blobPayloadEntry, bool) {
 	return entry, ok
 }
 
-func (r *roundBlobPayloads) put(handle []byte, entry blobPayloadEntry) {
+// put memoizes entry and reports whether it stored it.
+func (r *roundBlobPayloads) put(handle []byte, entry blobPayloadEntry) bool {
 	if r == nil {
-		return
+		return false
 	}
 	r.cache.mu.Lock()
 	defer r.cache.mu.Unlock()
 	if r.cache.seqNr != r.seqNr {
-		return
+		return false
 	}
 	key := string(handle)
 	prev, replacing := r.cache.entries[key]
 	if !replacing && len(r.cache.entries) >= maxMemoizedPayloads {
-		return
+		return false
 	}
 	bytes := r.cache.bytes + entry.size
 	if replacing {
 		bytes -= prev.size
 	}
 	if bytes > maxMemoizedPayloadBytes {
-		return
+		return false
 	}
 	r.cache.entries[key] = entry
 	r.cache.bytes = bytes
+	return true
 }
