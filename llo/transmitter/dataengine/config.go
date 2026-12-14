@@ -56,7 +56,8 @@ type BatchConfig interface {
 	TransmitBatchEnabled() bool
 	// TransmitBatchMaxReports limits the reports per batch.
 	TransmitBatchMaxReports() uint32
-	// TransmitBatchMaxBytes limits the serialized batch before compression.
+	// TransmitBatchMaxBytes limits the serialized batch before compression. A
+	// report above it on its own is sent with a unary Transmit.
 	TransmitBatchMaxBytes() uint32
 	// TransmitBatchLinger is the most a transmit loop waits to fill a batch
 	// after its first report. Zero sends what is queued.
