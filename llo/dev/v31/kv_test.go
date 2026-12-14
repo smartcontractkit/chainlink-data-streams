@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"testing"
 
@@ -170,7 +171,7 @@ func Test_KVRecords_DeterministicAndRoundTrip(t *testing.T) {
 	require.Equal(t, defs, s.channelDefinitions)
 	require.Equal(t, uint64(1_234), s.observationTimestampNs)
 	require.Equal(t, validAfter, s.validAfterNanoseconds)
-	// Only true entries are persisted.
+	// Every reportable channel round-trips.
 	require.Equal(t, map[llotypes.ChannelID]bool{3: true, 2: true}, s.reportedLastRound)
 	require.Len(t, s.carryForward, 2)
 	require.Equal(t, uint64(1), s.carryForward[100][llotypes.AggregatorMedian].ObservedAtNanoseconds)
@@ -421,9 +422,10 @@ func Test_ChannelCache_GenesisThenChangeIsVisible(t *testing.T) {
 }
 
 // encodeHotState writes the bytes the writer before it wrote, which built a
-// message per entry and sorted the messages.
+// message per entry and sorted the messages. That writer took reportability as
+// a map and persisted its true entries in ascending order.
 func Test_EncodeHotState_MatchesMessageSort(t *testing.T) {
-	reference := func(observedAt uint64, validAfter map[llotypes.ChannelID]uint64, reportable []llotypes.ChannelID, carry map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue, window []uint64) []byte {
+	reference := func(observedAt uint64, validAfter map[llotypes.ChannelID]uint64, reportable map[llotypes.ChannelID]bool, carry map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue, window []uint64) []byte {
 		pb := &protocol.LLOHotStateProto{ObservationTimestampNanoseconds: observedAt, RecentAgreedTimestampsNanoseconds: window}
 		for id, va := range validAfter {
 			pb.ValidAfterNanoseconds = append(pb.ValidAfterNanoseconds, &protocol.LLOChannelIDAndValidAfterNanosecondsProto{ChannelID: id, ValidAfterNanoseconds: va})
@@ -431,7 +433,12 @@ func Test_EncodeHotState_MatchesMessageSort(t *testing.T) {
 		sort.Slice(pb.ValidAfterNanoseconds, func(i, j int) bool {
 			return pb.ValidAfterNanoseconds[i].ChannelID < pb.ValidAfterNanoseconds[j].ChannelID
 		})
-		pb.ReportableChannelIDs = append(pb.ReportableChannelIDs, reportable...)
+		for id, ok := range reportable {
+			if ok {
+				pb.ReportableChannelIDs = append(pb.ReportableChannelIDs, id)
+			}
+		}
+		slices.Sort(pb.ReportableChannelIDs)
 		for sid, aggregates := range carry {
 			for agg, tsv := range aggregates {
 				if tsv == nil {
@@ -460,13 +467,18 @@ func Test_EncodeHotState_MatchesMessageSort(t *testing.T) {
 	aggs := []llotypes.Aggregator{llotypes.AggregatorMedian, llotypes.AggregatorMode, llotypes.AggregatorQuote}
 	for round := range 40 {
 		validAfter := map[llotypes.ChannelID]uint64{}
-		var reportable []llotypes.ChannelID
+		reportedLastRound := map[llotypes.ChannelID]bool{}
 		for cid := range llotypes.ChannelID(rng.IntN(300)) {
 			validAfter[cid*7] = rng.Uint64()
-			if rng.IntN(2) == 0 {
-				reportable = append(reportable, cid*7)
+			reportedLastRound[cid*7] = rng.IntN(2) == 0
+		}
+		var reportable []llotypes.ChannelID
+		for cid, ok := range reportedLastRound {
+			if ok {
+				reportable = append(reportable, cid)
 			}
 		}
+		slices.Sort(reportable)
 		streams := rng.IntN(200)
 		if round == 0 {
 			// Past the cap, so the same pairs must be dropped.
@@ -499,6 +511,6 @@ func Test_EncodeHotState_MatchesMessageSort(t *testing.T) {
 			require.NoError(t, proto.Unmarshal(got, &pb))
 			require.Len(t, pb.StreamAggregates, protocol.MaxPersistedAggregates)
 		}
-		require.Equal(t, reference(12_345, validAfter, reportable, carry, window), got, "round %d", round)
+		require.Equal(t, reference(12_345, validAfter, reportedLastRound, carry, window), got, "round %d", round)
 	}
 }
