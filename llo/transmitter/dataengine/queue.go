@@ -60,6 +60,7 @@ type TransmitQueue interface {
 	services.Service
 
 	BlockingPop() (t *Transmission)
+	BlockingPopN(maxN int, linger time.Duration) []*Transmission
 	Push(t *Transmission) (ok bool)
 	Init(ts []*Transmission) error
 	IsEmpty() bool
@@ -141,6 +142,55 @@ func (tq *transmitQueue) BlockingPop() (t *Transmission) {
 		}
 	}
 	return t
+}
+
+// BlockingPopN blocks until at least one item is in the heap, then returns up
+// to maxN items, newest SeqNr first. After the first item it waits at most
+// linger for more to arrive, and returns early once it holds maxN. If the
+// queue is closed before the first item, it returns nil.
+func (tq *transmitQueue) BlockingPopN(maxN int, linger time.Duration) []*Transmission {
+	first := tq.BlockingPop()
+	if first == nil {
+		return nil
+	}
+	ts := []*Transmission{first}
+	if maxN <= 1 {
+		return ts
+	}
+
+	tq.cond.L.Lock()
+	defer tq.cond.L.Unlock()
+	for len(ts) < maxN {
+		t := tq.pop()
+		if t == nil {
+			break
+		}
+		ts = append(ts, t)
+	}
+	if len(ts) == maxN || linger <= 0 {
+		return ts
+	}
+
+	// Push signals the condition per item. The timer wakes this waiter once
+	// linger has passed, so a quiet queue does not hold the batch back.
+	deadline := time.Now().Add(linger)
+	timer := time.AfterFunc(linger, func() {
+		tq.cond.L.Lock()
+		tq.cond.Broadcast()
+		tq.cond.L.Unlock()
+	})
+	defer timer.Stop()
+	for len(ts) < maxN && !tq.closed {
+		if t := tq.pop(); t != nil {
+			ts = append(ts, t)
+			continue
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		tq.cond.Wait()
+	}
+	return ts
 }
 
 func (tq *transmitQueue) IsEmpty() bool {

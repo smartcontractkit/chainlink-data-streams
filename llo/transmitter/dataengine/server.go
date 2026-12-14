@@ -2,6 +2,7 @@ package dataengine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -100,6 +101,7 @@ type server struct {
 	transmitSuccessCount            prometheus.Counter
 	transmitDuplicateCount          prometheus.Counter
 	transmitConnectionErrorCount    prometheus.Counter
+	transmitEncodeErrorCount        prometheus.Counter
 	transmitQueueInsertErrorCount   prometheus.Counter
 	transmitQueuePushErrorCount     prometheus.Counter
 	transmitConcurrentTransmitGauge prometheus.Gauge
@@ -108,6 +110,18 @@ type server struct {
 	consecutiveTransmitErrorCount   int
 	consecutiveTransmitUniqueErrors map[string]struct{}
 	consecutiveTransmitErrorMu      sync.Mutex
+
+	batch                      batchSettings
+	transmitBatchRejectedCount prometheus.Counter
+	// batchPopMu lets one transmit loop at a time fill a batch, so a burst of
+	// reports is not spread thinly over every waiting loop.
+	batchPopMu sync.Mutex
+	// batchClock is the monotonic reference for batchUnsupportedUntil.
+	batchClock time.Time
+	// batchUnsupportedUntil holds the batchClock offset in nanoseconds until
+	// which single reports are sent, after the server answered a batch with
+	// Unimplemented. Zero means batches are sent.
+	batchUnsupportedUntil atomic.Int64
 }
 
 type QueueConfig interface {
@@ -140,6 +154,7 @@ func newServer(lggr logger.Logger, verboseLogging bool, cfg QueueConfig, client 
 		promTransmitSuccessCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitDuplicateCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitConnectionErrorCount.WithLabelValues(donIDStr, serverURL),
+		promTransmitEncodeErrorCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitQueueInsertErrorCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitQueuePushErrorCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitConcurrentTransmitGauge.WithLabelValues(donIDStr, serverURL),
@@ -147,6 +162,11 @@ func newServer(lggr logger.Logger, verboseLogging bool, cfg QueueConfig, client 
 		0,
 		make(map[string]struct{}),
 		sync.Mutex{},
+		newBatchSettings(logger.Sugared(lggr), cfg, client),
+		promTransmitBatchRejectedCount.WithLabelValues(donIDStr, serverURL),
+		sync.Mutex{},
+		time.Now(),
+		atomic.Int64{},
 	}
 
 	return s
@@ -192,6 +212,10 @@ func (s *server) spawnTransmitLoop(stopCh services.StopChan, wg *sync.WaitGroup,
 	defer cancel()
 	cont := true
 	for cont {
+		if s.batching() {
+			cont = s.transmitBatchOnce(ctx, stopCh, &b, donIDStr)
+			continue
+		}
 		cont = func() bool {
 			t := s.q.BlockingPop()
 			if t == nil {
@@ -206,62 +230,103 @@ func (s *server) spawnTransmitLoop(stopCh services.StopChan, wg *sync.WaitGroup,
 
 			s.transmitThreadBusyCountInc()
 			defer s.transmitThreadBusyCountDec()
-
-			req, res, err := func(ctx context.Context) (*rpc.TransmitRequest, *rpc.TransmitResponse, error) {
-				ctx, cancelFn := context.WithTimeout(ctx, utils.WithJitter(s.transmitTimeout))
-				defer cancelFn()
-				return s.transmit(ctx, t)
-			}(ctx)
-
-			lggr := s.lggr.With("transmission", t, "response", res, "transmissionHash", fmt.Sprintf("%x", t.Hash()))
-			if req != nil {
-				lggr = s.lggr.With("req.Payload", req.Payload, "req.ReportFormat", req.ReportFormat)
-			}
-
-			if ctx.Err() != nil {
-				// only canceled on transmitter close so we can exit
-				return false
-			} else if err != nil {
-				s.transmitConnectionErrorCount.Inc()
-				s.rateLimitedLogError(lggr, "Transmit report failed", err.Error())
-				if ok := s.q.Push(t); !ok {
-					s.lggr.Error("Failed to push report to transmit queue; queue is closed")
-					return false
-				}
-				// Wait a backoff duration before pulling the most recent transmission
-				// the heap
-				select {
-				case <-time.After(b.Duration()):
-					return true
-				case <-stopCh:
-					return false
-				}
-			}
-
-			b.Reset()
-			if res.Error == "" {
-				s.transmitSuccessCount.Inc()
-				s.resetConsecutiveTransmitFailures()
-				lggr.Debug("Transmit report success")
-			} else {
-				// We don't need to retry here because the mercury server
-				// has confirmed it received the report. We only need to retry
-				// on networking/unknown errors
-				switch res.Code {
-				case DuplicateReport:
-					s.transmitSuccessCount.Inc()
-					s.transmitDuplicateCount.Inc()
-					s.resetConsecutiveTransmitFailures()
-					lggr.Debug("Transmit report success; duplicate report")
-				default:
-					promTransmitServerErrorCount.WithLabelValues(donIDStr, s.url, strconv.FormatInt(int64(res.Code), 10)).Inc()
-					s.rateLimitedLogError(lggr, "Transmit report failed; mercury server returned error", fmt.Sprintf("mercury server returned error: %q, statusCode: %d", res.Error, res.Code))
-				}
-			}
-
-			s.pm.AsyncDelete(t.Hash())
-			return true
+			return s.afterSend(stopCh, &b, s.transmitSingle(ctx, donIDStr, t))
 		}()
+	}
+}
+
+// sendOutcome is what a transmit loop does after a send.
+type sendOutcome int
+
+const (
+	// sendDone means every report was handled.
+	sendDone sendOutcome = iota
+	// sendRetry means the reports went back on the queue after a transport
+	// error. The loop waits a backoff before the next pop.
+	sendRetry
+	// sendDeferred means the reports went back on the queue because batching
+	// turned off. The loop pops again at once.
+	sendDeferred
+	// sendExit means the transmitter is closing or the queue is closed.
+	sendExit
+)
+
+// afterSend resets or waits out the backoff per o. It returns false when the
+// loop should exit.
+func (s *server) afterSend(stopCh services.StopChan, b *backoff.Backoff, o sendOutcome) bool {
+	switch o {
+	case sendExit:
+		return false
+	case sendRetry:
+		// Wait a backoff duration before pulling the most recent transmission
+		// the heap
+		select {
+		case <-time.After(b.Duration()):
+			return true
+		case <-stopCh:
+			return false
+		}
+	case sendDone:
+		b.Reset()
+	}
+	return true
+}
+
+// transmitSingle sends t with a unary Transmit and handles the result.
+func (s *server) transmitSingle(ctx context.Context, donIDStr string, t *Transmission) sendOutcome {
+	req, res, err := func(ctx context.Context) (*rpc.TransmitRequest, *rpc.TransmitResponse, error) {
+		ctx, cancelFn := context.WithTimeout(ctx, utils.WithJitter(s.transmitTimeout))
+		defer cancelFn()
+		return s.transmit(ctx, t)
+	}(ctx)
+
+	lggr := s.lggr.With("transmission", t, "response", res, "transmissionHash", fmt.Sprintf("%x", t.Hash()))
+	if req != nil {
+		lggr = lggr.With("req.Payload", req.Payload, "req.ReportFormat", req.ReportFormat)
+	}
+
+	if ctx.Err() != nil {
+		// only canceled on transmitter close so we can exit
+		return sendExit
+	} else if errors.Is(err, errEncode) {
+		s.transmitEncodeErrorCount.Inc()
+		lggr.Errorw("Transmit report failed; dropping report that cannot be encoded", "err", err)
+		s.pm.AsyncDelete(t.Hash())
+		return sendDone
+	} else if err != nil {
+		s.transmitConnectionErrorCount.Inc()
+		s.rateLimitedLogError(lggr, "Transmit report failed", err.Error())
+		if ok := s.q.Push(t); !ok {
+			s.lggr.Error("Failed to push report to transmit queue; queue is closed")
+			return sendExit
+		}
+		return sendRetry
+	}
+
+	s.handleResponse(lggr, donIDStr, res)
+	s.pm.AsyncDelete(t.Hash())
+	return sendDone
+}
+
+// handleResponse records the server's result for one report. The server has
+// received the report either way, so no result is retried. Only transport
+// errors are.
+func (s *server) handleResponse(lggr logger.SugaredLogger, donIDStr string, res *rpc.TransmitResponse) {
+	if res.Error == "" {
+		s.transmitSuccessCount.Inc()
+		s.resetConsecutiveTransmitFailures()
+		lggr.Debug("Transmit report success")
+		return
+	}
+	switch res.Code {
+	case DuplicateReport:
+		s.transmitSuccessCount.Inc()
+		s.transmitDuplicateCount.Inc()
+		s.resetConsecutiveTransmitFailures()
+		lggr.Debug("Transmit report success; duplicate report")
+	default:
+		promTransmitServerErrorCount.WithLabelValues(donIDStr, s.url, strconv.FormatInt(int64(res.Code), 10)).Inc()
+		s.rateLimitedLogError(lggr, "Transmit report failed; mercury server returned error", fmt.Sprintf("mercury server returned error: %q, statusCode: %d", res.Error, res.Code))
 	}
 }
 
@@ -316,7 +381,22 @@ func (s *server) resetConsecutiveTransmitFailures() {
 	s.consecutiveTransmitErrorMu.Unlock()
 }
 
+// errEncode marks a transmission that this build can never pack. Retrying it
+// cannot succeed, so the transmit loop drops it.
+var errEncode = errors.New("encode failed")
+
 func (s *server) transmit(ctx context.Context, t *Transmission) (*rpc.TransmitRequest, *rpc.TransmitResponse, error) {
+	req, err := s.pack(t)
+	if err != nil {
+		return nil, nil, err
+	}
+	resp, err := s.c.Transmit(ctx, req)
+	return req, resp, err
+}
+
+// pack encodes t as the request a server receives. A transmission this build
+// can never pack fails with errEncode.
+func (s *server) pack(t *Transmission) (*rpc.TransmitRequest, error) {
 	var payload []byte
 	var err error
 
@@ -328,18 +408,15 @@ func (s *server) transmit(ctx context.Context, t *Transmission) (*rpc.TransmitRe
 	case llotypes.ReportFormatEVMStreamlined:
 		payload, err = s.evmStreamlinedPacker.Pack(t.ConfigDigest, t.SeqNr, t.Report.Report, t.Sigs)
 	default:
-		return nil, nil, fmt.Errorf("Transmit failed; don't know how to Pack unsupported report format: %q", t.Report.Info.ReportFormat)
+		return nil, fmt.Errorf("Transmit failed; %w: don't know how to Pack unsupported report format: %q", errEncode, t.Report.Info.ReportFormat)
 	}
 
 	if err != nil {
-		return nil, nil, fmt.Errorf("Transmit: encode failed; %w", err)
+		return nil, fmt.Errorf("Transmit: %w; %w", errEncode, err)
 	}
 
-	req := &rpc.TransmitRequest{
+	return &rpc.TransmitRequest{
 		Payload:      payload,
 		ReportFormat: uint32(t.Report.Info.ReportFormat),
-	}
-
-	resp, err := s.c.Transmit(ctx, req)
-	return req, resp, err
+	}, nil
 }
