@@ -543,22 +543,32 @@ func (p *blobPump) broadcast(ctx context.Context, payload []byte, cycleStartSeqN
 // dropUnobservable unsets every value peers would reject on decode, such as one
 // over MaxDecimalCoefficientBits. Peers reject the whole observation on the
 // first such value, so one bad value from the DataSource would otherwise void
-// every other value this node contributes. The check is the receiver's own
-// decode, so both sides apply the same rules.
+// every other value this node contributes.
 func dropUnobservable(sv protocol.StreamValues, lggr logger.Logger, seqNr uint64) {
 	for id, v := range sv {
 		if v == nil {
 			continue
 		}
-		pb, err := protocol.StreamValueToProto(v)
-		if err == nil {
-			_, err = streamValueFromProtoAllowNil(pb)
-		}
-		if err != nil {
+		if err := checkObservable(v); err != nil {
 			lggr.Warnw("Dropping stream value peers would reject", "streamID", id, "err", err, "seqNr", seqNr)
 			sv[id] = nil
 		}
 	}
+}
+
+// checkObservable keeps decimal checks in decoder order so the first error matches.
+func checkObservable(v protocol.StreamValue) error {
+	if d, ok := v.(*protocol.Decimal); ok && d != nil {
+		if err := protocol.CheckDecimalExponent(d.Decimal()); err != nil {
+			return err
+		}
+		return protocol.CheckDecimalCoefficient(d.Decimal())
+	}
+	pb, err := protocol.StreamValueToProto(v)
+	if err == nil {
+		_, err = streamValueFromProtoAllowNil(pb)
+	}
+	return err
 }
 
 // marshalStreamValues serializes stream values, the seqNr the cycle that
