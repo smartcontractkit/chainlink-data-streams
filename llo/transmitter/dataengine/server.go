@@ -2,6 +2,7 @@ package dataengine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -100,6 +101,7 @@ type server struct {
 	transmitSuccessCount            prometheus.Counter
 	transmitDuplicateCount          prometheus.Counter
 	transmitConnectionErrorCount    prometheus.Counter
+	transmitEncodeErrorCount        prometheus.Counter
 	transmitQueueInsertErrorCount   prometheus.Counter
 	transmitQueuePushErrorCount     prometheus.Counter
 	transmitConcurrentTransmitGauge prometheus.Gauge
@@ -108,6 +110,11 @@ type server struct {
 	consecutiveTransmitErrorCount   int
 	consecutiveTransmitUniqueErrors map[string]struct{}
 	consecutiveTransmitErrorMu      sync.Mutex
+
+	batch batchSettings
+	// batchUnsupportedUntil holds the unix nano time until which single
+	// reports are sent, after the server answered a batch with Unimplemented.
+	batchUnsupportedUntil atomic.Int64
 }
 
 type QueueConfig interface {
@@ -140,6 +147,7 @@ func newServer(lggr logger.Logger, verboseLogging bool, cfg QueueConfig, client 
 		promTransmitSuccessCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitDuplicateCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitConnectionErrorCount.WithLabelValues(donIDStr, serverURL),
+		promTransmitEncodeErrorCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitQueueInsertErrorCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitQueuePushErrorCount.WithLabelValues(donIDStr, serverURL),
 		promTransmitConcurrentTransmitGauge.WithLabelValues(donIDStr, serverURL),
@@ -147,6 +155,8 @@ func newServer(lggr logger.Logger, verboseLogging bool, cfg QueueConfig, client 
 		0,
 		make(map[string]struct{}),
 		sync.Mutex{},
+		newBatchSettings(logger.Sugared(lggr), cfg, client),
+		atomic.Int64{},
 	}
 
 	return s
@@ -192,6 +202,10 @@ func (s *server) spawnTransmitLoop(stopCh services.StopChan, wg *sync.WaitGroup,
 	defer cancel()
 	cont := true
 	for cont {
+		if s.batching() {
+			cont = s.transmitBatchOnce(ctx, stopCh, &b, donIDStr)
+			continue
+		}
 		cont = func() bool {
 			t := s.q.BlockingPop()
 			if t == nil {
@@ -221,6 +235,11 @@ func (s *server) spawnTransmitLoop(stopCh services.StopChan, wg *sync.WaitGroup,
 			if ctx.Err() != nil {
 				// only canceled on transmitter close so we can exit
 				return false
+			} else if errors.Is(err, errEncode) {
+				s.transmitEncodeErrorCount.Inc()
+				lggr.Errorw("Transmit report failed; dropping report that cannot be encoded", "err", err)
+				s.pm.AsyncDelete(t.Hash())
+				return true
 			} else if err != nil {
 				s.transmitConnectionErrorCount.Inc()
 				s.rateLimitedLogError(lggr, "Transmit report failed", err.Error())
@@ -239,29 +258,32 @@ func (s *server) spawnTransmitLoop(stopCh services.StopChan, wg *sync.WaitGroup,
 			}
 
 			b.Reset()
-			if res.Error == "" {
-				s.transmitSuccessCount.Inc()
-				s.resetConsecutiveTransmitFailures()
-				lggr.Debug("Transmit report success")
-			} else {
-				// We don't need to retry here because the mercury server
-				// has confirmed it received the report. We only need to retry
-				// on networking/unknown errors
-				switch res.Code {
-				case DuplicateReport:
-					s.transmitSuccessCount.Inc()
-					s.transmitDuplicateCount.Inc()
-					s.resetConsecutiveTransmitFailures()
-					lggr.Debug("Transmit report success; duplicate report")
-				default:
-					promTransmitServerErrorCount.WithLabelValues(donIDStr, s.url, strconv.FormatInt(int64(res.Code), 10)).Inc()
-					s.rateLimitedLogError(lggr, "Transmit report failed; mercury server returned error", fmt.Sprintf("mercury server returned error: %q, statusCode: %d", res.Error, res.Code))
-				}
-			}
-
+			s.handleResponse(lggr, donIDStr, res)
 			s.pm.AsyncDelete(t.Hash())
 			return true
 		}()
+	}
+}
+
+// handleResponse records the server's result for one report. The server has
+// received the report either way, so no result is retried. Only transport
+// errors are.
+func (s *server) handleResponse(lggr logger.SugaredLogger, donIDStr string, res *rpc.TransmitResponse) {
+	if res.Error == "" {
+		s.transmitSuccessCount.Inc()
+		s.resetConsecutiveTransmitFailures()
+		lggr.Debug("Transmit report success")
+		return
+	}
+	switch res.Code {
+	case DuplicateReport:
+		s.transmitSuccessCount.Inc()
+		s.transmitDuplicateCount.Inc()
+		s.resetConsecutiveTransmitFailures()
+		lggr.Debug("Transmit report success; duplicate report")
+	default:
+		promTransmitServerErrorCount.WithLabelValues(donIDStr, s.url, strconv.FormatInt(int64(res.Code), 10)).Inc()
+		s.rateLimitedLogError(lggr, "Transmit report failed; mercury server returned error", fmt.Sprintf("mercury server returned error: %q, statusCode: %d", res.Error, res.Code))
 	}
 }
 
@@ -316,7 +338,22 @@ func (s *server) resetConsecutiveTransmitFailures() {
 	s.consecutiveTransmitErrorMu.Unlock()
 }
 
+// errEncode marks a transmission that this build can never pack. Retrying it
+// cannot succeed, so the transmit loop drops it.
+var errEncode = errors.New("encode failed")
+
 func (s *server) transmit(ctx context.Context, t *Transmission) (*rpc.TransmitRequest, *rpc.TransmitResponse, error) {
+	req, err := s.pack(t)
+	if err != nil {
+		return nil, nil, err
+	}
+	resp, err := s.c.Transmit(ctx, req)
+	return req, resp, err
+}
+
+// pack encodes t as the request a server receives. A transmission this build
+// can never pack fails with errEncode.
+func (s *server) pack(t *Transmission) (*rpc.TransmitRequest, error) {
 	var payload []byte
 	var err error
 
@@ -328,18 +365,15 @@ func (s *server) transmit(ctx context.Context, t *Transmission) (*rpc.TransmitRe
 	case llotypes.ReportFormatEVMStreamlined:
 		payload, err = s.evmStreamlinedPacker.Pack(t.ConfigDigest, t.SeqNr, t.Report.Report, t.Sigs)
 	default:
-		return nil, nil, fmt.Errorf("Transmit failed; don't know how to Pack unsupported report format: %q", t.Report.Info.ReportFormat)
+		return nil, fmt.Errorf("Transmit failed; %w: don't know how to Pack unsupported report format: %q", errEncode, t.Report.Info.ReportFormat)
 	}
 
 	if err != nil {
-		return nil, nil, fmt.Errorf("Transmit: encode failed; %w", err)
+		return nil, fmt.Errorf("Transmit: %w; %w", errEncode, err)
 	}
 
-	req := &rpc.TransmitRequest{
+	return &rpc.TransmitRequest{
 		Payload:      payload,
 		ReportFormat: uint32(t.Report.Info.ReportFormat),
-	}
-
-	resp, err := s.c.Transmit(ctx, req)
-	return req, resp, err
+	}, nil
 }
