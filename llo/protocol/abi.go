@@ -150,8 +150,9 @@ func (e ABIElement) check(d decimal.Decimal, packed bool) error {
 // fits returns true only when the bit bound proves the scaled value fits.
 // Multiplication adds at most the multiplier's bit length. Division by
 // 10^k removes at least bitLen(10^k)-1 bits from a nonzero quotient.
-// Check negative products exactly for unsigned types because they may
-// truncate to zero.
+// Division past the table truncates to zero when the product has fewer bits
+// than the largest table entry. Check negative products exactly for unsigned
+// types because they may truncate to zero.
 func (e ABIElement) fits(c *big.Int, exponent int32, s SolidityInt) bool {
 	bits := c.BitLen()
 	negative := c.Sign() < 0
@@ -160,15 +161,15 @@ func (e ABIElement) fits(c *big.Int, exponent int32, s SolidityInt) bool {
 		bits += m.BitLen()
 		negative = negative != (m.Sign() < 0)
 	}
-	switch k := int(exponent); {
+	switch k := int64(exponent); {
 	case k > 0:
-		if k >= len(powersOfTen) {
+		if k >= int64(len(powersOfTen)) {
 			return false
 		}
 		bits += powersOfTen[k].BitLen()
 	case k < 0:
-		if -k >= len(powersOfTen) {
-			return false
+		if -k >= int64(len(powersOfTen)) {
+			return bits <= powersOfTen[len(powersOfTen)-1].BitLen()-1
 		}
 		bits -= powersOfTen[-k].BitLen() - 1
 	}

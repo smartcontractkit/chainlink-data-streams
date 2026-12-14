@@ -44,22 +44,27 @@ func TestABIElement_ScaleMatchesDecimalMul(t *testing.T) {
 
 // fits may only accept what the exact check accepts.
 func FuzzABIElement_fits(f *testing.F) {
-	f.Add([]byte{0x01}, int32(0), int64(1), true, uint8(23), true)
-	f.Add([]byte{0xff, 0xff}, int32(-18), int64(-1), false, uint8(0), false)
-	f.Add([]byte{0x7f, 0xff, 0xff, 0xff}, int32(5), int64(0), true, uint8(3), true)
-	f.Add([]byte{0x80}, int32(-1), int64(10), true, uint8(0), true)
-	f.Fuzz(func(t *testing.T, coef []byte, exp int32, mult int64, hasMult bool, width uint8, signed bool) {
-		if len(coef) > 64 {
+	f.Add([]byte{0x01}, false, int32(0), []byte{0x01}, false, true, uint8(23), true)
+	f.Add([]byte{0xff, 0xff}, true, int32(-18), []byte{0x01}, true, false, uint8(0), false)
+	f.Add([]byte{0x7f, 0xff, 0xff, 0xff}, false, int32(5), []byte{}, false, true, uint8(3), true)
+	f.Add([]byte{0x80}, true, int32(0), []byte{0x0c, 0x9f, 0x2c, 0x9c, 0xd0, 0x46, 0x74, 0xed, 0xea, 0x40, 0x00, 0x00, 0x00}, false, true, uint8(0), true)
+	f.Add([]byte{0xff}, false, int32(-120), []byte{0x01}, false, false, uint8(0), false)
+	f.Fuzz(func(t *testing.T, coef []byte, negCoef bool, exp int32, mult []byte, negMult bool, hasMult bool, width uint8, signed bool) {
+		if len(coef) > 64 || len(mult) > 32 {
 			return
 		}
 		c := new(big.Int).SetBytes(coef)
-		if exp&1 != 0 && len(coef) > 0 && coef[0]&0x80 != 0 {
+		if negCoef {
 			c.Neg(c)
 		}
 		exp %= 200
 		e := ABIElement{}
 		if hasMult {
-			e.Multiplier = ubig.NewI(mult)
+			m := new(big.Int).SetBytes(mult)
+			if negMult {
+				m.Neg(m)
+			}
+			e.Multiplier = ubig.New(m)
 		}
 		name := "uint"
 		if signed {
@@ -74,9 +79,12 @@ func FuzzABIElement_fits(f *testing.F) {
 }
 
 func TestABIElement_fitsBounds(t *testing.T) {
-	int8T, _ := ParseSolidityInt("int8")
-	uint8T, _ := ParseSolidityInt("uint8")
-	int192T, _ := ParseSolidityInt("int192")
+	int8T, err := ParseSolidityInt("int8")
+	require.NoError(t, err)
+	uint8T, err := ParseSolidityInt("uint8")
+	require.NoError(t, err)
+	int192T, err := ParseSolidityInt("int192")
+	require.NoError(t, err)
 	cases := []struct {
 		e    ABIElement
 		coef int64
@@ -92,19 +100,24 @@ func TestABIElement_fitsBounds(t *testing.T) {
 		{ABIElement{}, -128, 0, int8T, false},
 		{ABIElement{}, 255, 0, uint8T, true},
 		{ABIElement{}, 256, 0, uint8T, false},
-		// A negative fraction truncates to 0, which uint8 holds; fits leaves
+		// A negative fraction truncates to 0, which uint8 holds. fits leaves
 		// that to the exact check.
 		{ABIElement{}, -5, -1, uint8T, false},
 		{ABIElement{Multiplier: ubig.NewI(-1)}, 5, 0, uint8T, false},
 		{ABIElement{Multiplier: ubig.NewI(-1)}, -5, 0, uint8T, true},
 		{ABIElement{}, 1, 96, int192T, false},
-		{ABIElement{}, 1, -96, int192T, false},
-		{ABIElement{}, 1, -2147483648, int192T, false},
+		// Past the table, a product shorter than 10^95 truncates to 0.
+		{ABIElement{}, 1, -96, int192T, true},
+		{ABIElement{}, -1, -96, uint8T, true},
+		{ABIElement{}, 1, -2147483648, int192T, true},
+		{ABIElement{Multiplier: ubig.NewI(1_000_000_000_000_000_000)}, 1 << 62, -200, int8T, true},
 	}
 	for _, tc := range cases {
 		c := big.NewInt(tc.coef)
 		require.Equal(t, tc.fits, tc.e.fits(c, tc.exp, tc.s), "%d e%d %v %s", tc.coef, tc.exp, tc.e.Multiplier, tc.s.Name)
-		if tc.fits {
+		// Scaling by 10^2147483648 does not finish. Decode limits exponents to
+		// MaxDecimalExponent, so verify exactly only within that limit.
+		if tc.fits && tc.exp >= -MaxDecimalExponent {
 			require.NoError(t, tc.s.Check(tc.e.Scale(decimal.NewFromBigInt(c, tc.exp))))
 		}
 	}
