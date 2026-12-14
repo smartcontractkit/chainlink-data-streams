@@ -543,7 +543,8 @@ func (p *blobPump) broadcast(ctx context.Context, payload []byte, cycleStartSeqN
 // dropUnobservable unsets every value peers would reject on decode, such as one
 // over MaxDecimalCoefficientBits. Peers reject the whole observation on the
 // first such value, so one bad value from the DataSource would otherwise void
-// every other value this node contributes.
+// every other value this node contributes. checkObservable applies the
+// receiver's decode rules, so both sides agree on what is dropped.
 func dropUnobservable(sv protocol.StreamValues, lggr logger.Logger, seqNr uint64) {
 	for id, v := range sv {
 		if v == nil {
@@ -556,13 +557,13 @@ func dropUnobservable(sv protocol.StreamValues, lggr logger.Logger, seqNr uint64
 	}
 }
 
-// checkObservable keeps decimal checks in decoder order so the first error matches.
+// checkObservable returns the error streamValueFromProtoAllowNil returns for v
+// on a peer. A plain decimal skips the proto round trip and goes through
+// protocol.CheckObservedDecimal, which holds the same rules the decode applies.
+// Every other value takes the round trip.
 func checkObservable(v protocol.StreamValue) error {
 	if d, ok := v.(*protocol.Decimal); ok && d != nil {
-		if err := protocol.CheckDecimalExponent(d.Decimal()); err != nil {
-			return err
-		}
-		return protocol.CheckDecimalCoefficient(d.Decimal())
+		return protocol.CheckObservedDecimal(d.Decimal())
 	}
 	pb, err := protocol.StreamValueToProto(v)
 	if err == nil {

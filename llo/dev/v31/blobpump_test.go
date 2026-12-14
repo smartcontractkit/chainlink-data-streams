@@ -1,6 +1,7 @@
 package llo
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -141,8 +142,8 @@ func Test_dropUnobservable(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// referenceCheckObservable is checkObservable without the decimal shortcut: a
-// round trip through the receiver's decode.
+// referenceCheckObservable is checkObservable without the decimal shortcut. It
+// round trips through the receiver's decode.
 func referenceCheckObservable(v protocol.StreamValue) error {
 	pb, err := protocol.StreamValueToProto(v)
 	if err == nil {
@@ -181,7 +182,8 @@ func Test_checkObservable_MatchesDecode(t *testing.T) {
 
 func FuzzCheckObservable(f *testing.F) {
 	f.Add([]byte{1}, int32(0), false)
-	f.Add(make([]byte, 25), int32(1001), true)
+	f.Add(bytes.Repeat([]byte{0xff}, 25), int32(1001), true)
+	f.Add(bytes.Repeat([]byte{0xff}, 25), int32(0), false)
 	f.Fuzz(func(t *testing.T, mag []byte, exp int32, neg bool) {
 		c := new(big.Int).SetBytes(mag)
 		if neg {
