@@ -111,9 +111,16 @@ type server struct {
 	consecutiveTransmitUniqueErrors map[string]struct{}
 	consecutiveTransmitErrorMu      sync.Mutex
 
-	batch batchSettings
-	// batchUnsupportedUntil holds the unix nano time until which single
-	// reports are sent, after the server answered a batch with Unimplemented.
+	batch                      batchSettings
+	transmitBatchRejectedCount prometheus.Counter
+	// batchPopMu lets one transmit loop at a time fill a batch, so a burst of
+	// reports is not spread thinly over every waiting loop.
+	batchPopMu sync.Mutex
+	// batchClock is the monotonic reference for batchUnsupportedUntil.
+	batchClock time.Time
+	// batchUnsupportedUntil holds the batchClock offset in nanoseconds until
+	// which single reports are sent, after the server answered a batch with
+	// Unimplemented. Zero means batches are sent.
 	batchUnsupportedUntil atomic.Int64
 }
 
@@ -156,6 +163,9 @@ func newServer(lggr logger.Logger, verboseLogging bool, cfg QueueConfig, client 
 		make(map[string]struct{}),
 		sync.Mutex{},
 		newBatchSettings(logger.Sugared(lggr), cfg, client),
+		promTransmitBatchRejectedCount.WithLabelValues(donIDStr, serverURL),
+		sync.Mutex{},
+		time.Now(),
 		atomic.Int64{},
 	}
 
@@ -220,49 +230,82 @@ func (s *server) spawnTransmitLoop(stopCh services.StopChan, wg *sync.WaitGroup,
 
 			s.transmitThreadBusyCountInc()
 			defer s.transmitThreadBusyCountDec()
-
-			req, res, err := func(ctx context.Context) (*rpc.TransmitRequest, *rpc.TransmitResponse, error) {
-				ctx, cancelFn := context.WithTimeout(ctx, utils.WithJitter(s.transmitTimeout))
-				defer cancelFn()
-				return s.transmit(ctx, t)
-			}(ctx)
-
-			lggr := s.lggr.With("transmission", t, "response", res, "transmissionHash", fmt.Sprintf("%x", t.Hash()))
-			if req != nil {
-				lggr = s.lggr.With("req.Payload", req.Payload, "req.ReportFormat", req.ReportFormat)
-			}
-
-			if ctx.Err() != nil {
-				// only canceled on transmitter close so we can exit
-				return false
-			} else if errors.Is(err, errEncode) {
-				s.transmitEncodeErrorCount.Inc()
-				lggr.Errorw("Transmit report failed; dropping report that cannot be encoded", "err", err)
-				s.pm.AsyncDelete(t.Hash())
-				return true
-			} else if err != nil {
-				s.transmitConnectionErrorCount.Inc()
-				s.rateLimitedLogError(lggr, "Transmit report failed", err.Error())
-				if ok := s.q.Push(t); !ok {
-					s.lggr.Error("Failed to push report to transmit queue; queue is closed")
-					return false
-				}
-				// Wait a backoff duration before pulling the most recent transmission
-				// the heap
-				select {
-				case <-time.After(b.Duration()):
-					return true
-				case <-stopCh:
-					return false
-				}
-			}
-
-			b.Reset()
-			s.handleResponse(lggr, donIDStr, res)
-			s.pm.AsyncDelete(t.Hash())
-			return true
+			return s.afterSend(stopCh, &b, s.transmitSingle(ctx, donIDStr, t))
 		}()
 	}
+}
+
+// sendOutcome is what a transmit loop does after a send.
+type sendOutcome int
+
+const (
+	// sendDone means every report was handled.
+	sendDone sendOutcome = iota
+	// sendRetry means the reports went back on the queue after a transport
+	// error. The loop waits a backoff before the next pop.
+	sendRetry
+	// sendDeferred means the reports went back on the queue because batching
+	// turned off. The loop pops again at once.
+	sendDeferred
+	// sendExit means the transmitter is closing or the queue is closed.
+	sendExit
+)
+
+// afterSend resets or waits out the backoff per o. It returns false when the
+// loop should exit.
+func (s *server) afterSend(stopCh services.StopChan, b *backoff.Backoff, o sendOutcome) bool {
+	switch o {
+	case sendExit:
+		return false
+	case sendRetry:
+		// Wait a backoff duration before pulling the most recent transmission
+		// the heap
+		select {
+		case <-time.After(b.Duration()):
+			return true
+		case <-stopCh:
+			return false
+		}
+	case sendDone:
+		b.Reset()
+	}
+	return true
+}
+
+// transmitSingle sends t with a unary Transmit and handles the result.
+func (s *server) transmitSingle(ctx context.Context, donIDStr string, t *Transmission) sendOutcome {
+	req, res, err := func(ctx context.Context) (*rpc.TransmitRequest, *rpc.TransmitResponse, error) {
+		ctx, cancelFn := context.WithTimeout(ctx, utils.WithJitter(s.transmitTimeout))
+		defer cancelFn()
+		return s.transmit(ctx, t)
+	}(ctx)
+
+	lggr := s.lggr.With("transmission", t, "response", res, "transmissionHash", fmt.Sprintf("%x", t.Hash()))
+	if req != nil {
+		lggr = lggr.With("req.Payload", req.Payload, "req.ReportFormat", req.ReportFormat)
+	}
+
+	if ctx.Err() != nil {
+		// only canceled on transmitter close so we can exit
+		return sendExit
+	} else if errors.Is(err, errEncode) {
+		s.transmitEncodeErrorCount.Inc()
+		lggr.Errorw("Transmit report failed; dropping report that cannot be encoded", "err", err)
+		s.pm.AsyncDelete(t.Hash())
+		return sendDone
+	} else if err != nil {
+		s.transmitConnectionErrorCount.Inc()
+		s.rateLimitedLogError(lggr, "Transmit report failed", err.Error())
+		if ok := s.q.Push(t); !ok {
+			s.lggr.Error("Failed to push report to transmit queue; queue is closed")
+			return sendExit
+		}
+		return sendRetry
+	}
+
+	s.handleResponse(lggr, donIDStr, res)
+	s.pm.AsyncDelete(t.Hash())
+	return sendDone
 }
 
 // handleResponse records the server's result for one report. The server has

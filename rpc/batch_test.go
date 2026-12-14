@@ -49,7 +49,7 @@ func Test_ReportBatch_EncodeDecode(t *testing.T) {
 				assert.Equal(t, raw, req.Batch)
 			}
 
-			batch, err := DecodeReportBatch(req, len(raw))
+			batch, err := DecodeReportBatch(req, len(raw), len(reqs))
 			require.NoError(t, err)
 			require.Len(t, batch.Reports, len(reqs))
 			for i := range reqs {
@@ -61,7 +61,7 @@ func Test_ReportBatch_EncodeDecode(t *testing.T) {
 	t.Run("declared size above the limit", func(t *testing.T) {
 		req, err := EncodeReportBatch(reqs, BatchEncoding_BATCH_ENCODING_ZSTD)
 		require.NoError(t, err)
-		_, err = DecodeReportBatch(req, len(raw)-1)
+		_, err = DecodeReportBatch(req, len(raw)-1, len(reqs))
 		require.EqualError(t, err, fmt.Sprintf("report batch of %d bytes is above the limit of %d", len(raw), len(raw)-1))
 	})
 
@@ -69,7 +69,7 @@ func Test_ReportBatch_EncodeDecode(t *testing.T) {
 		req, err := EncodeReportBatch(reqs, BatchEncoding_BATCH_ENCODING_ZSTD)
 		require.NoError(t, err)
 		req.UncompressedSize = 10
-		_, err = DecodeReportBatch(req, len(raw))
+		_, err = DecodeReportBatch(req, len(raw), len(reqs))
 		require.EqualError(t, err, fmt.Sprintf("report batch is %d bytes, declared 10", len(raw)))
 	})
 
@@ -78,14 +78,26 @@ func Test_ReportBatch_EncodeDecode(t *testing.T) {
 		big, err := EncodeReportBatch(testReports(5000), BatchEncoding_BATCH_ENCODING_ZSTD)
 		require.NoError(t, err)
 		big.UncompressedSize = 1024
-		_, err = DecodeReportBatch(big, 1024)
+		_, err = DecodeReportBatch(big, 1024, 5000)
 		require.ErrorContains(t, err, "zstd decode")
+	})
+
+	t.Run("report count above the limit", func(t *testing.T) {
+		// Empty entries cost two bytes each, so the byte limit alone lets a
+		// small batch expand into many reports.
+		empty, err := EncodeReportBatch(make([]*TransmitRequest, 1000), BatchEncoding_BATCH_ENCODING_ZSTD)
+		require.NoError(t, err)
+		_, err = DecodeReportBatch(empty, 1<<20, 999)
+		require.EqualError(t, err, "report batch has more than the limit of 999 reports")
+		batch, err := DecodeReportBatch(empty, 1<<20, 1000)
+		require.NoError(t, err)
+		assert.Len(t, batch.Reports, 1000)
 	})
 
 	t.Run("unknown encoding", func(t *testing.T) {
 		_, err := EncodeReportBatch(reqs, BatchEncoding(7))
 		require.EqualError(t, err, "unknown batch encoding 7")
-		_, err = DecodeReportBatch(&TransmitBatchRequest{Encoding: 7}, 1024)
+		_, err = DecodeReportBatch(&TransmitBatchRequest{Encoding: 7}, 1024, 1)
 		require.EqualError(t, err, "unknown batch encoding 7")
 	})
 }
@@ -150,7 +162,7 @@ type batchServer struct {
 }
 
 func (srv *batchServer) TransmitBatch(ctx context.Context, req *TransmitBatchRequest) (*TransmitBatchResponse, error) {
-	batch, err := DecodeReportBatch(req, 4<<20)
+	batch, err := DecodeReportBatch(req, 4<<20, 1000)
 	if err != nil {
 		return &TransmitBatchResponse{Code: 1, Error: err.Error()}, nil
 	}
