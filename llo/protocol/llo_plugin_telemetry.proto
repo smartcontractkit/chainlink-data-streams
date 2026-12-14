@@ -1,0 +1,92 @@
+syntax = "proto3";
+
+package v1;
+option go_package = ".;protocol";
+
+import "plugin_codecs.proto";
+
+// LLOOutcomeTelemetry sent on every call to Outcome (once per round)
+message LLOOutcomeTelemetry {
+  string life_cycle_stage = 1;
+  uint64 observation_timestamp_nanoseconds = 2;
+  // channel id => channel definition
+  map<uint32, LLOChannelDefinitionProto> channel_definitions = 3;
+  // channel id => valid after nanoseconds
+  map<uint32, uint64> valid_after_nanoseconds = 4;
+  // stream id => aggregator => value
+  map<uint32, LLOAggregatorStreamValue> stream_aggregates = 5;
+
+  uint64 seq_nr = 9;
+  bytes config_digest = 10;
+  uint32 don_id = 11;
+  // Contribution floor the round's stream aggregates were produced under:
+  // 2*aggregationFaultTolerance+1. Zero in LLO v30, which derives the floor
+  // from the consensus F instead.
+  uint32 min_contributions = 12;
+  // Stream value freshness, LLO v31 only: streams whose aggregation left out
+  // stale contributions, and contributions judged stale.
+  uint32 streams_filtered = 13;
+  reserved 14;
+  reserved "streams_fallen_back";
+  uint32 contributions_stale = 15;
+}
+
+message LLOAggregatorStreamValue {
+  map<uint32, LLOStreamValue> aggregator_values = 1;
+}
+
+// LLOReportTelemetry sent for each report on every call to Reports
+message LLOReportTelemetry {
+  uint32 channel_id = 1;
+  uint64 valid_after_nanoseconds = 2;
+  uint64 observation_timestamp_nanoseconds = 3;
+  uint32 report_format = 4;
+  bool specimen = 5;
+  // stream_definitions describes stream_values entry by entry.
+  repeated LLOStreamDefinition stream_definitions = 6;
+  // A missing value, allowed when the channel does not set
+  // disableNilStreamValues, is an entry with an empty value. A present value
+  // never has an empty value, zero included, so the two cannot be confused.
+  repeated LLOStreamValue stream_values = 7;
+  bytes channel_opts = 8;
+
+  uint64 seq_nr = 9;
+  bytes config_digest = 10;
+  uint32 don_id = 11;
+}
+
+// LLOAttributedObservationTelemetry carries the observation of one oracle in a
+// production round (or staging, when enabled), as decoded by StateTransition. Large observations are split
+// across several messages sharing (config_digest, seq_nr, observer), each with a
+// stream values subset. Channel votes and decode_error are set only in the first message.
+message LLOAttributedObservationTelemetry {
+  bytes  config_digest = 1;
+  uint64 seq_nr = 2;
+  uint32 don_id = 3;
+  uint32 observer = 4;          // oracle that made the observation
+  uint32 emitter = 5;           // oracle that emitted the telemetry
+
+  // the oracle and don observation_timestamps
+  uint64 oracle_observation_timestamp_nanoseconds = 7;
+  uint64 agreed_observation_timestamp_nanoseconds = 8;
+
+  // the round the observer's contribution cycle started in and that round's
+  // agreed timestamp. Zero when the observation carries no blobs, and the
+  // timestamp is also zero when that round is outside the agreed timestamp window.
+  uint64 cycle_start_seq_nr = 13;
+  uint64 agreed_cycle_start_timestamp_nanoseconds = 14;
+  // the observer's clock when its DataSource.Observe returned the values, as
+  // carried in the blob. Zero when the observation carries no blobs or the
+  // blob predates the field.
+  uint64 observed_timestamp_nanoseconds = 17;
+
+  // stream id => value as observed by this oracle
+  map<uint32, LLOStreamValue> stream_values = 9;
+
+  // observation votes to update channels
+  repeated uint32 remove_channel_ids = 11;
+  map<uint32, LLOChannelDefinitionProto> update_channel_definitions = 12;
+
+  // observation decode error if any
+  optional string decode_error = 16;
+}

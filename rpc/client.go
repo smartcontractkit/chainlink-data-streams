@@ -62,8 +62,9 @@ type client struct {
 	serverPubKey    ed25519.PublicKey
 	serverURL       string
 
-	conn   *grpc.ClientConn
-	client TransmitterClient
+	conn        *grpc.ClientConn
+	client      TransmitterClient
+	batchClient BatchTransmitterClient
 }
 
 type ClientOpts struct {
@@ -125,6 +126,7 @@ func (c *client) start(context.Context) error {
 	}
 	c.conn = clientConn
 	c.client = NewTransmitterClient(c.conn)
+	c.batchClient = NewBatchTransmitterClient(c.conn)
 	return nil
 }
 

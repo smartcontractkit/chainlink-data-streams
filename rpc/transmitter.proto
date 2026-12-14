@@ -9,6 +9,37 @@ service Transmitter {
     rpc LatestReport(LatestReportRequest) returns (LatestReportResponse);
 }
 
+// BatchTransmitter sends many reports per call. Every report keeps its own
+// result, so retry and dedupe work per report as with Transmitter.Transmit.
+service BatchTransmitter {
+    rpc TransmitBatch(TransmitBatchRequest) returns (TransmitBatchResponse);
+}
+
+enum BatchEncoding {
+    BATCH_ENCODING_NONE = 0;
+    BATCH_ENCODING_ZSTD = 1;
+}
+
+message TransmitBatchRequest {
+    BatchEncoding encoding = 1;
+    // Serialized ReportBatch, compressed per encoding.
+    bytes batch = 2;
+    // Size of the serialized ReportBatch before compression.
+    uint32 uncompressedSize = 3;
+}
+
+message ReportBatch {
+    repeated TransmitRequest reports = 1;
+}
+
+message TransmitBatchResponse {
+    // One entry per report, same order as ReportBatch.reports.
+    repeated TransmitResponse results = 1;
+    // Set when the whole batch was rejected before any report ran.
+    int32 code = 2;
+    string error = 3;
+}
+
 message TransmitRequest {
     bytes payload = 1;
     uint32 reportFormat = 2;

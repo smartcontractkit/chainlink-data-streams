@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	sync "sync"
+	"sync"
 	"time"
 
-	llocommon "github.com/smartcontractkit/chainlink-data-streams/llo/common"
 	"github.com/smartcontractkit/libocr/quorumhelper"
+
+	"github.com/smartcontractkit/chainlink-data-streams/llo/datasource"
+	"github.com/smartcontractkit/chainlink-data-streams/llo/protocol"
+	"github.com/smartcontractkit/chainlink-data-streams/llo/protocol/calculated"
 
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
@@ -17,17 +20,6 @@ import (
 	"github.com/smartcontractkit/libocr/offchainreporting2/types"
 	ocr2types "github.com/smartcontractkit/libocr/offchainreporting2/types"
 	"github.com/smartcontractkit/libocr/offchainreporting2plus/ocr3types"
-)
-
-var (
-	// ballastAlloc is a byte slice initialized to 1GB to reduce CPU cycles spent in garbage collection.
-	// The plugin's data source pipeline performs many small allocations, which can frequently trigger the GC
-	// and increase CPU usage during the mark phase. The ballast allocation is virtually addressed and does not
-	// consume physical memory unless accessed. Since the Go GC runs when the heap size doubles, this ensures
-	// GC is only triggered when the heap grows to 2GB.
-	ballastAlloc []byte
-	ballastOnce  sync.Once
-	ballastSz    int = 1e9 // 1GB
 )
 
 // OCR3.0 transport limits, reported in the v3.0 ReportingPluginInfo. The
@@ -42,54 +34,13 @@ const (
 	MaxReportLength      = ocr3types.MaxMaxReportLength
 )
 
-type DSOpts interface {
-	VerboseLogging() bool
-	SeqNr() uint64
-	OutCtx() ocr3types.OutcomeContext
-	ConfigDigest() ocr2types.ConfigDigest
-	ObservationTimestamp() time.Time
-	OutcomeCodec() OutcomeCodec
-}
-
-type dsOpts struct {
-	verboseLogging       bool
-	outCtx               ocr3types.OutcomeContext
-	configDigest         ocr2types.ConfigDigest
-	outcomeCodec         OutcomeCodec
-	observationTimestamp time.Time
-}
-
-func (o *dsOpts) VerboseLogging() bool {
-	return o.verboseLogging
-}
-
-func (o *dsOpts) SeqNr() uint64 {
-	return o.outCtx.SeqNr
-}
-
-func (o *dsOpts) OutCtx() ocr3types.OutcomeContext {
-	return o.outCtx
-}
-
-func (o *dsOpts) ConfigDigest() ocr2types.ConfigDigest {
-	return o.configDigest
-}
-
-func (o *dsOpts) ObservationTimestamp() time.Time {
-	return o.observationTimestamp
-}
-
-func (o *dsOpts) OutcomeCodec() OutcomeCodec {
-	return o.outcomeCodec
-}
-
-type DataSource interface {
-	// For each known streamID, Observe should set the observed value in the
-	// passed streamValues.
-	// If an observation fails, or the stream is unknown, no value should be
-	// set.
-	Observe(ctx context.Context, streamValues llocommon.StreamValues, opts DSOpts) error
-}
+// DSOpts and DataSource are the shared, version-agnostic data-source types.
+// Kept as aliases here so existing llov30.DSOpts / llov30.DataSource references
+// keep working. Lifecycle is carried directly via DSOpts.LifeCycleStage()
+// (decoded from the previous outcome at the Observe call site), so the data
+// source no longer needs OutCtx()/OutcomeCodec().
+type DSOpts = datasource.DSOpts
+type DataSource = datasource.DataSource
 
 type ShouldRetireCache interface { // reads asynchronously from onchain ConfigurationStore
 	// Should the protocol instance retire according to the configuration
@@ -155,20 +106,20 @@ var _ ocr3types.ReportingPluginFactory[llotypes.ReportInfo] = &PluginFactory{}
 
 type PluginFactoryParams struct {
 	Config
-	llocommon.PredecessorRetirementReportCache
+	protocol.PredecessorRetirementReportCache
 	ShouldRetireCache
-	llocommon.RetirementReportCodec
+	protocol.RetirementReportCodec
 	llotypes.ChannelDefinitionCache
 	DataSource
 	logger.Logger
-	llocommon.OnchainConfigCodec
-	ReportCodecs map[llotypes.ReportFormat]llocommon.ReportCodec
+	protocol.OnchainConfigCodec
+	ReportCodecs map[llotypes.ReportFormat]protocol.ReportCodec
 	// LLOOutcomeTelemetryCh if set will be used to send one telemetry struct per
 	// round in the Outcome stage
-	OutcomeTelemetryCh chan<- *llocommon.LLOOutcomeTelemetry
+	OutcomeTelemetryCh chan<- *protocol.LLOOutcomeTelemetry
 	// ReportTelemetryCh if set will be used to send one telemetry struct per
 	// transmissible report in the Report stage
-	ReportTelemetryCh chan<- *llocommon.LLOReportTelemetry
+	ReportTelemetryCh chan<- *protocol.LLOReportTelemetry
 	// DonID is optional and used only for telemetry and logging
 	DonID uint32
 }
@@ -192,7 +143,7 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 	if err != nil {
 		return nil, ocr3types.ReportingPluginInfo{}, fmt.Errorf("NewReportingPlugin failed to decode onchain config; got: 0x%x (len: %d); %w", cfg.OnchainConfig, len(cfg.OnchainConfig), err)
 	}
-	offchainConfig, err := llocommon.DecodeOffchainConfig(cfg.OffchainConfig)
+	offchainConfig, err := protocol.DecodeOffchainConfig(cfg.OffchainConfig)
 	if err != nil {
 		return nil, ocr3types.ReportingPluginInfo{}, fmt.Errorf("NewReportingPlugin failed to decode offchain config; got: 0x%x (len: %d); %w", cfg.OffchainConfig, len(cfg.OffchainConfig), err)
 	}
@@ -207,42 +158,45 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 	}
 
 	// Initialize the memory ballast
-	ballastOnce.Do(func() {
-		ballastAlloc = make([]byte, ballastSz)
-	})
+	protocol.InitMemoryBallast()
 
 	return &Plugin{
-			f.Config,
-			onchainConfig.PredecessorConfigDigest,
-			cfg.ConfigDigest,
-			f.PredecessorRetirementReportCache,
-			f.ShouldRetireCache,
-			f.ChannelDefinitionCache,
-			f.DataSource,
-			l,
-			cfg.N,
-			cfg.F,
-			obsCodec,
-			GetOutcomeCodec(offchainConfig),
-			f.RetirementReportCodec,
-			f.ReportCodecs,
-			f.OutcomeTelemetryCh,
-			f.ReportTelemetryCh,
-			f.DonID,
-			llocommon.NewOptsCache(),
-			cfg.MaxDurationObservation,
-			offchainConfig.ProtocolVersion,
-			offchainConfig.DefaultMinReportIntervalNanoseconds,
-		}, ocr3types.ReportingPluginInfo{
-			Name: "LLO",
-			Limits: ocr3types.ReportingPluginLimits{
-				MaxQueryLength:       0,
-				MaxObservationLength: MaxObservationLength,
-				MaxOutcomeLength:     MaxOutcomeLength,
-				MaxReportLength:      MaxReportLength,
-				MaxReportCount:       llocommon.MaxReportCount,
-			},
-		}, nil
+		f.Config,
+		onchainConfig.PredecessorConfigDigest,
+		cfg.ConfigDigest,
+		f.PredecessorRetirementReportCache,
+		f.ShouldRetireCache,
+		f.ChannelDefinitionCache,
+		f.DataSource,
+		l,
+		cfg.N,
+		cfg.F,
+		obsCodec,
+		GetOutcomeCodec(offchainConfig),
+		f.RetirementReportCodec,
+		f.ReportCodecs,
+		f.OutcomeTelemetryCh,
+		f.ReportTelemetryCh,
+		f.DonID,
+		protocol.NewOptsCache(),
+		sync.Mutex{},
+		protocol.NewOptsCache(),
+		cfg.MaxDurationObservation,
+		offchainConfig.ProtocolVersion,
+		offchainConfig.DefaultMinReportIntervalNanoseconds,
+		calculated.NewExpressionPins(),
+		protocol.NewChannelAnalysisCache(),
+		previousChannelDefinitions{},
+	}, ocr3types.ReportingPluginInfo{
+		Name: "LLO",
+		Limits: ocr3types.ReportingPluginLimits{
+			MaxQueryLength:       0,
+			MaxObservationLength: MaxObservationLength,
+			MaxOutcomeLength:     MaxOutcomeLength,
+			MaxReportLength:      MaxReportLength,
+			MaxReportCount:       protocol.MaxReportCount,
+		},
+	}, nil
 }
 
 var _ ocr3types.ReportingPlugin[llotypes.ReportInfo] = &Plugin{}
@@ -251,7 +205,7 @@ type Plugin struct {
 	Config                           Config
 	PredecessorConfigDigest          *types.ConfigDigest
 	ConfigDigest                     types.ConfigDigest
-	PredecessorRetirementReportCache llocommon.PredecessorRetirementReportCache
+	PredecessorRetirementReportCache protocol.PredecessorRetirementReportCache
 	ShouldRetireCache                ShouldRetireCache
 	ChannelDefinitionCache           llotypes.ChannelDefinitionCache
 	DataSource                       DataSource
@@ -260,12 +214,22 @@ type Plugin struct {
 	F                                int
 	ObservationCodec                 ObservationCodec
 	OutcomeCodec                     OutcomeCodec
-	RetirementReportCodec            llocommon.RetirementReportCodec
-	ReportCodecs                     map[llotypes.ReportFormat]llocommon.ReportCodec
-	OutcomeTelemetryCh               chan<- *llocommon.LLOOutcomeTelemetry
-	ReportTelemetryCh                chan<- *llocommon.LLOReportTelemetry
+	RetirementReportCodec            protocol.RetirementReportCodec
+	ReportCodecs                     map[llotypes.ReportFormat]protocol.ReportCodec
+	OutcomeTelemetryCh               chan<- *protocol.LLOOutcomeTelemetry
+	ReportTelemetryCh                chan<- *protocol.LLOReportTelemetry
 	DonID                            uint32
-	OptsCache                        *llocommon.OptsCache // must be non-nil; set by NewReportingPlugin or by tests that exercise Outcome/Reports
+	OptsCache                        *protocol.OptsCache // must be non-nil; set by NewReportingPlugin or by tests that exercise Outcome/Reports
+
+	// reportsOptsCache memoizes opts decoding for Reports() across rounds. It is
+	// deliberately separate from OptsCache, which Outcome() owns and mutates
+	// from its own goroutine, and it is synced to the committed outcome's
+	// channel definitions on every call so that it cannot go stale. reportsMu
+	// guards it and serializes Reports(), which libocr may invoke concurrently
+	// for different sequence numbers. Lazily initialized, so a hand-built
+	// Plugin needs no extra setup.
+	reportsMu        sync.Mutex
+	reportsOptsCache *protocol.OptsCache
 
 	// From ReportingPluginConfig
 	MaxDurationObservation time.Duration
@@ -273,6 +237,26 @@ type Plugin struct {
 	// From offchain config
 	ProtocolVersion                     uint32
 	DefaultMinReportIntervalNanoseconds uint64
+
+	// ExpressionPins keeps the expressions this instance evaluates in the
+	// shared analysis cache, so expressions analyzed for admission and peer
+	// validation cannot evict their compiled programs. May be nil, in which
+	// case nothing is pinned.
+	ExpressionPins *calculated.ExpressionPins
+
+	// ChannelAnalysisCache memoizes the per-definition verification checks, whose
+	// cost is dominated by decoding channel opts. Verification runs over largely
+	// identical sets several times per round: the committed and the desired
+	// definitions in Observation, and the merged set of each update carrying
+	// observation in ValidateObservation, which a follower runs serially before
+	// Outcome. Only Observation records entries: ValidateObservation reads
+	// through a read-only view, so peers cannot evict them. May be nil, in which
+	// case nothing is memoized.
+	ChannelAnalysisCache *protocol.ChannelAnalysisCache
+
+	// previousDefinitions memoizes the channel definitions ValidateObservation
+	// decodes from the previous outcome. The zero value is ready to use.
+	previousDefinitions previousChannelDefinitions
 }
 
 // Query creates a Query that is sent from the leader to all follower nodes
@@ -324,28 +308,37 @@ func (p *Plugin) ValidateObservation(ctx context.Context, outctx ocr3types.Outco
 
 	observation, err := p.ObservationCodec.Decode(ao.Observation)
 	if err != nil {
-		return fmt.Errorf("Observation decode error (got: 0x%x): %w", ao.Observation, err)
+		// NOTE: deliberately does not echo the payload; ao.Observation is
+		// untrusted and up to MaxObservationLength bytes.
+		return fmt.Errorf("Observation decode error (len: %d): %w", len(ao.Observation), err)
 	}
 
 	if p.PredecessorConfigDigest == nil && len(observation.AttestedPredecessorRetirement) != 0 {
 		return errors.New("AttestedPredecessorRetirement is not empty even though this instance has no predecessor")
 	}
 
-	if len(observation.UpdateChannelDefinitions) > llocommon.MaxObservationUpdateChannelDefinitionsLength {
-		return fmt.Errorf("UpdateChannelDefinitions is too long: %v vs %v", len(observation.UpdateChannelDefinitions), llocommon.MaxObservationUpdateChannelDefinitionsLength)
+	if len(observation.UpdateChannelDefinitions) > protocol.MaxObservationUpdateChannelDefinitionsLength {
+		return fmt.Errorf("UpdateChannelDefinitions is too long: %v vs %v", len(observation.UpdateChannelDefinitions), protocol.MaxObservationUpdateChannelDefinitionsLength)
 	}
 
-	if len(observation.RemoveChannelIDs) > llocommon.MaxObservationRemoveChannelIDsLength {
-		return fmt.Errorf("RemoveChannelIDs is too long: %v vs %v", len(observation.RemoveChannelIDs), llocommon.MaxObservationRemoveChannelIDsLength)
+	if len(observation.RemoveChannelIDs) > protocol.MaxObservationRemoveChannelIDsLength {
+		return fmt.Errorf("RemoveChannelIDs is too long: %v vs %v", len(observation.RemoveChannelIDs), protocol.MaxObservationRemoveChannelIDsLength)
 	}
 
+	// Only the baseline checks run here. A definition is installed on more than
+	// f votes for its exact hash, so at least one honest oracle must have voted
+	// for it, and an honest oracle only votes for what its own admission-time
+	// verification accepted (see voteOnChannels). Repeating the admission-only
+	// checks here would add nothing, and would make oracles running different
+	// versions of those checks disagree on whether an observation is valid.
 	defsForVerify := observation.UpdateChannelDefinitions
 	if len(observation.UpdateChannelDefinitions) > 0 && outctx.SeqNr > 1 {
-		prevOutcome, prevErr := p.OutcomeCodec.Decode(outctx.PreviousOutcome)
+		prevDefs, prevErr := p.previousDefinitions.get(p.OutcomeCodec, outctx.PreviousOutcome)
 		if prevErr != nil {
 			return fmt.Errorf("failed to decode previous outcome for channel definition validation: %w", prevErr)
 		}
-		merged := maps.Clone(prevOutcome.ChannelDefinitions)
+		// prevDefs is shared across calls, so merge into a copy.
+		merged := maps.Clone(prevDefs)
 		if merged == nil {
 			merged = make(llotypes.ChannelDefinitions)
 		}
@@ -355,19 +348,19 @@ func (p *Plugin) ValidateObservation(ctx context.Context, outctx ocr3types.Outco
 		defsForVerify = merged
 	}
 
-	if err := llocommon.VerifyChannelDefinitions(p.ReportCodecs, defsForVerify); err != nil {
+	if err := protocol.VerifyChannelDefinitionsWithCache(p.ReportCodecs, defsForVerify, p.ChannelAnalysisCache.ReadOnly()); err != nil {
 		return fmt.Errorf("UpdateChannelDefinitions is invalid: %w", err)
 	}
 
-	if len(observation.StreamValues) > llocommon.MaxObservationStreamValuesLength {
-		return fmt.Errorf("StreamValues is too long: %v vs %v", len(observation.StreamValues), llocommon.MaxObservationStreamValuesLength)
+	if len(observation.StreamValues) > protocol.MaxObservationStreamValuesLength {
+		return fmt.Errorf("StreamValues is too long: %v vs %v", len(observation.StreamValues), protocol.MaxObservationStreamValuesLength)
 	}
 
 	for _, streamValue := range observation.StreamValues {
 		switch v := streamValue.(type) {
-		case *llocommon.TimestampedStreamValue:
+		case *protocol.TimestampedStreamValue:
 			switch v.StreamValue.Type() {
-			case llocommon.LLOStreamValue_Decimal:
+			case protocol.LLOStreamValue_Decimal:
 			default:
 				return fmt.Errorf("nested stream value on TimestampedStreamValue must be a Decimal, got: %v", v.StreamValue.Type())
 			}
@@ -437,5 +430,6 @@ func (p *Plugin) ObservationQuorum(ctx context.Context, outctx ocr3types.Outcome
 }
 
 func (p *Plugin) Close() error {
+	p.ExpressionPins.Release()
 	return nil
 }

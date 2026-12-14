@@ -4,9 +4,10 @@ import (
 	"context"
 	"fmt"
 
-	llocommon "github.com/smartcontractkit/chainlink-data-streams/llo/common"
 	"github.com/smartcontractkit/libocr/offchainreporting2/types"
 	"github.com/smartcontractkit/libocr/offchainreporting2plus/ocr3types"
+
+	protocol "github.com/smartcontractkit/chainlink-data-streams/llo/protocol"
 
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
 )
@@ -22,9 +23,31 @@ func (p *Plugin) reports(ctx context.Context, seqNr uint64, rawOutcome ocr3types
 		return nil, fmt.Errorf("error unmarshalling outcome: %w", err)
 	}
 
+	// Decode channel opts from this outcome's channel definitions rather than
+	// from p.OptsCache.
+	//
+	// p.OptsCache is node-local state populated only by Outcome(), but libocr
+	// can call Reports() for a committed outcome this node never computed
+	// itself. p.OptsCache is then empty, opts-dependent report codecs fail, and the
+	// channel is skipped, so it emits a different report set than its peers.
+	//
+	// reportsOptsCache is reserved for Reports() and synced to this outcome's
+	// channel definitions by content, which keeps Reports() a pure function of
+	// (seqNr, outcome) while still memoizing the JSON decoding across rounds.
+	// The lock is held for the remainder of the call: two concurrent Reports()
+	// calls syncing the same cache to different outcomes would otherwise read
+	// each other's channel definitions.
+	p.reportsMu.Lock()
+	defer p.reportsMu.Unlock()
+	if p.reportsOptsCache == nil {
+		p.reportsOptsCache = protocol.NewOptsCache()
+	}
+	optsCache := p.reportsOptsCache
+	optsCache.SyncTo(outcome.ChannelDefinitions)
+
 	rwis := []ocr3types.ReportPlus[llotypes.ReportInfo]{}
 
-	if outcome.LifeCycleStage == llocommon.LifeCycleStageRetired {
+	if outcome.LifeCycleStage == protocol.LifeCycleStageRetired {
 		// if we're retired, emit special retirement report to transfer
 		// ValidAfterNanoseconds part of state to the new protocol instance for a
 		// "gapless" handover
@@ -40,14 +63,14 @@ func (p *Plugin) reports(ctx context.Context, seqNr uint64, rawOutcome ocr3types
 			ReportWithInfo: ocr3types.ReportWithInfo[llotypes.ReportInfo]{
 				Report: encoded,
 				Info: llotypes.ReportInfo{
-					LifeCycleStage: llocommon.LifeCycleStageRetired,
+					LifeCycleStage: protocol.LifeCycleStageRetired,
 					ReportFormat:   llotypes.ReportFormatRetirement,
 				},
 			},
 		})
 	}
 
-	reportableChannels, unreportableChannels := outcome.ReportableChannels(p.ProtocolVersion, p.DefaultMinReportIntervalNanoseconds, p.OptsCache)
+	reportableChannels, unreportableChannels := outcome.ReportableChannels(p.ProtocolVersion, p.DefaultMinReportIntervalNanoseconds, optsCache)
 	if p.Config.VerboseLogging {
 		p.Logger.Debugw("Reportable channels", "lifeCycleStage", outcome.LifeCycleStage, "reportableChannels", reportableChannels, "unreportableChannels", unreportableChannels, "stage", "Report", "seqNr", seqNr)
 	}
@@ -56,7 +79,7 @@ func (p *Plugin) reports(ctx context.Context, seqNr uint64, rawOutcome ocr3types
 		cd := outcome.ChannelDefinitions[cid]
 
 		if cd.ReportFormat == llotypes.ReportFormatHistoryBackfill {
-			tsNanos, rawTS, opts, uerr := SelectBackfillCandidate(&outcome, cid)
+			tsNanos, rawTS, opts, uerr := SelectBackfillCandidate(&outcome, cid, optsCache)
 			if uerr != nil {
 				p.Logger.Warnw("backfill channel was reportable but selection failed", "channelID", cid, "err", uerr, "stage", "Report", "seqNr", seqNr)
 				continue
@@ -67,12 +90,12 @@ func (p *Plugin) reports(ctx context.Context, seqNr uint64, rawOutcome ocr3types
 				continue
 			}
 			row := opts.Observations[rawTS]
-			values, err := llocommon.BuildBackfillStreamValues(targetCD, row)
+			values, err := protocol.BuildBackfillStreamValues(targetCD, row)
 			if err != nil {
 				p.Logger.Warnw("Error building backfill stream values", "err", err, "channelID", cid, "stage", "Report", "seqNr", seqNr)
 				continue
 			}
-			resNanos, err := llocommon.ReportTimestampResolutionNanos(targetCD)
+			resNanos, err := protocol.ReportTimestampResolutionNanos(targetCD)
 			if err != nil {
 				p.Logger.Warnw("Error resolving history_backfill report timestamp resolution", "err", err, "channelID", cid, "stage", "Report", "seqNr", seqNr)
 				continue
@@ -82,14 +105,14 @@ func (p *Plugin) reports(ctx context.Context, seqNr uint64, rawOutcome ocr3types
 			if tsNanos >= resNanos {
 				validAfter = tsNanos - resNanos
 			}
-			report := llocommon.Report{
+			report := protocol.Report{
 				ConfigDigest:                    p.ConfigDigest,
 				SeqNr:                           seqNr,
 				ChannelID:                       cid,
 				ValidAfterNanoseconds:           validAfter,
 				ObservationTimestampNanoseconds: tsNanos,
 				Values:                          values,
-				Specimen:                        outcome.LifeCycleStage != llocommon.LifeCycleStageProduction,
+				Specimen:                        outcome.LifeCycleStage != protocol.LifeCycleStageProduction,
 			}
 			reportForEncode := report
 			reportForEncode.ChannelID = opts.TargetChannelID
@@ -104,7 +127,7 @@ func (p *Plugin) reports(ctx context.Context, seqNr uint64, rawOutcome ocr3types
 				p.Logger.Warnw("Error encoding report", "lifeCycleStage", outcome.LifeCycleStage, "reportFormat", targetCD.ReportFormat, "err", fmt.Errorf("codec missing for ReportFormat=%q", targetCD.ReportFormat), "channelID", cid, "stage", "Report", "seqNr", seqNr)
 				continue
 			}
-			encoded, err := codec.Encode(reportForEncode, targetCD, p.OptsCache)
+			encoded, err := codec.Encode(reportForEncode, targetCD, optsCache)
 			if err != nil {
 				p.Logger.Warnw("Error encoding report", "lifeCycleStage", outcome.LifeCycleStage, "reportFormat", targetCD.ReportFormat, "err", err, "channelID", cid, "stage", "Report", "seqNr", seqNr)
 				continue
@@ -121,26 +144,26 @@ func (p *Plugin) reports(ctx context.Context, seqNr uint64, rawOutcome ocr3types
 			continue
 		}
 
-		values := make([]llocommon.StreamValue, 0, len(cd.Streams))
+		values := make([]protocol.StreamValue, 0, len(cd.Streams))
 		for _, strm := range cd.Streams {
 			values = append(values, outcome.StreamAggregates[strm.StreamID][strm.Aggregator])
 		}
 
-		report := llocommon.Report{
+		report := protocol.Report{
 			ConfigDigest:                    p.ConfigDigest,
 			SeqNr:                           seqNr,
 			ChannelID:                       cid,
 			ValidAfterNanoseconds:           outcome.ValidAfterNanoseconds[cid],
 			ObservationTimestampNanoseconds: outcome.ObservationTimestampNanoseconds,
 			Values:                          values,
-			Specimen:                        outcome.LifeCycleStage != llocommon.LifeCycleStageProduction,
+			Specimen:                        outcome.LifeCycleStage != protocol.LifeCycleStageProduction,
 		}
 
 		if p.Config.VerboseLogging {
 			p.Logger.Debugw("Emitting report", "lifeCycleStage", outcome.LifeCycleStage, "channelID", cid, "report", report, "stage", "Report", "seqNr", seqNr)
 		}
 
-		encoded, err := p.encodeReport(report, cd)
+		encoded, err := p.encodeReport(report, cd, optsCache)
 		if err != nil {
 			p.Logger.Warnw("Error encoding report", "lifeCycleStage", outcome.LifeCycleStage, "reportFormat", cd.ReportFormat, "err", err, "channelID", cid, "stage", "Report", "seqNr", seqNr)
 			continue
@@ -163,16 +186,16 @@ func (p *Plugin) reports(ctx context.Context, seqNr uint64, rawOutcome ocr3types
 	return rwis, nil
 }
 
-func (p *Plugin) encodeReport(r llocommon.Report, cd llotypes.ChannelDefinition) (types.Report, error) {
+func (p *Plugin) encodeReport(r protocol.Report, cd llotypes.ChannelDefinition, optsCache *protocol.OptsCache) (types.Report, error) {
 	codec, exists := p.ReportCodecs[cd.ReportFormat]
 	if !exists {
 		return nil, fmt.Errorf("codec missing for ReportFormat=%q", cd.ReportFormat)
 	}
 	p.captureReportTelemetry(r, cd)
-	return codec.Encode(r, cd, p.OptsCache)
+	return codec.Encode(r, cd, optsCache)
 }
 
-func (p *Plugin) captureReportTelemetry(r llocommon.Report, cd llotypes.ChannelDefinition) {
+func (p *Plugin) captureReportTelemetry(r protocol.Report, cd llotypes.ChannelDefinition) {
 	if p.ReportTelemetryCh != nil {
 		rt, err := makeReportTelemetry(r, cd, p.DonID)
 		if err != nil {
@@ -187,26 +210,26 @@ func (p *Plugin) captureReportTelemetry(r llocommon.Report, cd llotypes.ChannelD
 	}
 }
 
-func makeReportTelemetry(r llocommon.Report, cd llotypes.ChannelDefinition, donID uint32) (*llocommon.LLOReportTelemetry, error) {
-	streams := make([]*llocommon.LLOStreamDefinition, len(cd.Streams))
+func makeReportTelemetry(r protocol.Report, cd llotypes.ChannelDefinition, donID uint32) (*protocol.LLOReportTelemetry, error) {
+	streams := make([]*protocol.LLOStreamDefinition, len(cd.Streams))
 	for i, s := range cd.Streams {
-		streams[i] = &llocommon.LLOStreamDefinition{
+		streams[i] = &protocol.LLOStreamDefinition{
 			StreamID:   s.StreamID,
 			Aggregator: uint32(s.Aggregator),
 		}
 	}
-	svs := make([]*llocommon.LLOStreamValue, len(r.Values))
+	svs := make([]*protocol.LLOStreamValue, len(r.Values))
 	for i, v := range r.Values {
 		b, err := v.MarshalBinary()
 		if err != nil {
 			return nil, fmt.Errorf("error marshalling stream value: %w", err)
 		}
-		svs[i] = &llocommon.LLOStreamValue{
+		svs[i] = &protocol.LLOStreamValue{
 			Type:  v.Type(),
 			Value: b,
 		}
 	}
-	rt := &llocommon.LLOReportTelemetry{
+	rt := &protocol.LLOReportTelemetry{
 		ChannelId:                       r.ChannelID,
 		ValidAfterNanoseconds:           r.ValidAfterNanoseconds,
 		ObservationTimestampNanoseconds: r.ObservationTimestampNanoseconds,

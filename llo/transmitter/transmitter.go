@@ -2,8 +2,8 @@ package transmitter
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"runtime/debug"
 	"sync"
 
 	"github.com/smartcontractkit/libocr/offchainreporting2plus/ocr3types"
@@ -12,14 +12,14 @@ import (
 	ocrtypes "github.com/smartcontractkit/libocr/offchainreporting2plus/types"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/smartcontractkit/chainlink-common/pkg/capabilities/registry"
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
 	"github.com/smartcontractkit/chainlink-common/pkg/services"
-	coretypes "github.com/smartcontractkit/chainlink-common/pkg/types/core"
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
-	mercurytransmitter "github.com/smartcontractkit/chainlink-data-streams/llo/transmitter/de"
 
-	"github.com/smartcontractkit/chainlink-data-streams/llo/config"
-	"github.com/smartcontractkit/chainlink-data-streams/llo/cre"
+	"github.com/smartcontractkit/chainlink-data-streams/llo/pluginconfig"
+	"github.com/smartcontractkit/chainlink-data-streams/llo/protocol"
+	mercurytransmitter "github.com/smartcontractkit/chainlink-data-streams/llo/transmitter/dataengine"
 )
 
 // LLO Transmitter implementation, based on
@@ -47,6 +47,7 @@ type TransmitterRetirementReportCacheWriter interface {
 }
 
 type onTransmit struct {
+	lggr      logger.Logger
 	mu        sync.RWMutex
 	listeners []func(digest types.ConfigDigest, seqNr uint64)
 }
@@ -61,8 +62,21 @@ func (o *onTransmit) notify(digest types.ConfigDigest, seqNr uint64) {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 	for _, listener := range o.listeners {
-		go listener(digest, seqNr)
+		go o.notifyOne(listener, digest, seqNr)
 	}
+}
+
+// notifyOne isolates a listener from the rest of the process: listeners run on
+// their own goroutines, so an unrecovered panic in one would crash the plugin.
+func (o *onTransmit) notifyOne(listener func(digest types.ConfigDigest, seqNr uint64), digest types.ConfigDigest, seqNr uint64) {
+	defer func() {
+		if r := recover(); r != nil {
+			if o.lggr != nil {
+				o.lggr.Errorw("Transmit listener panicked", "panic", r, "digest", digest, "seqNr", seqNr, "stacktrace", string(debug.Stack()))
+			}
+		}
+	}()
+	listener(digest, seqNr)
 }
 
 type transmitter struct {
@@ -82,9 +96,9 @@ type TransmitterOpts struct {
 	VerboseLogging         bool
 	FromAccount            string
 	MercuryTransmitterOpts *mercurytransmitter.Opts
-	Subtransmitters        []config.TransmitterConfig
+	Subtransmitters        []pluginconfig.TransmitterConfig
 	RetirementReportCache  TransmitterRetirementReportCacheWriter
-	CapabilitiesRegistry   coretypes.CapabilitiesRegistry
+	CapabilitiesRegistry   registry.CapabilitiesRegistry
 }
 
 // The transmitter will handle starting and stopping the subtransmitters
@@ -97,26 +111,6 @@ func NewTransmitter(opts TransmitterOpts) (Transmitter, error) {
 			mercurytransmitter.New(*opts.MercuryTransmitterOpts),
 		)
 	}
-	for _, cfg := range opts.Subtransmitters {
-		switch cfg.Type {
-		case config.TransmitterTypeCRE:
-			var creTransmitterCfg cre.TransmitterConfig
-			err := json.Unmarshal(cfg.Opts, &creTransmitterCfg)
-			if err != nil {
-				return nil, fmt.Errorf("failed to unmarshal CRE transmitter config: %w", err)
-			}
-			creTransmitterCfg.Logger = opts.Lggr
-			creTransmitterCfg.CapabilitiesRegistry = opts.CapabilitiesRegistry
-			creTransmitterCfg.DonID = opts.DonID
-			creTransmitter, err := creTransmitterCfg.NewTransmitter()
-			if err != nil {
-				return nil, fmt.Errorf("failed to create CRE transmitter: %w", err)
-			}
-			subTransmitters = append(subTransmitters, creTransmitter)
-		default:
-			return nil, fmt.Errorf("unknown transmitter type: %s", cfg.Type)
-		}
-	}
 	return &transmitter{
 		services.StateMachine{},
 		opts.Lggr,
@@ -124,7 +118,7 @@ func NewTransmitter(opts TransmitterOpts) (Transmitter, error) {
 		opts.FromAccount,
 		subTransmitters,
 		opts.RetirementReportCache,
-		&onTransmit{},
+		&onTransmit{lggr: opts.Lggr},
 	}, nil
 }
 
@@ -181,6 +175,12 @@ func (t *transmitter) Transmit(
 		return nil
 	}
 	t.notify(digest, seqNr)
+
+	if protocol.IsStagingMarker(report.Info, report.Report) {
+		// The staging marker is never transmitted. It exists to drive the
+		// notification above, which flushes the telemetry buffered for seqNr.
+		return nil
+	}
 
 	g := new(errgroup.Group)
 	for _, st := range t.subTransmitters {

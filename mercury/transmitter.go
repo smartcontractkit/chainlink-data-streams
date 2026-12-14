@@ -24,8 +24,6 @@ import (
 	"github.com/smartcontractkit/libocr/offchainreporting2plus/chains/evmutil"
 	ocrtypes "github.com/smartcontractkit/libocr/offchainreporting2plus/types"
 
-	capStreams "github.com/smartcontractkit/chainlink-common/pkg/capabilities/datastreams"
-	"github.com/smartcontractkit/chainlink-common/pkg/capabilities/triggers"
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
 	"github.com/smartcontractkit/chainlink-common/pkg/services"
 	"github.com/smartcontractkit/chainlink-common/pkg/types/mercury"
@@ -116,7 +114,6 @@ type mercuryTransmitter struct {
 
 	codec                 TransmitterReportDecoder
 	benchmarkPriceDecoder BenchmarkPriceDecoder
-	triggerCapability     *triggers.MercuryTriggerService
 
 	feedID      mercury.FeedID
 	jobID       int32
@@ -143,6 +140,19 @@ func getPayloadTypes() abi.Arguments {
 		{Name: "rawSs", Type: mustNewType("bytes32[]")},
 		{Name: "rawVs", Type: mustNewType("bytes32")},
 	})
+}
+
+// DefaultTransmitTimeout is used when the configured transmit timeout is
+// non-positive, which would otherwise produce an already-expired context and
+// spin the transmit loop.
+const DefaultTransmitTimeout = 1 * time.Second
+
+func clampTransmitTimeout(lggr logger.SugaredLogger, d time.Duration) time.Duration {
+	if d <= 0 {
+		lggr.Warnw("TransmitTimeout is non-positive; falling back to default", "configured", d, "default", DefaultTransmitTimeout)
+		return DefaultTransmitTimeout
+	}
+	return d
 }
 
 type server struct {
@@ -288,7 +298,7 @@ const TransmitQueueMaxSize = 10_000 // hardcode this for legacy transmitter sinc
 func newServer(lggr logger.Logger, cfg TransmitterConfig, client wsrpc.Client, pm *PersistenceManager, serverURL, feedIDHex string) *server {
 	return &server{
 		logger.Sugared(lggr),
-		cfg.TransmitTimeout(),
+		clampTransmitTimeout(logger.Sugared(lggr), cfg.TransmitTimeout()),
 		client,
 		pm,
 		NewTransmitQueue(lggr, serverURL, feedIDHex, TransmitQueueMaxSize, pm),
@@ -303,7 +313,7 @@ func newServer(lggr logger.Logger, cfg TransmitterConfig, client wsrpc.Client, p
 	}
 }
 
-func NewTransmitter(lggr logger.Logger, cfg TransmitterConfig, clients map[string]wsrpc.Client, fromAccountHex string, jobID int32, feedID [32]byte, orm ORM, codec TransmitterReportDecoder, benchmarkPriceDecoder BenchmarkPriceDecoder, triggerCapability *triggers.MercuryTriggerService) *mercuryTransmitter {
+func NewTransmitter(lggr logger.Logger, cfg TransmitterConfig, clients map[string]wsrpc.Client, fromAccountHex string, jobID int32, feedID [32]byte, orm ORM, codec TransmitterReportDecoder, benchmarkPriceDecoder BenchmarkPriceDecoder) *mercuryTransmitter {
 	sugared := logger.Sugared(lggr)
 	feedIDHex := fmt.Sprintf("0x%x", feedID[:])
 	servers := make(map[string]*server, len(clients))
@@ -320,7 +330,6 @@ func NewTransmitter(lggr logger.Logger, cfg TransmitterConfig, clients map[strin
 		servers,
 		codec,
 		benchmarkPriceDecoder,
-		triggerCapability,
 		feedID,
 		jobID,
 		fromAccountHex,
@@ -397,35 +406,9 @@ func (mt *mercuryTransmitter) HealthReport() map[string]error {
 	return report
 }
 
-func (mt *mercuryTransmitter) sendToTrigger(report ocrtypes.Report, rawReportCtx [3][32]byte, signatures []ocrtypes.AttributedOnchainSignature) error {
-	rawSignatures := [][]byte{}
-	for _, sig := range signatures {
-		rawSignatures = append(rawSignatures, sig.Signature)
-	}
-
-	reportContextFlat := []byte{}
-	reportContextFlat = append(reportContextFlat, rawReportCtx[0][:]...)
-	reportContextFlat = append(reportContextFlat, rawReportCtx[1][:]...)
-	reportContextFlat = append(reportContextFlat, rawReportCtx[2][:]...)
-
-	converted := capStreams.FeedReport{
-		FeedID:        mt.feedID.Hex(),
-		FullReport:    report,
-		ReportContext: reportContextFlat,
-		Signatures:    rawSignatures,
-		// NOTE: Skipping fields derived from FullReport, they will be filled out at a later stage
-		// after decoding and validating signatures.
-	}
-	return mt.triggerCapability.ProcessReport([]capStreams.FeedReport{converted})
-}
-
 // Transmit sends the report to the on-chain smart contract's Transmit method.
 func (mt *mercuryTransmitter) Transmit(ctx context.Context, reportCtx ocrtypes.ReportContext, report ocrtypes.Report, signatures []ocrtypes.AttributedOnchainSignature) error {
 	rawReportCtx := evmutil.RawReportContext(reportCtx)
-	if mt.triggerCapability != nil {
-		// Acting as a Capability - send report to trigger service and exit.
-		return mt.sendToTrigger(report, rawReportCtx, signatures)
-	}
 
 	var rs [][32]byte
 	var ss [][32]byte

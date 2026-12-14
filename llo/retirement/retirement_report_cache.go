@@ -14,7 +14,7 @@ import (
 	"github.com/smartcontractkit/chainlink-common/pkg/services"
 	"github.com/smartcontractkit/chainlink-common/pkg/sqlutil"
 
-	"github.com/smartcontractkit/chainlink-data-streams/llo/reportcodecs/retirement"
+	"github.com/smartcontractkit/chainlink-data-streams/llo/protocol"
 )
 
 // RetirementReportCacheReader is used by the plugin-scoped
@@ -90,14 +90,14 @@ func (r *retirementReportCache) StoreAttestedRetirementReport(ctx context.Contex
 	}
 	r.mu.RUnlock()
 
-	pbSigs := make([]*retirement.AttributedOnchainSignature, len(sigs))
+	pbSigs := make([]*protocol.AttributedOnchainSignature, len(sigs))
 	for i, s := range sigs {
-		pbSigs[i] = &retirement.AttributedOnchainSignature{
+		pbSigs[i] = &protocol.AttributedOnchainSignature{
 			Signer:    uint32(s.Signer),
 			Signature: s.Signature,
 		}
 	}
-	attestedRetirementReport := retirement.AttestedRetirementReport{
+	attestedRetirementReport := protocol.AttestedRetirementReport{
 		RetirementReport: retirementReport,
 		SeqNr:            seqNr,
 		Sigs:             pbSigs,
@@ -127,6 +127,10 @@ func (r *retirementReportCache) StoreConfig(ctx context.Context, cd ocr2types.Co
 	}
 	r.mu.RUnlock()
 
+	if err := r.orm.StoreConfig(ctx, cd, signers, f); err != nil {
+		return fmt.Errorf("StoreConfig failed; failed to persist to ORM: %w", err)
+	}
+
 	r.mu.Lock()
 	r.configs[cd] = Config{
 		Digest:  cd,
@@ -135,7 +139,7 @@ func (r *retirementReportCache) StoreConfig(ctx context.Context, cd ocr2types.Co
 	}
 	r.mu.Unlock()
 
-	return r.orm.StoreConfig(ctx, cd, signers, f)
+	return nil
 }
 
 func (r *retirementReportCache) AttestedRetirementReport(predecessorConfigDigest ocr2types.ConfigDigest) ([]byte, bool) {
