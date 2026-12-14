@@ -49,6 +49,27 @@ type MercuryTransmitter interface {
 	ReaperMaxAge() time.Duration
 }
 
+// BatchConfig turns on batched transmission. A transmitter Config that also
+// implements it sends reports with BatchTransmitter.TransmitBatch while
+// TransmitBatchEnabled is true. Zero values fall back to the defaults below.
+type BatchConfig interface {
+	TransmitBatchEnabled() bool
+	// TransmitBatchMaxReports limits the reports per batch.
+	TransmitBatchMaxReports() uint32
+	// TransmitBatchMaxBytes limits the serialized batch before compression.
+	TransmitBatchMaxBytes() uint32
+	// TransmitBatchLinger is the most a transmit loop waits to fill a batch
+	// after its first report. Zero sends what is queued.
+	TransmitBatchLinger() time.Duration
+	// TransmitBatchCompression is "zstd" or "none".
+	TransmitBatchCompression() string
+}
+
+const (
+	DefaultTransmitBatchMaxReports = 100
+	DefaultTransmitBatchMaxBytes   = 1 << 20
+)
+
 type Mercury interface {
 	Credentials(credName string) *types.MercuryCredentials
 	Cache() MercuryCache
