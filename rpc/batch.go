@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"runtime"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -11,6 +13,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -72,8 +75,21 @@ var (
 // zstdEncoder is shared by every client. EncodeAll is safe for concurrent use.
 var zstdEncoder = mustZstdEncoder()
 
+const (
+	// zstdWindowSize matches the default batch limit. Each pooled encoder keeps
+	// a history buffer sized from the window for the life of the process, so
+	// the default 8MB window costs 16MB per encoder.
+	zstdWindowSize = 1 << 20
+	// zstdEncoders limits the pooled encoders. EncodeAll waits for a free one.
+	zstdEncoders = 4
+)
+
 func mustZstdEncoder() *zstd.Encoder {
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	enc, err := zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedDefault),
+		zstd.WithWindowSize(zstdWindowSize),
+		zstd.WithEncoderConcurrency(min(zstdEncoders, runtime.GOMAXPROCS(0))),
+	)
 	if err != nil {
 		panic(err)
 	}
@@ -87,7 +103,7 @@ func EncodeReportBatch(reqs []*TransmitRequest, encoding BatchEncoding) (*Transm
 	if err != nil {
 		return nil, fmt.Errorf("marshal report batch: %w", err)
 	}
-	if len(raw) > maxUint32 {
+	if uint64(len(raw)) > math.MaxUint32 {
 		return nil, fmt.Errorf("report batch of %d bytes is too large", len(raw))
 	}
 	req := &TransmitBatchRequest{Encoding: encoding, UncompressedSize: uint32(len(raw))} //nolint:gosec // checked above
@@ -103,12 +119,16 @@ func EncodeReportBatch(reqs []*TransmitRequest, encoding BatchEncoding) (*Transm
 }
 
 // DecodeReportBatch reverses EncodeReportBatch. It rejects a batch whose
-// declared or decoded size is above maxBytes before inflating past it. It
+// declared or decoded size is above maxBytes before inflating past it, and a
+// batch of more than maxReports reports before building any of them. It
 // builds a zstd decoder per call. A server on a hot path can keep its own
 // decoder with the same limits.
-func DecodeReportBatch(req *TransmitBatchRequest, maxBytes int) (*ReportBatch, error) {
+func DecodeReportBatch(req *TransmitBatchRequest, maxBytes, maxReports int) (*ReportBatch, error) {
 	if maxBytes <= 0 {
 		return nil, fmt.Errorf("report batch limit %d must be positive", maxBytes)
+	}
+	if maxReports <= 0 {
+		return nil, fmt.Errorf("report batch report limit %d must be positive", maxReports)
 	}
 	if int64(req.UncompressedSize) > int64(maxBytes) {
 		return nil, fmt.Errorf("report batch of %d bytes is above the limit of %d", req.UncompressedSize, maxBytes)
@@ -133,6 +153,9 @@ func DecodeReportBatch(req *TransmitBatchRequest, maxBytes int) (*ReportBatch, e
 	if len(raw) != int(req.UncompressedSize) {
 		return nil, fmt.Errorf("report batch is %d bytes, declared %d", len(raw), req.UncompressedSize)
 	}
+	if err := checkReportCount(raw, maxReports); err != nil {
+		return nil, err
+	}
 	batch := &ReportBatch{}
 	if err := proto.Unmarshal(raw, batch); err != nil {
 		return nil, fmt.Errorf("unmarshal report batch: %w", err)
@@ -140,7 +163,32 @@ func DecodeReportBatch(req *TransmitBatchRequest, maxBytes int) (*ReportBatch, e
 	return batch, nil
 }
 
-const maxUint32 = 1<<32 - 1
+// checkReportCount walks the serialized ReportBatch in raw and fails once it
+// holds more than maxReports reports.
+func checkReportCount(raw []byte, maxReports int) error {
+	n := 0
+	for len(raw) > 0 {
+		num, typ, l := protowire.ConsumeTag(raw)
+		if l < 0 {
+			return fmt.Errorf("unmarshal report batch: %w", protowire.ParseError(l))
+		}
+		raw = raw[l:]
+		l = protowire.ConsumeFieldValue(num, typ, raw)
+		if l < 0 {
+			return fmt.Errorf("unmarshal report batch: %w", protowire.ParseError(l))
+		}
+		raw = raw[l:]
+		if num == reportBatchReportsField {
+			if n++; n > maxReports {
+				return fmt.Errorf("report batch has more than the limit of %d reports", maxReports)
+			}
+		}
+	}
+	return nil
+}
+
+// reportBatchReportsField is the field number of ReportBatch.reports.
+const reportBatchReportsField = 1
 
 func (c *client) TransmitBatch(ctx context.Context, reqs []*TransmitRequest, encoding BatchEncoding) (resp *TransmitBatchResponse, err error) {
 	if len(reqs) == 0 {

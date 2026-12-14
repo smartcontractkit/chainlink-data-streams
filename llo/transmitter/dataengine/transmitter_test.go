@@ -201,7 +201,7 @@ func (m *mockQ) BlockingPopN(maxN int, _ time.Duration) []*Transmission {
 		select {
 		case t := <-m.ch:
 			if t == nil {
-				// Close: keep the marker for the next pop.
+				// Keep the close marker for the next pop.
 				m.ch <- nil
 				return ts
 			}
