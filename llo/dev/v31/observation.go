@@ -27,7 +27,9 @@ type Observation struct {
 	ObservationTimestampNanoseconds uint64
 	RemoveChannelIDs                map[llotypes.ChannelID]struct{}
 	UpdateChannelDefinitions        llotypes.ChannelDefinitions
-	StreamValues                    protocol.StreamValues
+	// StreamValues may be the blob memo's own map (see blobPayloadCache) and
+	// must not be written after decode.
+	StreamValues protocol.StreamValues
 	// SupportedReportFormats are the report formats this oracle has a report
 	// codec for. Encoding is node-local state that the state transition cannot
 	// read without forking; advertising it here turns it into a replicated fact
@@ -221,8 +223,8 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 	// blobPayloadCache), which must be copied before another blob is merged in.
 	sharedValues := false
 	for _, h := range handles {
-		entry, ok := memo.get(h.key)
-		if ok {
+		entry, memoized := memo.get(h.key)
+		if memoized {
 			// A hit is charged the same decompressed size the miss was, so a
 			// handle named twice exhausts the budget exactly as before.
 			if entry.size > budget {
@@ -274,7 +276,7 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 				cycleStartSeqNr:        chunk.CycleStartSeqNr,
 				observedTimestampNanos: chunk.ObservedTimestampNanoseconds,
 			}
-			memo.put(h.key, entry)
+			memoized = memo.put(h.key, entry)
 		}
 
 		budget -= entry.size
@@ -292,7 +294,7 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 		switch {
 		case obs.StreamValues == nil:
 			obs.StreamValues = entry.values
-			sharedValues = true
+			sharedValues = memoized
 		case sharedValues:
 			merged := make(protocol.StreamValues, len(obs.StreamValues)+len(entry.values))
 			maps.Copy(merged, obs.StreamValues)

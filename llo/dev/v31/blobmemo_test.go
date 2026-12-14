@@ -20,13 +20,25 @@ import (
 // referencing the resulting handle.
 func blobObservation(t *testing.T, bc *llotest.BlobBroadcastFetcher, sv protocol.StreamValues) ocrtypes.Observation {
 	t.Helper()
+	return blobsObservation(t, blobHandle(t, bc, sv))
+}
+
+// blobHandle broadcasts sv as a blob through bc and returns its marshaled handle.
+func blobHandle(t *testing.T, bc *llotest.BlobBroadcastFetcher, sv protocol.StreamValues) []byte {
+	t.Helper()
 	payload, err := marshalStreamValues(sv, 1, 0)
 	require.NoError(t, err)
 	handle, err := bc.BroadcastBlob(tests.Context(t), payload, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 100})
 	require.NoError(t, err)
 	handleBytes, err := handle.MarshalBinary()
 	require.NoError(t, err)
-	enc, err := encodeObservation(Observation{ObservationTimestampNanoseconds: 1}, [][]byte{handleBytes})
+	return handleBytes
+}
+
+// blobsObservation returns an observation referencing handles.
+func blobsObservation(t *testing.T, handles ...[]byte) ocrtypes.Observation {
+	t.Helper()
+	enc, err := encodeObservation(Observation{ObservationTimestampNanoseconds: 1}, handles)
 	require.NoError(t, err)
 	return enc
 }
@@ -159,12 +171,12 @@ func Test_BlobPayloadCache_BoundedByByteBudget(t *testing.T) {
 	require.Len(t, c.entries, 4)
 	require.Equal(t, maxMemoizedPayloadBytes, c.bytes)
 
-	r.put([]byte{4}, blobPayloadEntry{values: testStreamValues(1), size: 1})
+	require.False(t, r.put([]byte{4}, blobPayloadEntry{values: testStreamValues(1), size: 1}))
 	require.Len(t, c.entries, 4, "an entry that does not fit the budget is not memoized")
 	require.Equal(t, maxMemoizedPayloadBytes, c.bytes)
 
 	// Replacing an entry is charged as a delta, not as an addition.
-	r.put([]byte{0}, blobPayloadEntry{values: testStreamValues(1), size: size - 1})
+	require.True(t, r.put([]byte{0}, blobPayloadEntry{values: testStreamValues(1), size: size - 1}))
 	require.Len(t, c.entries, 4)
 	require.Equal(t, maxMemoizedPayloadBytes-1, c.bytes)
 
@@ -214,32 +226,91 @@ func Test_FetchBlobs_RejectsTooManyStreamValuesBeforeDecoding(t *testing.T) {
 }
 
 // An observation that cites one blob shares the memoized map. One that cites
-// two must merge them into a copy and leave the first blob's map as decoded.
+// two must merge them into a copy and leave the first blob's map as decoded,
+// whichever of the two is decoded first.
 func Test_BlobPayloadCache_MergeCopies(t *testing.T) {
 	ctx := tests.Context(t)
 	bc := newFakeBroadcaster()
-	handle := func(sv protocol.StreamValues) []byte {
-		payload, err := marshalStreamValues(sv, 1, 0)
+	first := blobHandle(t, bc, protocol.StreamValues{1: protocol.ToDecimal(decimal.NewFromInt(1))})
+	second := blobHandle(t, bc, protocol.StreamValues{2: protocol.ToDecimal(decimal.NewFromInt(2))})
+	single := blobsObservation(t, first)
+	both := blobsObservation(t, first, second)
+
+	decode := func(raw ocrtypes.Observation, memo *roundBlobPayloads) protocol.StreamValues {
+		obs, err := fetchBlobsAndDecodeObservation(ctx, raw, bc, memo)
 		require.NoError(t, err)
-		h, err := bc.BroadcastBlob(ctx, payload, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 100})
-		require.NoError(t, err)
-		b, err := h.MarshalBinary()
-		require.NoError(t, err)
-		return b
+		return obs.StreamValues
 	}
-	first := handle(protocol.StreamValues{1: protocol.ToDecimal(decimal.NewFromInt(1))})
-	second := handle(protocol.StreamValues{2: protocol.ToDecimal(decimal.NewFromInt(2))})
-	single, err := encodeObservation(Observation{ObservationTimestampNanoseconds: 1}, [][]byte{first})
+	wantSingle := decode(single, nil)
+	wantBoth := decode(both, nil)
+	require.Len(t, wantSingle, 1)
+	require.Len(t, wantBoth, 2)
+
+	type step struct {
+		raw  ocrtypes.Observation
+		want protocol.StreamValues
+	}
+	for name, steps := range map[string][]step{
+		"merge then single": {{both, wantBoth}, {single, wantSingle}, {both, wantBoth}},
+		"single then merge": {{single, wantSingle}, {both, wantBoth}, {single, wantSingle}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			memo := newBlobPayloadCache().round(7)
+			for _, s := range steps {
+				require.Equal(t, s.want, decode(s.raw, memo))
+			}
+		})
+	}
+}
+
+// A first blob the memo declines to store stays private to the observation, so
+// merging a second blob into it needs no copy and leaves the memo unchanged.
+func Test_BlobPayloadCache_DeclinedEntryNotShared(t *testing.T) {
+	ctx := tests.Context(t)
+	bc := newFakeBroadcaster()
+	first := blobHandle(t, bc, protocol.StreamValues{1: protocol.ToDecimal(decimal.NewFromInt(1))})
+	second := blobHandle(t, bc, protocol.StreamValues{2: protocol.ToDecimal(decimal.NewFromInt(2))})
+
+	c := newBlobPayloadCache()
+	memo := c.round(7)
+	// Fill the byte budget so every later put is declined.
+	require.True(t, memo.put([]byte("filler"), blobPayloadEntry{size: maxMemoizedPayloadBytes}))
+
+	obs, err := fetchBlobsAndDecodeObservation(ctx, blobsObservation(t, first, second), bc, memo)
 	require.NoError(t, err)
-	both, err := encodeObservation(Observation{ObservationTimestampNanoseconds: 1}, [][]byte{first, second})
+	require.Len(t, obs.StreamValues, 2)
+	require.Len(t, c.entries, 1, "neither blob fits the full memo")
+}
+
+// The tally reserves a contribution slot per oracle only for a stream a second
+// oracle reports, and tallying leaves the memoized values it shares unchanged.
+func Test_Tally_ReservesAfterSecondAndKeepsMemoIntact(t *testing.T) {
+	ctx := tests.Context(t)
+	p := testPlugin(t)
+	p.BlobPayloads = newBlobPayloadCache()
+
+	value := protocol.ToDecimal(decimal.NewFromInt(1))
+	honest := mustEncodeObs(t, Observation{ObservationTimestampNanoseconds: 1, StreamValues: protocol.StreamValues{1: value}})
+	faulty := mustEncodeObs(t, Observation{ObservationTimestampNanoseconds: 1, StreamValues: protocol.StreamValues{1: value, 2: value}})
+	// One faulty oracle carries junk stream 2.
+	aos := []ocrtypes.AttributedObservation{ao(0, faulty)}
+	for i := 1; i < p.N; i++ {
+		aos = append(aos, ao(i, honest))
+	}
+
+	want, err := fetchBlobsAndDecodeObservation(ctx, faulty, testBlobs, nil)
 	require.NoError(t, err)
 
-	memo := newBlobPayloadCache().round(7)
-	merged, err := fetchBlobsAndDecodeObservation(ctx, both, bc, memo)
-	require.NoError(t, err)
-	require.Len(t, merged.StreamValues, 2)
+	for range 2 {
+		tally, err := p.fetchBlobsDecodeValidateAndTallyObservations(ctx, 3, aos, testBlobs, true)
+		require.NoError(t, err)
+		require.Len(t, tally.streamObservations[1], len(aos))
+		require.Equal(t, len(aos), cap(tally.streamObservations[1]), "a stream two oracles report reserves a slot per oracle")
+		require.Len(t, tally.streamObservations[2], 1)
+		require.Equal(t, 1, cap(tally.streamObservations[2]), "a stream one oracle reports reserves no slot per oracle")
+	}
 
-	alone, err := fetchBlobsAndDecodeObservation(ctx, single, bc, memo)
+	got, err := fetchBlobsAndDecodeObservation(ctx, faulty, testBlobs, p.BlobPayloads.round(3))
 	require.NoError(t, err)
-	require.Len(t, alone.StreamValues, 1, "merging the second blob must not write into the first blob's memoized map")
+	require.Equal(t, want.StreamValues, got.StreamValues, "tallying must not write into the memoized values")
 }

@@ -471,7 +471,10 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 			if len(contributions) == 1 {
 				// A stream two observations carry usually comes from all of
 				// them. Waiting for the second keeps one faulty oracle's junk
-				// stream IDs from reserving a slot per oracle each.
+				// stream IDs from reserving a slot per oracle each. Faulty
+				// oracles that share junk IDs still reserve them, about 10 MB
+				// per pair at the stream value limit. Waiting for f+1 instead
+				// would cost every honest stream the appends before it.
 				contributions = slices.Grow(contributions, len(aos)-1)
 			}
 			tally.streamObservations[id] = append(contributions, streamContribution{

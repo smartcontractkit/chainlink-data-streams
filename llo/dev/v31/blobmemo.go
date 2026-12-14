@@ -113,27 +113,29 @@ func (r *roundBlobPayloads) get(handle []byte) (blobPayloadEntry, bool) {
 	return entry, ok
 }
 
-func (r *roundBlobPayloads) put(handle []byte, entry blobPayloadEntry) {
+// put memoizes entry and reports whether it stored it.
+func (r *roundBlobPayloads) put(handle []byte, entry blobPayloadEntry) bool {
 	if r == nil {
-		return
+		return false
 	}
 	r.cache.mu.Lock()
 	defer r.cache.mu.Unlock()
 	if r.cache.seqNr != r.seqNr {
-		return
+		return false
 	}
 	key := string(handle)
 	prev, replacing := r.cache.entries[key]
 	if !replacing && len(r.cache.entries) >= maxMemoizedPayloads {
-		return
+		return false
 	}
 	bytes := r.cache.bytes + entry.size
 	if replacing {
 		bytes -= prev.size
 	}
 	if bytes > maxMemoizedPayloadBytes {
-		return
+		return false
 	}
 	r.cache.entries[key] = entry
 	r.cache.bytes = bytes
+	return true
 }
