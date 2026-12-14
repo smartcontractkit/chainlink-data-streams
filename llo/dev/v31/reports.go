@@ -217,9 +217,9 @@ func (p *Plugin) stagingMarker(seqNr uint64) (ocr3types.ReportPlus[llotypes.Repo
 const maxUnreportableSamples = 10
 
 // unreportableTally aggregates the reasons a round found channels unreportable.
-// A nil tally records nothing. flushKV passes one: it runs the same predicate
-// over the same precursor to persist reportedLastRound, so letting it log too
-// would only report every reason twice per round.
+// A nil tally records nothing. StateTransition passes the only tally when it
+// runs the predicate. flushKV persists that decision from
+// precursor.ReportableChannelIDs and does not run the predicate again.
 type unreportableTally struct {
 	reasons map[string]*unreportableReason
 }
