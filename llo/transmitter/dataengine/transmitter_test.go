@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/smartcontractkit/libocr/offchainreporting2plus/types"
 
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
+	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
 	"github.com/smartcontractkit/chainlink-common/pkg/utils/tests"
 
 	"github.com/smartcontractkit/chainlink-data-streams/mercury/testutils"
@@ -45,7 +48,12 @@ func (m mockCfg) TransmitConcurrency() uint32 {
 }
 
 type MockGRPCClient struct {
-	TransmitF func(ctx context.Context, in *rpc.TransmitRequest) (*rpc.TransmitResponse, error)
+	TransmitF      func(ctx context.Context, in *rpc.TransmitRequest) (*rpc.TransmitResponse, error)
+	TransmitBatchF func(ctx context.Context, reqs []*rpc.TransmitRequest, encoding rpc.BatchEncoding) (*rpc.TransmitBatchResponse, error)
+}
+
+func (m *MockGRPCClient) TransmitBatch(ctx context.Context, reqs []*rpc.TransmitRequest, encoding rpc.BatchEncoding) (*rpc.TransmitBatchResponse, error) {
+	return m.TransmitBatchF(ctx, reqs, encoding)
 }
 
 func (m *MockGRPCClient) Name() string                   { return "" }
@@ -183,6 +191,27 @@ func (m *mockQ) BlockingPop() (t *Transmission) {
 	val := <-m.ch
 	return val
 }
+func (m *mockQ) BlockingPopN(maxN int, _ time.Duration) []*Transmission {
+	first := <-m.ch
+	if first == nil {
+		return nil
+	}
+	ts := []*Transmission{first}
+	for len(ts) < maxN {
+		select {
+		case t := <-m.ch:
+			if t == nil {
+				// Keep the close marker for the next pop.
+				m.ch <- nil
+				return ts
+			}
+			ts = append(ts, t)
+		default:
+			return ts
+		}
+	}
+	return ts
+}
 func (m *mockQ) Push(t *Transmission) (ok bool) {
 	m.ch <- t
 	return true
@@ -319,4 +348,49 @@ func Test_Transmitter_runQueueLoop(t *testing.T) {
 		close(stopCh)
 		wg.Wait()
 	})
+}
+
+func Test_server_transmitLoop_dropsUnencodable(t *testing.T) {
+	transmit := make(chan *rpc.TransmitRequest, 1)
+	c := &MockGRPCClient{TransmitF: func(_ context.Context, in *rpc.TransmitRequest) (*rpc.TransmitResponse, error) {
+		transmit <- in
+		return &rpc.TransmitResponse{}, nil
+	}}
+	s := newServer(logger.Test(t), false, mockCfg{}, c, NewORM(testutils.NewSqlxDB(t), 123456), sURL)
+	q := newMockQ()
+	s.q = q
+	encodeErrors := counterValue(t, s.transmitEncodeErrorCount)
+
+	stopCh := make(chan struct{})
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+	go s.spawnTransmitLoop(stopCh, wg, "0")
+	defer func() {
+		close(stopCh)
+		q.Close()
+		wg.Wait()
+	}()
+
+	unencodable := makeValidTransmission()
+	unencodable.Report.Info.ReportFormat = llotypes.ReportFormat(255)
+	q.Push(unencodable)
+	valid := makeValidTransmission()
+	q.Push(valid)
+
+	// The loop drops the unencodable report instead of pushing it back, so
+	// the queue is empty once the valid report goes out.
+	select {
+	case req := <-transmit:
+		assert.Equal(t, uint32(valid.Report.Info.ReportFormat), req.ReportFormat)
+	case <-time.After(tests.WaitTimeout(t)):
+		t.Fatal("expected the valid report to be sent")
+	}
+	assert.Empty(t, q.ch)
+	assert.InDelta(t, encodeErrors+1, counterValue(t, s.transmitEncodeErrorCount), 0)
+}
+
+func counterValue(t *testing.T, c prometheus.Counter) float64 {
+	var m dto.Metric
+	require.NoError(t, c.Write(&m))
+	return m.GetCounter().GetValue()
 }

@@ -88,13 +88,13 @@ func checkObservedStreamValue(sv StreamValue) error {
 	case nil:
 		return nil
 	case *Decimal:
-		return checkDecimalCoefficient(v.Decimal())
+		return checkObservedDecimal(v.Decimal())
 	case *Quote:
 		if v == nil {
 			return nil
 		}
 		for _, d := range []decimal.Decimal{v.Bid, v.Benchmark, v.Ask} {
-			if err := checkDecimalCoefficient(d); err != nil {
+			if err := checkObservedDecimal(d); err != nil {
 				return err
 			}
 		}
@@ -110,6 +110,24 @@ func checkObservedStreamValue(sv StreamValue) error {
 		// is unreachable rather than a silent pass.
 		return nil
 	}
+}
+
+// CheckObservedDecimal returns the error a peer gets decoding d from an
+// observation. Senders call it to drop values peers would reject, so every
+// observed decimal rule belongs in checkObservedDecimal.
+func CheckObservedDecimal(d decimal.Decimal) error {
+	return checkObservedDecimal(d)
+}
+
+// checkObservedDecimal applies the exponent bound before the coefficient bound,
+// the order observation decode applies them, so the first error matches. Decode
+// already enforces the exponent in unmarshalBinaryDecimal. Repeating it here
+// keeps this function the full set of observed decimal rules.
+func checkObservedDecimal(d decimal.Decimal) error {
+	if err := checkDecimalExponent(d); err != nil {
+		return err
+	}
+	return checkDecimalCoefficient(d)
 }
 
 // CheckDecimalCoefficient bounds the coefficient length of a decimal that is
