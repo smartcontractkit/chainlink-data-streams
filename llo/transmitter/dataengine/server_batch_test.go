@@ -324,11 +324,21 @@ func Test_Server_TransmitBatch(t *testing.T) {
 		}
 		assert.False(t, s.batching())
 
-		// The server is upgraded and the probe interval passes.
+		// The server is upgraded and the probe interval passes. A loop already
+		// waiting in BlockingPop sends its next report singly, so push until a
+		// batch probe goes out.
 		unimplemented.Store(false)
 		s.batchUnsupportedUntil.Store(1)
 		q.Push(makeValidTransmission())
-		assert.Len(t, next(t, calls).reqs, 1)
+		select {
+		case call := <-calls:
+			assert.Len(t, call.reqs, 1)
+		case <-single:
+			q.Push(makeValidTransmission())
+			assert.Len(t, next(t, calls).reqs, 1)
+		case <-time.After(tests.WaitTimeout(t)):
+			t.Fatal("expected a transmit")
+		}
 		assert.Eventually(t, func() bool { return s.batchUnsupportedUntil.Load() == 0 }, tests.WaitTimeout(t), 10*time.Millisecond)
 	})
 
