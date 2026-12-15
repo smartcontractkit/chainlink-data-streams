@@ -1,7 +1,9 @@
 package llo
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math/bits"
 	"slices"
 	"sync"
 
@@ -273,6 +275,11 @@ func (t *attributedObservationTelemeter) run() {
 			return
 		case r := <-t.in:
 			for _, ao := range r.aos {
+				// A full channel would drop every part, so don't build them.
+				if cap(t.out) > 0 && len(t.out) == cap(t.out) {
+					t.lggr.Warnw("AttributedObservationTelemetryCh is full, dropping telemetry", "seqNr", r.seqNr, "observer", ao.observer)
+					continue
+				}
 				for _, msg := range t.makeTelemetry(r.seqNr, r.agreedObservationTimestampNanos, ao) {
 					select {
 					case t.out <- msg:
@@ -320,42 +327,130 @@ func (t *attributedObservationTelemeter) makeTelemetry(seqNr, agreedTs uint64, a
 		}
 	}
 
-	streamValues := ao.obs.streamValues()
-	ids := make([]llotypes.StreamID, 0, len(streamValues))
-	for id, sv := range streamValues {
-		if sv != nil {
-			ids = append(ids, id)
-		}
-	}
-	slices.Sort(ids)
+	ids, values := t.telemetryValues(seqNr, ao)
 
 	headerSize := proto.Size(header())
 	parts := []*protocol.LLOAttributedObservationTelemetry{first}
 	cur, size := first, proto.Size(first)
-	for _, id := range ids {
-		pv, err := protocol.StreamValueToProto(streamValues[id])
-		if err != nil {
-			t.lggr.Warnw("Error making attributed observation telemetry", "seqNr", seqNr, "observer", ao.observer, "streamID", id, "err", err)
-			continue
+	for i := 0; i < len(ids); {
+		// Find where this part ends first, so its map is made at its size.
+		n := 0
+		for _, id := range ids[i:] {
+			entry := streamValuesEntrySize(id, values[i+n])
+			if size+entry > t.maxBytes && size > headerSize {
+				break
+			}
+			size += entry
+			n++
 		}
-		entry := streamValuesEntrySize(id, pv)
-		if size+entry > t.maxBytes && size > headerSize {
+		if n > 0 {
+			cur.StreamValues = make(map[uint32]*protocol.LLOStreamValue, n)
+			for k := i; k < i+n; k++ {
+				cur.StreamValues[ids[k]] = values[k]
+			}
+			i += n
+		}
+		if i < len(ids) {
 			cur = header()
 			size = headerSize
 			parts = append(parts, cur)
 		}
-		if cur.StreamValues == nil {
-			cur.StreamValues = make(map[uint32]*protocol.LLOStreamValue)
-		}
-		cur.StreamValues[id] = pv
-		size += entry
 	}
 	return parts
+}
+
+// telemetryValues returns ao's non-nil stream values in ascending stream id
+// order, as StreamValueToProto encodes them. A value that fails to encode is
+// logged and left out.
+//
+// Column values are encoded straight from their coefficient and exponent,
+// without building the map the columns stand in for. Their messages share one
+// backing array and their bytes one buffer, sized for the longest encoding.
+func (t *attributedObservationTelemeter) telemetryValues(seqNr uint64, ao attributedObservation) ([]llotypes.StreamID, []*protocol.LLOStreamValue) {
+	var cols *decimalColumns
+	rest := ao.obs.StreamValues
+	if ao.obs.columns != nil {
+		cols, rest = ao.obs.columns, ao.obs.columns.rest
+	} else {
+		cols = &decimalColumns{}
+	}
+	restIDs := make([]llotypes.StreamID, 0, len(rest))
+	for id, sv := range rest {
+		if sv != nil {
+			restIDs = append(restIDs, id)
+		}
+	}
+	slices.Sort(restIDs)
+
+	ids := make([]llotypes.StreamID, 0, len(cols.ids)+len(restIDs))
+	values := make([]*protocol.LLOStreamValue, 0, len(cols.ids)+len(restIDs))
+	msgs := make([]protocol.LLOStreamValue, len(cols.ids))
+	buf := make([]byte, 0, len(cols.ids)*maxDecimalBinaryLen)
+	i, j := 0, 0
+	for i < len(cols.ids) || j < len(restIDs) {
+		if j == len(restIDs) || (i < len(cols.ids) && cols.ids[i] < restIDs[j]) {
+			start := len(buf)
+			buf = appendDecimalBinary(buf, cols.coef[i], cols.exp[i])
+			msgs[i].Type = protocol.LLOStreamValue_Decimal
+			msgs[i].Value = buf[start:len(buf):len(buf)]
+			ids = append(ids, cols.ids[i])
+			values = append(values, &msgs[i])
+			i++
+			continue
+		}
+		id := restIDs[j]
+		j++
+		pv, err := protocol.StreamValueToProto(rest[id])
+		if err != nil {
+			t.lggr.Warnw("Error making attributed observation telemetry", "seqNr", seqNr, "observer", ao.observer, "streamID", id, "err", err)
+			continue
+		}
+		ids = append(ids, id)
+		values = append(values, pv)
+	}
+	return ids, values
+}
+
+// maxDecimalBinaryLen bounds appendDecimalBinary's output: the exponent, the
+// gob version and sign byte, and a magnitude of at most 8 bytes.
+const maxDecimalBinaryLen = 4 + 1 + 8
+
+// appendDecimalBinary appends decimal.New(coef, exp).MarshalBinary(): the
+// exponent as a big-endian uint32, then big.Int's gob encoding of coef, which
+// is a byte holding the gob version shifted left and the sign in bit 0,
+// followed by the magnitude in big-endian bytes without leading zeros.
+func appendDecimalBinary(dst []byte, coef int64, exp int32) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, uint32(exp))
+	const intGobVersion = 1
+	b := byte(intGobVersion << 1)
+	mag := uint64(coef)
+	if coef < 0 {
+		b |= 1
+		mag = -mag
+	}
+	dst = append(dst, b)
+	for k := (bits.Len64(mag)+7)/8 - 1; k >= 0; k-- {
+		dst = append(dst, byte(mag>>(8*k)))
+	}
+	return dst
 }
 
 // streamValuesEntrySize is the serialized size of one stream_values map entry.
 func streamValuesEntrySize(id llotypes.StreamID, v *protocol.LLOStreamValue) int {
 	n := protowire.SizeTag(1) + protowire.SizeVarint(uint64(id)) +
-		protowire.SizeTag(2) + protowire.SizeBytes(proto.Size(v))
+		protowire.SizeTag(2) + protowire.SizeBytes(streamValueSize(v))
 	return protowire.SizeTag(9) + protowire.SizeBytes(n)
+}
+
+// streamValueSize is proto.Size(v) for a value without unknown fields. Both
+// fields are proto3 scalars, left out when zero.
+func streamValueSize(v *protocol.LLOStreamValue) int {
+	n := 0
+	if v.Type != 0 {
+		n += protowire.SizeTag(1) + protowire.SizeVarint(uint64(v.Type))
+	}
+	if len(v.Value) > 0 {
+		n += protowire.SizeTag(2) + protowire.SizeBytes(len(v.Value))
+	}
+	return n
 }
