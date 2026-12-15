@@ -171,6 +171,14 @@ func encodeColumnarBlobPayload(sv protocol.StreamValues, cycleStartSeqNr, observ
 // from an untrusted peer. It applies the bounds the proto blob path applies
 // and checks that the columns agree with each other.
 func decodeColumnarBlobPayload(raw []byte, budget int) (blobPayloadEntry, error) {
+	return decodeColumnarBlobPayloadAs(raw, budget, false)
+}
+
+// decodeColumnarBlobPayloadAs decodes like decodeColumnarBlobPayload. With
+// typed set, it decodes plain decimals whose coefficients fit an int64 into
+// columns (entry.cols) and only the other values into a map. Those decimals
+// are nearly all of a blob and cost no allocation per value.
+func decodeColumnarBlobPayloadAs(raw []byte, budget int, typed bool) (blobPayloadEntry, error) {
 	if len(raw) > budget {
 		return blobPayloadEntry{}, fmt.Errorf("decompressed blob payload too large: %d > %d bytes", len(raw), budget)
 	}
@@ -230,9 +238,18 @@ func decodeColumnarBlobPayload(raw []byte, budget int) (blobPayloadEntry, error)
 		return blobPayloadEntry{}, errors.New("columnar blob payload: escaped indexes and lengths differ in count")
 	}
 
-	decs := make([]decimal.Decimal, nDecimals)
+	for i, c := range coefs {
+		if err := checkInt64Decimal(c, exps[i]); err != nil {
+			return blobPayloadEntry{}, err
+		}
+	}
+	// decs holds the escaped decimals, and every decimal unless typed is set.
+	// The columns of a blob without escapes need neither it nor escaped.
+	var decs []decimal.Decimal
 	var escaped []bool
-	if len(pb.EscapedIndexGaps) > 0 {
+	nEscaped := len(pb.EscapedIndexGaps)
+	if nEscaped > 0 {
+		decs = make([]decimal.Decimal, nDecimals)
 		escaped = make([]bool, nDecimals)
 	}
 	// NewFromBigInt copies the coefficient, so all escapes can share this scratch space.
@@ -273,38 +290,82 @@ func decodeColumnarBlobPayload(raw []byte, budget int) (blobPayloadEntry, error)
 		return blobPayloadEntry{}, fmt.Errorf("columnar blob payload: %d trailing escaped bytes", len(mags))
 	}
 
-	for i, c := range coefs {
-		if escaped != nil && escaped[i] {
-			continue
-		}
-		mag := uint64(c) //nolint:gosec // G115 two's complement, negated below
-		if c < 0 {
-			mag = -mag
-		}
-		if err := protocol.CheckObservedDecimalParts(int64(exps[i]), bits.Len64(mag)); err != nil {
-			return blobPayloadEntry{}, err
-		}
-		decs[i] = decimal.New(c, exps[i])
+	if typed && nQuotes+nTimestamps+nEscaped == 0 {
+		// The unmarshaled columns become the entry's columns, with no copy.
+		return blobPayloadEntry{
+			cols:                   &decimalColumns{ids: ids, coef: coefs, exp: exps},
+			size:                   len(raw),
+			cycleStartSeqNr:        pb.CycleStartSeqNr,
+			observedTimestampNanos: pb.ObservedTimestampNanoseconds,
+		}, nil
 	}
 
+	// At half wide or more the extra indexing costs as much as a map
+	// tally in BenchmarkStateTransitionWideCoefficients. Quote fields
+	// count separately in nEscaped, so only use that ratio for decimals.
+	if nQuotes+nTimestamps == n || (nQuotes+nTimestamps == 0 && 2*nEscaped >= n) {
+		typed = false
+	}
+	if decs == nil {
+		decs = make([]decimal.Decimal, nDecimals)
+	}
+	if !typed {
+		for i, c := range coefs {
+			if escaped == nil || !escaped[i] {
+				decs[i] = decimal.New(c, exps[i])
+			}
+		}
+	}
+	// dec returns the k-th decimal. If typed is set, the unescaped decimals
+	// are only in coefs, so dec builds them from it.
+	dec := func(k int) decimal.Decimal {
+		if typed && (escaped == nil || !escaped[k]) {
+			return decimal.New(coefs[k], exps[k])
+		}
+		return decs[k]
+	}
+
+	// If typed is set, the plain decimals that fit an int64 go to columns.
+	// The rest of the blob needs the general types and goes to a map.
+	var cols *decimalColumns
+	nMaps := n
+	nPlain := nDecimals - 3*nQuotes
+	if typed {
+		// Each value outside the columns holds at least one escaped decimal,
+		// a quote or a timestamp.
+		nMaps = min(n, nQuotes+nTimestamps+nEscaped)
+		nPlain = nMaps
+		cols = &decimalColumns{
+			ids:  make([]llotypes.StreamID, 0, n),
+			coef: make([]int64, 0, n),
+			exp:  make([]int32, 0, n),
+		}
+	}
 	// One backing array per type instead of an allocation per value.
-	plain := make([]protocol.Decimal, 0, nDecimals-3*nQuotes)
+	plain := make([]protocol.Decimal, 0, nPlain)
 	quotes := make([]protocol.Quote, 0, nQuotes)
 	stamped := make([]protocol.TimestampedStreamValue, 0, nTimestamps)
-	values := make(protocol.StreamValues, n)
+	values := make(protocol.StreamValues, nMaps)
 	di, ti := 0, 0
 	for i, id := range ids {
 		switch pb.Kinds[i] {
 		case columnarKindDecimal:
-			plain = append(plain, protocol.Decimal(decs[di]))
+			if cols != nil && (escaped == nil || !escaped[di]) {
+				cols.ids = append(cols.ids, id)
+				cols.coef = append(cols.coef, coefs[di])
+				cols.exp = append(cols.exp, exps[di])
+				di++
+				continue
+			}
+			plain = append(plain, protocol.Decimal(dec(di)))
 			values[id] = &plain[len(plain)-1]
 			di++
 		case columnarKindQuote:
-			quotes = append(quotes, protocol.Quote{Bid: decs[di], Benchmark: decs[di+1], Ask: decs[di+2]})
+			quotes = append(quotes, protocol.Quote{Bid: dec(di), Benchmark: dec(di + 1), Ask: dec(di + 2)})
 			values[id] = &quotes[len(quotes)-1]
 			di += 3
 		case columnarKindTimestampedDecimal:
-			plain = append(plain, protocol.Decimal(decs[di]))
+			plain = append(plain, protocol.Decimal(dec(di)))
 			stamped = append(stamped, protocol.TimestampedStreamValue{
 				ObservedAtNanoseconds: pb.ObservedTimestampNanoseconds + uint64(pb.TimestampDeltas[ti]), //nolint:gosec // G115 wraps on purpose, see the encoder
 				StreamValue:           &plain[len(plain)-1],
@@ -315,12 +376,33 @@ func decodeColumnarBlobPayload(raw []byte, budget int) (blobPayloadEntry, error)
 		}
 	}
 
+	if cols != nil {
+		if len(values) > 0 {
+			cols.rest = values
+		}
+		return blobPayloadEntry{
+			cols:                   cols,
+			size:                   len(raw),
+			cycleStartSeqNr:        pb.CycleStartSeqNr,
+			observedTimestampNanos: pb.ObservedTimestampNanoseconds,
+		}, nil
+	}
 	return blobPayloadEntry{
 		values:                 values,
 		size:                   len(raw),
 		cycleStartSeqNr:        pb.CycleStartSeqNr,
 		observedTimestampNanos: pb.ObservedTimestampNanoseconds,
 	}, nil
+}
+
+// checkInt64Decimal applies the observed decimal rules to a coefficient that
+// fits an int64, without building the decimal.
+func checkInt64Decimal(coefficient int64, exponent int32) error {
+	mag := uint64(coefficient) //nolint:gosec // G115 two's complement, negated below
+	if coefficient < 0 {
+		mag = -mag
+	}
+	return protocol.CheckObservedDecimalParts(int64(exponent), bits.Len64(mag))
 }
 
 // checkColumnarFieldsOnce rejects a payload in which a field of

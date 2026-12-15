@@ -103,6 +103,7 @@ type Plugin struct {
 	// From offchain config
 	ProtocolVersion                     uint32
 	DefaultMinReportIntervalNanoseconds uint64
+
 	// AggregationFaultTolerance is how many Byzantine contributors per-stream
 	// aggregation tolerates. It sets the contribution floor, see
 	// minContributions.
@@ -575,8 +576,8 @@ func (p *Plugin) fetchBlobsDecodeAndValidateObservation(ctx context.Context, seq
 	if observation.CycleStartSeqNr > seqNr {
 		return Observation{}, fmt.Errorf("stream values gathered for a future round: cycle start seqNr %d > %d", observation.CycleStartSeqNr, seqNr)
 	}
-	if len(observation.StreamValues) > protocol.MaxObservationStreamValuesLength {
-		return Observation{}, fmt.Errorf("StreamValues is too long: %v vs %v", len(observation.StreamValues), protocol.MaxObservationStreamValuesLength)
+	if observation.streamCount() > protocol.MaxObservationStreamValuesLength {
+		return Observation{}, fmt.Errorf("StreamValues is too long: %v vs %v", observation.streamCount(), protocol.MaxObservationStreamValuesLength)
 	}
 	return observation, nil
 }

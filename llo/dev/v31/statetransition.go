@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -249,8 +248,18 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 	//
 	// Stale and lagging contributions are left out first, per stream, from
 	// replicated data only. See freshness.go.
-	streamValues, freshness := selectFreshContributions(tally.streamObservations, seqNr, out.ObservationTimestampNanoseconds,
-		agreedTimestamps, roundIntervalEstimate(agreedTimestamps, p.MinRoundInterval), p.minContributions())
+	var (
+		streamValues map[llotypes.StreamID][]protocol.StreamValue
+		fresh        *freshColumns
+		freshness    freshnessStats
+	)
+	if tally.columns != nil {
+		fresh, freshness = selectFreshColumns(tally.columns, seqNr, out.ObservationTimestampNanoseconds,
+			agreedTimestamps, roundIntervalEstimate(agreedTimestamps, p.MinRoundInterval), p.minContributions())
+	} else {
+		streamValues, freshness = selectFreshContributions(tally.streamObservations, seqNr, out.ObservationTimestampNanoseconds,
+			agreedTimestamps, roundIntervalEstimate(agreedTimestamps, p.MinRoundInterval), p.minContributions())
+	}
 	if freshness.any() && p.Config.VerboseLogging {
 		p.Logger.Debugw("Rejected stale stream values", "seqNr", seqNr,
 			"streamsFiltered", freshness.streamsFiltered,
@@ -259,7 +268,7 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 			"contributionsLagging", freshness.contributionsLagging, "maxStreamValueAge", freshness.maxStreamValueAge, "roundInterval", freshness.roundInterval)
 	}
 	carryForward := map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue{}
-	if err := p.aggregate(prev.carryForward, carryForward, effective, streamValues, out.StreamAggregates,
+	if err := p.aggregate(prev.carryForward, carryForward, effective, streamValues, fresh, out.StreamAggregates,
 		history, requirements, out.ObservationTimestampNanoseconds); err != nil {
 		return nil, err
 	}
@@ -362,6 +371,9 @@ type observationTally struct {
 	// streamObservations keeps each oracle's contribution apart, so freshness
 	// can be judged per contribution before the values are aggregated.
 	streamObservations map[llotypes.StreamID][]streamContribution
+	// columns replaces streamObservations when blobs decode to columns (see
+	// blobPayloadCache.typed).
+	columns *columnTally
 	// attributed is every observation as decoded, in aos order. Collected only
 	// for attributed observation telemetry.
 	attributed []attributedObservation
@@ -406,6 +418,7 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 	}
 	wg.Wait()
 
+	refs := make([]valuesRef, 0, len(aos))
 	for i, ao := range aos {
 		observation, derr := decoded[i], decodeErrs[i]
 		if derr != nil {
@@ -463,26 +476,20 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 			tally.updateChannelVotesByHash[h]++
 			tally.updateChannelDefinitionsByHash[h] = defWithID
 		}
-		for id, sv := range observation.StreamValues {
-			if sv == nil {
-				continue
-			}
-			contributions := tally.streamObservations[id]
-			if len(contributions) == 1 {
-				// A stream two observations carry usually comes from all of
-				// them. Waiting for the second keeps one faulty oracle's junk
-				// stream IDs from reserving a slot per oracle each. Faulty
-				// oracles that share junk IDs still reserve them, about 10 MB
-				// per pair at the stream value limit. Waiting for f+1 instead
-				// would cost every honest stream the appends before it.
-				contributions = slices.Grow(contributions, len(aos)-1)
-			}
-			tally.streamObservations[id] = append(contributions, streamContribution{
-				value:                  sv,
+		if observation.columns != nil || len(observation.StreamValues) > 0 {
+			refs = append(refs, valuesRef{
+				values:                 observation.StreamValues,
+				cols:                   observation.columns,
 				cycleStartSeqNr:        observation.CycleStartSeqNr,
 				observedTimestampNanos: observation.ObservedTimestampNanoseconds,
 			})
 		}
+	}
+	if p.BlobPayloads != nil && p.BlobPayloads.typed {
+		tally.columns = tallyColumns(refs)
+	}
+	if tally.columns == nil {
+		tallyStreamValues(tally.streamObservations, refs)
 	}
 	return tally, nil
 }
@@ -672,6 +679,7 @@ func (p *Plugin) aggregate(
 	prevCarry, nextCarry map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue,
 	defs llotypes.ChannelDefinitions,
 	streamObservations map[llotypes.StreamID][]protocol.StreamValue,
+	fresh *freshColumns,
 	out protocol.StreamAggregates,
 	history *historyStore,
 	requirements historyRequirements,
@@ -684,6 +692,9 @@ func (p *Plugin) aggregate(
 		nextCarry[sid][agg] = tsv
 	}
 
+	// Failed pairs without a carry have no entry in out. Avoid retrying
+	// them for every channel sharing the stream.
+	var failed map[llotypes.Stream]bool
 	for _, cd := range defs {
 		if cd.Tombstone || cd.ReportFormat == llotypes.ReportFormatHistoryBackfill {
 			// Not aggregated, so nothing is carried forward on their behalf. A
@@ -699,7 +710,7 @@ func (p *Plugin) aggregate(
 				// are recomputed each round by ProcessCalculatedStreams.
 				continue
 			}
-			if _, exists := out[sid][agg]; exists {
+			if _, exists := out[sid][agg]; exists || failed[strm] {
 				continue
 			}
 			m, exists := out[sid]
@@ -726,24 +737,29 @@ func (p *Plugin) aggregate(
 				}
 				continue
 			}
-			result, aerr := aggF(streamObservations[sid], p.minContributions())
-			if aerr != nil {
-				// Aggregation failed: republish and keep the carried-forward
-				// value (if any) so a transient failure does not discard it.
-				// Without a carry the pair is simply absent from the precursor.
-				if prevTSV != nil {
-					m[agg] = prevTSV
-					keep(sid, agg, prevTSV)
+			var result protocol.StreamValue
+			var aerr error
+			if fresh == nil {
+				result, aerr = aggF(streamObservations[sid], p.minContributions())
+			} else {
+				ok := false
+				if agg == llotypes.AggregatorMedian {
+					result, ok = fresh.median(sid, p.minContributions())
 				}
-				continue
+				if !ok {
+					result, aerr = aggF(fresh.values(sid), p.minContributions())
+				}
 			}
-			if result == nil {
-				// An aggregator may agree on no value at all, e.g. mode with an
-				// empty bucket. Leave the pair absent rather than writing a nil
-				// into the precursor, and keep any carried value.
+			if aerr != nil || result == nil {
+				// Republish the carry without adding a history sample.
 				if prevTSV != nil {
 					m[agg] = prevTSV
 					keep(sid, agg, prevTSV)
+				} else {
+					if failed == nil {
+						failed = make(map[llotypes.Stream]bool)
+					}
+					failed[strm] = true
 				}
 				continue
 			}

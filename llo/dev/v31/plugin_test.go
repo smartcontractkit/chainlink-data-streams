@@ -109,6 +109,7 @@ func newFakeBroadcaster() *llotest.BlobBroadcastFetcher { return llotest.NewBlob
 
 func testPlugin(t *testing.T) *Plugin {
 	return &Plugin{
+		BlobPayloads:                        newBlobPayloadCache(),
 		Config:                              Config{VerboseLogging: true},
 		ConfigDigest:                        ocrtypes.ConfigDigest{1, 2, 3},
 		Logger:                              logger.Test(t),
@@ -851,7 +852,7 @@ func Test_TimestampedAggregate_CarryForward(t *testing.T) {
 		obs := map[llotypes.StreamID][]protocol.StreamValue{100: {tsv(ts, v), tsv(ts, v), tsv(ts, v)}}
 		next := map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue{}
 		// No history requirements: this test is about carry-forward aggregation.
-		require.NoError(t, p.aggregate(carry, next, defs, obs, out, nil, historyRequirements{}, ts))
+		require.NoError(t, p.aggregate(carry, next, defs, obs, nil, out, nil, historyRequirements{}, ts))
 		carry = next
 		res, ok := out[100][llotypes.AggregatorMedian].(*protocol.TimestampedStreamValue)
 		require.True(t, ok, "expected a TimestampedStreamValue aggregate")
@@ -888,12 +889,12 @@ func Test_TimestampedAggregate_CarryForwardOnAggregationFailure(t *testing.T) {
 
 		// Round 1: enough contributions, establishes ts=100.
 		healthy := map[llotypes.StreamID][]protocol.StreamValue{100: {tsv(100, 5), tsv(100, 5), tsv(100, 5)}}
-		require.NoError(t, p.aggregate(carry, next, defs, healthy, out, nil, historyRequirements{}, 100))
+		require.NoError(t, p.aggregate(carry, next, defs, healthy, nil, out, nil, historyRequirements{}, 100))
 		// Round 2: aggregation fails, the carried value stands in for it.
 		carry = next
 		next = map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue{}
 		out = protocol.StreamAggregates{}
-		require.NoError(t, p.aggregate(carry, next, defs, starved, out, nil, historyRequirements{}, 200))
+		require.NoError(t, p.aggregate(carry, next, defs, starved, nil, out, nil, historyRequirements{}, 200))
 
 		got, ok := out[100][llotypes.AggregatorMedian].(*protocol.TimestampedStreamValue)
 		require.True(t, ok, "failed aggregation must still publish the carried value")
@@ -909,7 +910,7 @@ func Test_TimestampedAggregate_CarryForwardOnAggregationFailure(t *testing.T) {
 		next := map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue{}
 		out := protocol.StreamAggregates{}
 
-		require.NoError(t, p.aggregate(carry, next, defs, starved, out, nil, historyRequirements{}, 200))
+		require.NoError(t, p.aggregate(carry, next, defs, starved, nil, out, nil, historyRequirements{}, 200))
 		require.NotContains(t, out[100], llotypes.AggregatorMedian)
 		require.Empty(t, next)
 	})
@@ -946,7 +947,7 @@ func Test_TimestampedAggregate_RejectsFarFutureTimestamp(t *testing.T) {
 		require.NoError(t, requirements.apply(store))
 		next := carryOf(nil)
 		out := protocol.StreamAggregates{}
-		require.NoError(t, p.aggregate(carryOf(carry), next, defs, observations, out, store, requirements, now))
+		require.NoError(t, p.aggregate(carryOf(carry), next, defs, observations, nil, out, store, requirements, now))
 		require.NoError(t, store.Flush(kv))
 
 		if v, ok := out[100][llotypes.AggregatorMedian]; ok {

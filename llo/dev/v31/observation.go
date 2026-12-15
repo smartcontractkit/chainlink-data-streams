@@ -30,6 +30,11 @@ type Observation struct {
 	// StreamValues may be the blob memo's own map (see blobPayloadCache) and
 	// must not be written after decode.
 	StreamValues protocol.StreamValues
+	// columns holds the stream values instead of StreamValues when the
+	// observation's blobs decoded to typed columns. Not serialized. Read the
+	// values through streamValues or streamCount unless the caller handles
+	// both forms.
+	columns *decimalColumns
 	// SupportedReportFormats are the report formats this oracle has a report
 	// codec for. Encoding is node-local state that the state transition cannot
 	// read without forking; advertising it here turns it into a replicated fact
@@ -245,10 +250,10 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 			if len(payload) > 0 && payload[0] == payloadCodecColumnar {
 				var body []byte
 				if body, err = decompressColumnarBlobPayload(payload[1:], budget); err == nil {
-					entry, err = decodeColumnarBlobPayload(body, budget)
+					entry, err = decodeColumnarBlobPayloadAs(body, budget, memo.typed())
 				}
 			} else {
-				entry, err = decodeProtoBlobPayload(payload, budget)
+				entry, err = decodeProtoBlobPayloadAs(payload, budget, memo.typed())
 			}
 			if err != nil {
 				return Observation{}, err
@@ -274,9 +279,26 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 			return Observation{}, fmt.Errorf("observation references blobs from different reads: observed at %d and %d", obs.ObservedTimestampNanoseconds, entry.observedTimestampNanos)
 		}
 		switch {
-		case obs.StreamValues == nil:
+		case obs.StreamValues == nil && obs.columns == nil && entry.cols != nil:
+			obs.columns = entry.cols
+		case obs.StreamValues == nil && obs.columns == nil:
 			obs.StreamValues = entry.values
 			sharedValues = memoized
+		case obs.columns != nil || entry.cols != nil:
+			// A later blob overrides an earlier one stream by stream, as
+			// maps.Copy does below. The merge keeps columns so that the
+			// streams of an oracle naming several blobs still use the typed
+			// median.
+			base := obs.columns
+			if base == nil {
+				base = columnsOf(obs.StreamValues)
+				obs.StreamValues, sharedValues = nil, false
+			}
+			over := entry.cols
+			if over == nil {
+				over = columnsOf(entry.values)
+			}
+			obs.columns = overlayColumns(base, over)
 		case sharedValues:
 			merged := make(protocol.StreamValues, len(obs.StreamValues)+len(entry.values))
 			maps.Copy(merged, obs.StreamValues)
@@ -284,7 +306,7 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 			sharedValues = false
 			fallthrough
 		default:
-			maps.Copy(obs.StreamValues, entry.values)
+			maps.Copy(obs.StreamValues, entry.streamValues())
 		}
 	}
 
@@ -294,6 +316,10 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 // decodeProtoBlobPayload decodes a blob payload framed raw or zstd around an
 // LLOBlobPayloadProto.
 func decodeProtoBlobPayload(payload []byte, budget int) (blobPayloadEntry, error) {
+	return decodeProtoBlobPayloadAs(payload, budget, false)
+}
+
+func decodeProtoBlobPayloadAs(payload []byte, budget int, typed bool) (blobPayloadEntry, error) {
 	raw, err := decodeBlobPayload(payload, budget)
 	if err != nil {
 		return blobPayloadEntry{}, err
@@ -313,15 +339,33 @@ func decodeProtoBlobPayload(payload []byte, budget int) (blobPayloadEntry, error
 		return blobPayloadEntry{}, errors.New("blob payload carries no cycle start seqNr")
 	}
 	values := make(protocol.StreamValues, len(chunk.StreamValues))
+	var narrow int
 	for id, pbSv := range chunk.StreamValues {
 		sv, err := streamValueFromProtoAllowNil(pbSv)
 		if err != nil {
 			return blobPayloadEntry{}, err
 		}
 		values[id] = sv
+		if d, ok := sv.(*protocol.Decimal); typed && ok && d != nil {
+			// Four exponent bytes and one gob header precede the magnitude.
+			// Only eight-byte magnitudes need a signed range check here.
+			const boundary = 4 + 1 + 8
+			if len(pbSv.Value) < boundary {
+				narrow++
+			} else if len(pbSv.Value) == boundary {
+				if _, fits := int64Coefficient(d.Decimal()); fits {
+					narrow++
+				}
+			}
+		}
+	}
+	var cols *decimalColumns
+	if narrow > len(values)/2 {
+		cols, values = columnsOf(values), nil
 	}
 	return blobPayloadEntry{
 		values:                 values,
+		cols:                   cols,
 		size:                   len(raw),
 		cycleStartSeqNr:        chunk.CycleStartSeqNr,
 		observedTimestampNanos: chunk.ObservedTimestampNanoseconds,
