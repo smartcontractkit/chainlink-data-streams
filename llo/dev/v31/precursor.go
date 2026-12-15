@@ -1,8 +1,13 @@
 package llo
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
+	"math"
 	"slices"
+
+	"github.com/shopspring/decimal"
 
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
 
@@ -52,9 +57,9 @@ func framePrecursor(raw []byte) (ocr3_1types.ReportsPlusPrecursor, error) {
 	return encodeFramedPayload(raw, precursorCodec, maxDecompressedPrecursorBytes, ocr3_1types.MaxMaxReportsPlusPrecursorBytes, "precursor")
 }
 
-// validAfterProtos builds the validAfter messages in ascending channel order
-// from one backing array. The precursor and the hot state record both use it,
-// so they encode the same set identically. It returns nil for an empty map.
+// validAfterProtos builds the hot state record's validAfter messages in
+// ascending channel order from one backing array. It returns nil for an empty
+// map.
 func validAfterProtos(validAfter map[llotypes.ChannelID]uint64) []*protocol.LLOChannelIDAndValidAfterNanosecondsProto {
 	if len(validAfter) == 0 {
 		return nil
@@ -84,47 +89,16 @@ func marshalPrecursor(p precursor) ([]byte, error) {
 		ChannelState:                    p.ChannelState,
 	}
 
+	var err error
 	if pb.ChannelState == nil && len(p.ChannelDefinitions) > 0 {
-		b, err := encodeChannelState(p.ChannelDefinitions)
-		if err != nil {
+		if pb.ChannelState, err = encodeChannelState(p.ChannelDefinitions); err != nil {
 			return nil, err
 		}
-		pb.ChannelState = b
 	}
 
-	// Build ValidAfterNanoseconds and StreamAggregates in ascending key order
-	// from one backing array each. This avoids allocating every message on its
-	// own and sorting the built messages.
-	pb.ValidAfterNanoseconds = validAfterProtos(p.ValidAfterNanoseconds)
-
-	if len(p.StreamAggregates) > 0 {
-		sids := make([]llotypes.StreamID, 0, len(p.StreamAggregates))
-		total := 0
-		for sid, aggregates := range p.StreamAggregates {
-			sids = append(sids, sid)
-			total += len(aggregates)
-		}
-		slices.Sort(sids)
-		entries := make([]protocol.LLOStreamAggregate, total)
-		pb.StreamAggregates = make([]*protocol.LLOStreamAggregate, 0, total)
-		aggs := make([]llotypes.Aggregator, 0, 4)
-		for _, sid := range sids {
-			aggregates := p.StreamAggregates[sid]
-			aggs = aggs[:0]
-			for agg := range aggregates {
-				aggs = append(aggs, agg)
-			}
-			slices.Sort(aggs)
-			for _, agg := range aggs {
-				pbSv, err := protocol.StreamValueToProto(aggregates[agg])
-				if err != nil {
-					return nil, fmt.Errorf("stream %d aggregator %v: %w", sid, agg, err)
-				}
-				e := &entries[len(pb.StreamAggregates)]
-				e.StreamID, e.StreamValue, e.Aggregator = sid, pbSv, uint32(agg)
-				pb.StreamAggregates = append(pb.StreamAggregates, e)
-			}
-		}
+	pb.ValidAfterChannelIDGaps, pb.ValidAfterDeltas = watermarkColumns(p.ValidAfterNanoseconds, p.ObservationTimestampNanoseconds)
+	if pb.StreamAggregateColumns, pb.StreamAggregates, err = encodeAggregates(p.StreamAggregates, p.ObservationTimestampNanoseconds); err != nil {
+		return nil, err
 	}
 
 	if len(p.ReportableChannelIDs) > 0 {
@@ -163,16 +137,22 @@ func decodePrecursor(b ocr3_1types.ReportsPlusPrecursor) (precursor, error) {
 	if err := proto.Unmarshal(raw, pb); err != nil {
 		return precursor{}, fmt.Errorf("unmarshal precursor: %w", err)
 	}
+	// A precursor from an older or newer format must fail, not decode with
+	// its watermarks or aggregates missing.
+	if len(pb.ProtoReflect().GetUnknown()) > 0 {
+		return precursor{}, errors.New("precursor has fields this version does not know")
+	}
 	p := precursor{
 		LifeCycleStage:                  llotypes.LifeCycleStage(pb.LifeCycleStage),
 		ObservationTimestampNanoseconds: pb.ObservationTimestampNanoseconds,
 		ChannelStateSeqNr:               pb.ChannelStateSeqNr,
 		ChannelState:                    pb.ChannelState,
-		ValidAfterNanoseconds:           map[llotypes.ChannelID]uint64{},
-		StreamAggregates:                protocol.StreamAggregates{},
 	}
-	for _, va := range pb.ValidAfterNanoseconds {
-		p.ValidAfterNanoseconds[va.ChannelID] = va.ValidAfterNanoseconds
+	if p.ValidAfterNanoseconds, err = decodeWatermarkColumns(pb.ValidAfterChannelIDGaps, pb.ValidAfterDeltas, pb.ObservationTimestampNanoseconds); err != nil {
+		return precursor{}, err
+	}
+	if p.StreamAggregates, err = decodeAggregates(pb.StreamAggregateColumns, pb.StreamAggregates, pb.ObservationTimestampNanoseconds); err != nil {
+		return precursor{}, err
 	}
 	// Every reportable channel must appear once, in ascending order, so Reports
 	// emits each at most once. definitions checks that each has a definition.
@@ -188,17 +168,247 @@ func decodePrecursor(b ocr3_1types.ReportsPlusPrecursor) (precursor, error) {
 			p.ReportableChannelIDs = append(p.ReportableChannelIDs, id)
 		}
 	}
-	for _, sa := range pb.StreamAggregates {
+	return p, nil
+}
+
+// watermarkColumns returns the watermarks as LLOPrecursorProto carries them:
+// the channel IDs as ascending gaps, and each watermark as its difference
+// from the one before, the first from base. Watermarks sit close to each
+// other and to the round's timestamp, so most deltas take a byte or two.
+func watermarkColumns(validAfter map[llotypes.ChannelID]uint64, base uint64) (gaps []uint32, deltas []int64) {
+	if len(validAfter) == 0 {
+		return nil, nil
+	}
+	ids := make([]llotypes.ChannelID, 0, len(validAfter))
+	for id := range validAfter {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	gaps = make([]uint32, len(ids))
+	deltas = make([]int64, len(ids))
+	prevID, prev := llotypes.ChannelID(0), base
+	for i, id := range ids {
+		gaps[i] = id - prevID
+		prevID = id
+		va := validAfter[id]
+		// The reader adds the difference back modulo 2^64, which restores
+		// any watermark exactly.
+		deltas[i] = int64(va - prev) //nolint:gosec // G115 wraps on purpose
+		prev = va
+	}
+	return gaps, deltas
+}
+
+// decodeWatermarkColumns reverses watermarkColumns.
+func decodeWatermarkColumns(gaps []uint32, deltas []int64, base uint64) (map[llotypes.ChannelID]uint64, error) {
+	if len(gaps) != len(deltas) {
+		return nil, fmt.Errorf("precursor watermarks: %d channel IDs for %d watermarks", len(gaps), len(deltas))
+	}
+	validAfter := make(map[llotypes.ChannelID]uint64, len(gaps))
+	id, prev := uint64(0), base
+	for i, gap := range gaps {
+		if i > 0 && gap == 0 {
+			return nil, errors.New("precursor watermarks: channel IDs not strictly ascending")
+		}
+		id += uint64(gap)
+		if id > math.MaxUint32 {
+			return nil, errors.New("precursor watermarks: channel ID out of range")
+		}
+		prev += uint64(deltas[i]) //nolint:gosec // G115 wraps on purpose, see watermarkColumns
+		validAfter[llotypes.ChannelID(id)] = prev
+	}
+	return validAfter, nil
+}
+
+// encodeAggregates splits the aggregates into columns, one entry per
+// aggregator in ascending order, and the protos of the values the columns
+// cannot carry exactly (see fitsColumns), sorted by stream and aggregator.
+// Column timestamps count from base.
+func encodeAggregates(aggregates protocol.StreamAggregates, base uint64) ([]*protocol.LLOAggregatorColumnsProto, []*protocol.LLOStreamAggregate, error) {
+	if len(aggregates) == 0 {
+		return nil, nil, nil
+	}
+	sids := make([]llotypes.StreamID, 0, len(aggregates))
+	for sid := range aggregates {
+		sids = append(sids, sid)
+	}
+	slices.Sort(sids)
+
+	// Nearly every stream has one aggregator and a channel set uses a few, so
+	// a short sorted slice beats a map.
+	type column struct {
+		agg  llotypes.Aggregator
+		ids  []llotypes.StreamID
+		vals []protocol.StreamValue
+	}
+	var columns []column
+	var rest []*protocol.LLOStreamAggregate
+	aggs := make([]llotypes.Aggregator, 0, 4)
+	for _, sid := range sids {
+		byAgg := aggregates[sid]
+		aggs = aggs[:0]
+		for agg := range byAgg {
+			aggs = append(aggs, agg)
+		}
+		slices.Sort(aggs)
+		for _, agg := range aggs {
+			v := byAgg[agg]
+			if !fitsColumns(v) {
+				pbSv, err := protocol.StreamValueToProto(v)
+				if err != nil {
+					return nil, nil, fmt.Errorf("stream %d aggregator %v: %w", sid, agg, err)
+				}
+				rest = append(rest, &protocol.LLOStreamAggregate{StreamID: sid, StreamValue: pbSv, Aggregator: uint32(agg)})
+				continue
+			}
+			i, found := slices.BinarySearchFunc(columns, agg, func(c column, a llotypes.Aggregator) int { return cmp.Compare(c.agg, a) })
+			if !found {
+				columns = slices.Insert(columns, i, column{agg: agg})
+			}
+			columns[i].ids = append(columns[i].ids, sid)
+			columns[i].vals = append(columns[i].vals, v)
+		}
+	}
+	out := make([]*protocol.LLOAggregatorColumnsProto, len(columns))
+	for i, c := range columns {
+		cols, err := buildColumns(c.ids, c.vals, base)
+		if err != nil {
+			return nil, nil, fmt.Errorf("aggregator %v: %w", c.agg, err)
+		}
+		out[i] = &protocol.LLOAggregatorColumnsProto{Aggregator: uint32(c.agg), Columns: cols}
+	}
+	return out, rest, nil
+}
+
+// decodeAggregates reverses encodeAggregates. Each (stream, aggregator) pair
+// appears once, in the columns or as a proto, and only a value the columns
+// cannot carry may be a proto, so a precursor has one encoding.
+func decodeAggregates(columns []*protocol.LLOAggregatorColumnsProto, rest []*protocol.LLOStreamAggregate, base uint64) (protocol.StreamAggregates, error) {
+	type decoded struct {
+		agg    llotypes.Aggregator
+		cols   *decimalColumns
+		values protocol.StreamValues
+	}
+	all := make([]decoded, 0, len(columns))
+	total := len(rest)
+	for i, c := range columns {
+		if c == nil || c.Columns == nil {
+			return nil, fmt.Errorf("precursor aggregates: column %d is empty", i)
+		}
+		if len(c.ProtoReflect().GetUnknown()) > 0 || len(c.Columns.ProtoReflect().GetUnknown()) > 0 {
+			return nil, fmt.Errorf("precursor aggregates: column %d has fields this version does not know", i)
+		}
+		if i > 0 && c.Aggregator <= columns[i-1].Aggregator {
+			return nil, fmt.Errorf("precursor aggregates: aggregator %d out of order", c.Aggregator)
+		}
+		if c.Columns.CycleStartSeqNr != 0 || c.Columns.ObservedTimestampNanoseconds != 0 {
+			return nil, fmt.Errorf("precursor aggregates: aggregator %d sets a blob header field", c.Aggregator)
+		}
+		// The precursor is certified and libocr limits its size, so the
+		// column length needs no limit of its own. Typed decoding skips a map
+		// entry per value.
+		values, cols, err := decodeColumns(c.Columns, base, true, math.MaxInt)
+		if err != nil {
+			return nil, fmt.Errorf("precursor aggregates for aggregator %d: %w", c.Aggregator, err)
+		}
+		n := len(values)
+		if cols != nil {
+			n = len(cols.ids) + len(cols.rest)
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("precursor aggregates: aggregator %d has no values", c.Aggregator)
+		}
+		total += n
+		all = append(all, decoded{llotypes.Aggregator(c.Aggregator), cols, values})
+	}
+
+	// Nearly every stream has one aggregator, so the total sizes the outer
+	// map closely enough.
+	out := make(protocol.StreamAggregates, total)
+	put := func(sid llotypes.StreamID, agg llotypes.Aggregator, v protocol.StreamValue) {
+		byAgg := out[sid]
+		if byAgg == nil {
+			byAgg = make(map[llotypes.Aggregator]protocol.StreamValue, 1)
+			out[sid] = byAgg
+		}
+		byAgg[agg] = v
+	}
+	for _, d := range all {
+		if d.cols == nil {
+			for sid, v := range d.values {
+				put(sid, d.agg, v)
+			}
+			continue
+		}
+		decs := make([]protocol.Decimal, len(d.cols.ids))
+		for i, sid := range d.cols.ids {
+			decs[i] = protocol.Decimal(decimal.New(d.cols.coef[i], d.cols.exp[i]))
+			put(sid, d.agg, &decs[i])
+		}
+		for sid, v := range d.cols.rest {
+			put(sid, d.agg, v)
+		}
+	}
+	for i, sa := range rest {
+		if sa == nil {
+			return nil, fmt.Errorf("precursor aggregates: proto %d is empty", i)
+		}
+		if len(sa.ProtoReflect().GetUnknown()) > 0 {
+			return nil, fmt.Errorf("precursor aggregates: proto %d has fields this version does not know", i)
+		}
+		if i > 0 {
+			prev := rest[i-1]
+			if sa.StreamID < prev.StreamID || (sa.StreamID == prev.StreamID && sa.Aggregator <= prev.Aggregator) {
+				return nil, fmt.Errorf("precursor aggregates: protos not strictly ascending at index %d", i)
+			}
+		}
+		agg := llotypes.Aggregator(sa.Aggregator)
+		if _, dup := out[sa.StreamID][agg]; dup {
+			return nil, fmt.Errorf("precursor aggregates: stream %d aggregator %v both in the columns and as a proto", sa.StreamID, agg)
+		}
 		sv, err := protocol.UnmarshalProtoStreamValue(sa.StreamValue)
 		if err != nil {
-			return precursor{}, fmt.Errorf("stream %d: %w", sa.StreamID, err)
+			return nil, fmt.Errorf("stream %d: %w", sa.StreamID, err)
 		}
-		if p.StreamAggregates[sa.StreamID] == nil {
-			p.StreamAggregates[sa.StreamID] = map[llotypes.Aggregator]protocol.StreamValue{}
+		if fitsColumns(sv) {
+			return nil, fmt.Errorf("precursor aggregates: stream %d aggregator %v is a proto but fits the columns", sa.StreamID, agg)
 		}
-		p.StreamAggregates[sa.StreamID][llotypes.Aggregator(sa.Aggregator)] = sv
+		put(sa.StreamID, agg, sv)
 	}
-	return p, nil
+	return out, nil
+}
+
+// fitsColumns reports whether the columns carry v exactly. buildColumns
+// rejects a decimal outside the observed decimal limits, which a calculated
+// aggregate can exceed, and writes a negative zero as zero. A faulty oracle
+// can send a negative zero in a proto blob and a median can pick it (see
+// int64Coefficient). Those values travel as protos instead.
+func fitsColumns(v protocol.StreamValue) bool {
+	switch v := v.(type) {
+	case *protocol.Decimal:
+		return v != nil && fitsColumnsDecimal(v.Decimal())
+	case *protocol.Quote:
+		return v != nil && fitsColumnsDecimal(v.Bid) && fitsColumnsDecimal(v.Benchmark) && fitsColumnsDecimal(v.Ask)
+	case *protocol.TimestampedStreamValue:
+		if v == nil {
+			return false
+		}
+		d, ok := v.StreamValue.(*protocol.Decimal)
+		return ok && d != nil && fitsColumnsDecimal(d.Decimal())
+	}
+	return false
+}
+
+func fitsColumnsDecimal(d decimal.Decimal) bool {
+	c := d.Coefficient()
+	if protocol.CheckObservedDecimalParts(int64(d.Exponent()), c.BitLen()) != nil {
+		return false
+	}
+	if c.IsInt64() {
+		_, ok := int64Coefficient(d)
+		return ok
+	}
+	return true
 }
 
 // definitions resolves the precursor's channel definitions through cache,

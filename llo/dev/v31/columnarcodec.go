@@ -78,14 +78,37 @@ func encodeColumnarBlobPayload(sv protocol.StreamValues, cycleStartSeqNr, observ
 		return nil, fmt.Errorf("too many stream values: %d (max %d)", len(ids), protocol.MaxObservationStreamValuesLength)
 	}
 	slices.Sort(ids)
+	vals := make([]protocol.StreamValue, len(ids))
+	for i, id := range ids {
+		vals[i] = sv[id]
+	}
 
+	pb, err := buildColumns(ids, vals, observedTimestampNanos)
+	if err != nil {
+		return nil, err
+	}
+	pb.CycleStartSeqNr = cycleStartSeqNr
+	pb.ObservedTimestampNanoseconds = observedTimestampNanos
+	raw, err := proto.Marshal(pb)
+	if err != nil {
+		return nil, fmt.Errorf("marshal columnar blob payload: %w", err)
+	}
+	if len(raw) > maxColumnarBlobPayloadBytes {
+		return nil, fmt.Errorf("columnar blob payload too large: %d > %d bytes", len(raw), maxColumnarBlobPayloadBytes)
+	}
+	return raw, nil
+}
+
+// buildColumns writes vals[i], the value of stream ids[i], into the columns of
+// an LLOColumnarBlobPayloadProto and leaves its header fields unset. ids must
+// be strictly ascending. Timestamps are stored as deltas from base. Blobs and
+// the precursor both build their columns here.
+func buildColumns(ids []llotypes.StreamID, vals []protocol.StreamValue, base uint64) (*protocol.LLOColumnarBlobPayloadProto, error) {
 	pb := &protocol.LLOColumnarBlobPayloadProto{
-		CycleStartSeqNr:              cycleStartSeqNr,
-		ObservedTimestampNanoseconds: observedTimestampNanos,
-		StreamIDGaps:                 make([]uint32, len(ids)),
-		Kinds:                        make([]byte, len(ids)),
-		Exponents:                    make([]int32, 0, len(ids)),
-		Coefficients:                 make([]int64, 0, len(ids)),
+		StreamIDGaps: make([]uint32, len(ids)),
+		Kinds:        make([]byte, len(ids)),
+		Exponents:    make([]int32, 0, len(ids)),
+		Coefficients: make([]int64, 0, len(ids)),
 	}
 	lastEscaped := 0
 	addDecimal := func(d decimal.Decimal) error {
@@ -118,7 +141,7 @@ func encodeColumnarBlobPayload(sv protocol.StreamValues, cycleStartSeqNr, observ
 		pb.StreamIDGaps[i] = id - prev
 		prev = id
 		var err error
-		switch v := sv[id].(type) {
+		switch v := vals[i].(type) {
 		case *protocol.Decimal:
 			if v == nil {
 				return nil, fmt.Errorf("stream %d: %w", id, protocol.ErrNilStreamValue)
@@ -147,8 +170,8 @@ func encodeColumnarBlobPayload(sv protocol.StreamValues, cycleStartSeqNr, observ
 			err = addDecimal(inner.Decimal())
 			// The reader adds the wrapped difference back modulo 2^64, which
 			// restores every timestamp exactly. A timestamp close to
-			// observedAt costs a byte or two.
-			pb.TimestampDeltas = append(pb.TimestampDeltas, int64(v.ObservedAtNanoseconds-observedTimestampNanos)) //nolint:gosec // G115 wraps on purpose
+			// base costs a byte or two.
+			pb.TimestampDeltas = append(pb.TimestampDeltas, int64(v.ObservedAtNanoseconds-base)) //nolint:gosec // G115 wraps on purpose
 		default:
 			return nil, fmt.Errorf("stream %d: unsupported stream value type %T", id, v)
 		}
@@ -156,15 +179,7 @@ func encodeColumnarBlobPayload(sv protocol.StreamValues, cycleStartSeqNr, observ
 			return nil, err
 		}
 	}
-
-	raw, err := proto.Marshal(pb)
-	if err != nil {
-		return nil, fmt.Errorf("marshal columnar blob payload: %w", err)
-	}
-	if len(raw) > maxColumnarBlobPayloadBytes {
-		return nil, fmt.Errorf("columnar blob payload too large: %d > %d bytes", len(raw), maxColumnarBlobPayloadBytes)
-	}
-	return raw, nil
+	return pb, nil
 }
 
 // decodeColumnarBlobPayload decodes a marshaled LLOColumnarBlobPayloadProto
@@ -192,23 +207,42 @@ func decodeColumnarBlobPayloadAs(raw []byte, budget int, typed bool) (blobPayloa
 	if pb.CycleStartSeqNr == 0 {
 		return blobPayloadEntry{}, errors.New("blob payload carries no cycle start seqNr")
 	}
+	values, cols, err := decodeColumns(pb, pb.ObservedTimestampNanoseconds, typed, protocol.MaxObservationStreamValuesLength)
+	if err != nil {
+		return blobPayloadEntry{}, err
+	}
+	return blobPayloadEntry{
+		values:                 values,
+		cols:                   cols,
+		size:                   len(raw),
+		cycleStartSeqNr:        pb.CycleStartSeqNr,
+		observedTimestampNanos: pb.ObservedTimestampNanoseconds,
+	}, nil
+}
+
+// decodeColumns decodes the columns of pb, which holds at most maxValues
+// streams, and checks that they agree with each other. Timestamps count from
+// base. With typed set, the plain decimals whose coefficients fit an int64 go
+// to the returned columns and the other values to the map, as for
+// decodeColumnarBlobPayloadAs. Blobs and the precursor both decode here.
+func decodeColumns(pb *protocol.LLOColumnarBlobPayloadProto, base uint64, typed bool, maxValues int) (protocol.StreamValues, *decimalColumns, error) {
 	n := len(pb.StreamIDGaps)
-	if n > protocol.MaxObservationStreamValuesLength {
-		return blobPayloadEntry{}, fmt.Errorf("blob payload has too many stream values: %d (max %d)", n, protocol.MaxObservationStreamValuesLength)
+	if n > maxValues {
+		return nil, nil, fmt.Errorf("columnar payload has too many stream values: %d (max %d)", n, maxValues)
 	}
 	if len(pb.Kinds) != n {
-		return blobPayloadEntry{}, fmt.Errorf("columnar blob payload: %d kinds for %d streams", len(pb.Kinds), n)
+		return nil, nil, fmt.Errorf("columnar blob payload: %d kinds for %d streams", len(pb.Kinds), n)
 	}
 
 	ids := make([]llotypes.StreamID, n)
 	id := uint64(0)
 	for i, gap := range pb.StreamIDGaps {
 		if i > 0 && gap == 0 {
-			return blobPayloadEntry{}, errors.New("columnar blob payload: stream IDs not strictly ascending")
+			return nil, nil, errors.New("columnar blob payload: stream IDs not strictly ascending")
 		}
 		id += uint64(gap)
 		if id > math.MaxUint32 {
-			return blobPayloadEntry{}, errors.New("columnar blob payload: stream ID out of range")
+			return nil, nil, errors.New("columnar blob payload: stream ID out of range")
 		}
 		ids[i] = llotypes.StreamID(id)
 	}
@@ -224,23 +258,23 @@ func decodeColumnarBlobPayloadAs(raw []byte, budget int, typed bool) (blobPayloa
 			nDecimals++
 			nTimestamps++
 		default:
-			return blobPayloadEntry{}, fmt.Errorf("columnar blob payload: unknown value kind %d", k)
+			return nil, nil, fmt.Errorf("columnar blob payload: unknown value kind %d", k)
 		}
 	}
 	exps, coefs := pb.Exponents, pb.Coefficients
 	if len(exps) != nDecimals || len(coefs) != nDecimals {
-		return blobPayloadEntry{}, fmt.Errorf("columnar blob payload: %d exponents and %d coefficients for %d decimals", len(exps), len(coefs), nDecimals)
+		return nil, nil, fmt.Errorf("columnar blob payload: %d exponents and %d coefficients for %d decimals", len(exps), len(coefs), nDecimals)
 	}
 	if len(pb.TimestampDeltas) != nTimestamps {
-		return blobPayloadEntry{}, fmt.Errorf("columnar blob payload: %d timestamps for %d timestamped streams", len(pb.TimestampDeltas), nTimestamps)
+		return nil, nil, fmt.Errorf("columnar blob payload: %d timestamps for %d timestamped streams", len(pb.TimestampDeltas), nTimestamps)
 	}
 	if len(pb.EscapedLengths) != len(pb.EscapedIndexGaps) {
-		return blobPayloadEntry{}, errors.New("columnar blob payload: escaped indexes and lengths differ in count")
+		return nil, nil, errors.New("columnar blob payload: escaped indexes and lengths differ in count")
 	}
 
 	for i, c := range coefs {
 		if err := checkInt64Decimal(c, exps[i]); err != nil {
-			return blobPayloadEntry{}, err
+			return nil, nil, err
 		}
 	}
 	// decs holds the escaped decimals, and every decimal unless typed is set.
@@ -257,15 +291,15 @@ func decodeColumnarBlobPayloadAs(raw []byte, budget int, typed bool) (blobPayloa
 	idx, mags := 0, pb.EscapedMagnitudes
 	for i, gap := range pb.EscapedIndexGaps {
 		if i > 0 && gap == 0 {
-			return blobPayloadEntry{}, errors.New("columnar blob payload: escaped indexes not strictly ascending")
+			return nil, nil, errors.New("columnar blob payload: escaped indexes not strictly ascending")
 		}
 		if uint64(gap) >= uint64(nDecimals-idx) {
-			return blobPayloadEntry{}, errors.New("columnar blob payload: escaped index out of range")
+			return nil, nil, errors.New("columnar blob payload: escaped index out of range")
 		}
 		idx += int(gap)
 		// An escaped coefficient leaves a zero in the coefficients column.
 		if coefs[idx] != 0 {
-			return blobPayloadEntry{}, errors.New("columnar blob payload: escaped index out of range")
+			return nil, nil, errors.New("columnar blob payload: escaped index out of range")
 		}
 		l := pb.EscapedLengths[i]
 		neg := l < 0
@@ -273,7 +307,7 @@ func decodeColumnarBlobPayloadAs(raw []byte, budget int, typed bool) (blobPayloa
 			l = -l
 		}
 		if l <= 0 || l > maxColumnarMagnitudeBytes || int(l) > len(mags) {
-			return blobPayloadEntry{}, fmt.Errorf("%w: escaped magnitude of %d bytes", protocol.ErrDecimalCoefficientOutOfRange, pb.EscapedLengths[i])
+			return nil, nil, fmt.Errorf("%w: escaped magnitude of %d bytes", protocol.ErrDecimalCoefficientOutOfRange, pb.EscapedLengths[i])
 		}
 		c := coefficient.SetBytes(mags[:l])
 		mags = mags[l:]
@@ -281,23 +315,18 @@ func decodeColumnarBlobPayloadAs(raw []byte, budget int, typed bool) (blobPayloa
 			c.Neg(c)
 		}
 		if err := protocol.CheckObservedDecimalParts(int64(exps[idx]), c.BitLen()); err != nil {
-			return blobPayloadEntry{}, err
+			return nil, nil, err
 		}
 		decs[idx] = decimal.NewFromBigInt(c, exps[idx])
 		escaped[idx] = true
 	}
 	if len(mags) != 0 {
-		return blobPayloadEntry{}, fmt.Errorf("columnar blob payload: %d trailing escaped bytes", len(mags))
+		return nil, nil, fmt.Errorf("columnar blob payload: %d trailing escaped bytes", len(mags))
 	}
 
 	if typed && nQuotes+nTimestamps+nEscaped == 0 {
 		// The unmarshaled columns become the entry's columns, with no copy.
-		return blobPayloadEntry{
-			cols:                   &decimalColumns{ids: ids, coef: coefs, exp: exps},
-			size:                   len(raw),
-			cycleStartSeqNr:        pb.CycleStartSeqNr,
-			observedTimestampNanos: pb.ObservedTimestampNanoseconds,
-		}, nil
+		return nil, &decimalColumns{ids: ids, coef: coefs, exp: exps}, nil
 	}
 
 	// At half wide or more the extra indexing costs as much as a map
@@ -367,7 +396,7 @@ func decodeColumnarBlobPayloadAs(raw []byte, budget int, typed bool) (blobPayloa
 		case columnarKindTimestampedDecimal:
 			plain = append(plain, protocol.Decimal(dec(di)))
 			stamped = append(stamped, protocol.TimestampedStreamValue{
-				ObservedAtNanoseconds: pb.ObservedTimestampNanoseconds + uint64(pb.TimestampDeltas[ti]), //nolint:gosec // G115 wraps on purpose, see the encoder
+				ObservedAtNanoseconds: base + uint64(pb.TimestampDeltas[ti]), //nolint:gosec // G115 wraps on purpose, see the encoder
 				StreamValue:           &plain[len(plain)-1],
 			})
 			values[id] = &stamped[len(stamped)-1]
@@ -380,19 +409,9 @@ func decodeColumnarBlobPayloadAs(raw []byte, budget int, typed bool) (blobPayloa
 		if len(values) > 0 {
 			cols.rest = values
 		}
-		return blobPayloadEntry{
-			cols:                   cols,
-			size:                   len(raw),
-			cycleStartSeqNr:        pb.CycleStartSeqNr,
-			observedTimestampNanos: pb.ObservedTimestampNanoseconds,
-		}, nil
+		return nil, cols, nil
 	}
-	return blobPayloadEntry{
-		values:                 values,
-		size:                   len(raw),
-		cycleStartSeqNr:        pb.CycleStartSeqNr,
-		observedTimestampNanos: pb.ObservedTimestampNanoseconds,
-	}, nil
+	return values, nil, nil
 }
 
 // checkInt64Decimal applies the observed decimal rules to a coefficient that

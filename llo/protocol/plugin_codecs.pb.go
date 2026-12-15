@@ -1501,21 +1501,31 @@ func (x *LLOColumnarBlobPayloadProto) GetTimestampDeltas() []int64 {
 //
 // reportableChannelIDs is the reportability decision StateTransition made for
 // the round, so Reports emits exactly the channels whose watermark advances.
-// streamAggregates carries only the values those channels report.
 //
-// NOTE: must serialize deterministically, hence use of repeated tuple instead of
-// maps. validAfterNanoseconds and reportableChannelIDs MUST be sorted ascending
-// by channelID; streamAggregates MUST be sorted ascending by (streamID,
-// aggregator).
+// The aggregates travel as columns. streamAggregateColumns holds one entry per
+// aggregator, in ascending order, with that aggregator's values in the
+// columnar blob layout. streamAggregates holds only the values the columns
+// cannot carry exactly, such as a negative zero, sorted ascending by
+// (streamID, aggregator). A (stream, aggregator) pair appears once.
+//
+// The watermarks are two columns of equal length. validAfterChannelIDGaps holds
+// the first channel ID, then the gap to each next one. validAfterDeltas holds
+// each watermark's difference from the one before, the first from
+// observationTimestampNanoseconds, wrapping modulo 2^64.
+//
+// NOTE: must serialize deterministically, hence the use of sorted repeated
+// fields instead of maps. reportableChannelIDs MUST be sorted ascending.
 type LLOPrecursorProto struct {
-	state                           protoimpl.MessageState                       `protogen:"open.v1"`
-	LifeCycleStage                  string                                       `protobuf:"bytes,1,opt,name=lifeCycleStage,proto3" json:"lifeCycleStage,omitempty"`
-	ObservationTimestampNanoseconds uint64                                       `protobuf:"varint,2,opt,name=observationTimestampNanoseconds,proto3" json:"observationTimestampNanoseconds,omitempty"`
-	ChannelState                    []byte                                       `protobuf:"bytes,3,opt,name=channelState,proto3" json:"channelState,omitempty"`
-	ValidAfterNanoseconds           []*LLOChannelIDAndValidAfterNanosecondsProto `protobuf:"bytes,4,rep,name=validAfterNanoseconds,proto3" json:"validAfterNanoseconds,omitempty"`
-	StreamAggregates                []*LLOStreamAggregate                        `protobuf:"bytes,5,rep,name=streamAggregates,proto3" json:"streamAggregates,omitempty"`
-	ChannelStateSeqNr               uint64                                       `protobuf:"varint,6,opt,name=channelStateSeqNr,proto3" json:"channelStateSeqNr,omitempty"`
-	ReportableChannelIDs            []uint32                                     `protobuf:"varint,7,rep,packed,name=reportableChannelIDs,proto3" json:"reportableChannelIDs,omitempty"`
+	state                           protoimpl.MessageState       `protogen:"open.v1"`
+	LifeCycleStage                  string                       `protobuf:"bytes,1,opt,name=lifeCycleStage,proto3" json:"lifeCycleStage,omitempty"`
+	ObservationTimestampNanoseconds uint64                       `protobuf:"varint,2,opt,name=observationTimestampNanoseconds,proto3" json:"observationTimestampNanoseconds,omitempty"`
+	ChannelState                    []byte                       `protobuf:"bytes,3,opt,name=channelState,proto3" json:"channelState,omitempty"`
+	StreamAggregateColumns          []*LLOAggregatorColumnsProto `protobuf:"bytes,4,rep,name=streamAggregateColumns,proto3" json:"streamAggregateColumns,omitempty"`
+	StreamAggregates                []*LLOStreamAggregate        `protobuf:"bytes,5,rep,name=streamAggregates,proto3" json:"streamAggregates,omitempty"`
+	ChannelStateSeqNr               uint64                       `protobuf:"varint,6,opt,name=channelStateSeqNr,proto3" json:"channelStateSeqNr,omitempty"`
+	ReportableChannelIDs            []uint32                     `protobuf:"varint,7,rep,packed,name=reportableChannelIDs,proto3" json:"reportableChannelIDs,omitempty"`
+	ValidAfterChannelIDGaps         []uint32                     `protobuf:"varint,8,rep,packed,name=validAfterChannelIDGaps,proto3" json:"validAfterChannelIDGaps,omitempty"`
+	ValidAfterDeltas                []int64                      `protobuf:"zigzag64,9,rep,packed,name=validAfterDeltas,proto3" json:"validAfterDeltas,omitempty"`
 	unknownFields                   protoimpl.UnknownFields
 	sizeCache                       protoimpl.SizeCache
 }
@@ -1571,9 +1581,9 @@ func (x *LLOPrecursorProto) GetChannelState() []byte {
 	return nil
 }
 
-func (x *LLOPrecursorProto) GetValidAfterNanoseconds() []*LLOChannelIDAndValidAfterNanosecondsProto {
+func (x *LLOPrecursorProto) GetStreamAggregateColumns() []*LLOAggregatorColumnsProto {
 	if x != nil {
-		return x.ValidAfterNanoseconds
+		return x.StreamAggregateColumns
 	}
 	return nil
 }
@@ -1599,6 +1609,75 @@ func (x *LLOPrecursorProto) GetReportableChannelIDs() []uint32 {
 	return nil
 }
 
+func (x *LLOPrecursorProto) GetValidAfterChannelIDGaps() []uint32 {
+	if x != nil {
+		return x.ValidAfterChannelIDGaps
+	}
+	return nil
+}
+
+func (x *LLOPrecursorProto) GetValidAfterDeltas() []int64 {
+	if x != nil {
+		return x.ValidAfterDeltas
+	}
+	return nil
+}
+
+// LLOAggregatorColumnsProto holds one aggregator's precursor values. columns
+// leaves cycleStartSeqNr and observedTimestampNanoseconds unset, and its
+// timestamp deltas count from the precursor's observationTimestampNanoseconds.
+type LLOAggregatorColumnsProto struct {
+	state         protoimpl.MessageState       `protogen:"open.v1"`
+	Aggregator    uint32                       `protobuf:"varint,1,opt,name=aggregator,proto3" json:"aggregator,omitempty"`
+	Columns       *LLOColumnarBlobPayloadProto `protobuf:"bytes,2,opt,name=columns,proto3" json:"columns,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LLOAggregatorColumnsProto) Reset() {
+	*x = LLOAggregatorColumnsProto{}
+	mi := &file_plugin_codecs_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LLOAggregatorColumnsProto) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LLOAggregatorColumnsProto) ProtoMessage() {}
+
+func (x *LLOAggregatorColumnsProto) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_codecs_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LLOAggregatorColumnsProto.ProtoReflect.Descriptor instead.
+func (*LLOAggregatorColumnsProto) Descriptor() ([]byte, []int) {
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *LLOAggregatorColumnsProto) GetAggregator() uint32 {
+	if x != nil {
+		return x.Aggregator
+	}
+	return 0
+}
+
+func (x *LLOAggregatorColumnsProto) GetColumns() *LLOColumnarBlobPayloadProto {
+	if x != nil {
+		return x.Columns
+	}
+	return nil
+}
+
 // LLOCodecSupportProto is the v31 KeyValueState record (c/codecs) holding the
 // report formats each oracle last advertised a codec for.
 // NOTE: must serialize deterministically. oracles MUST be sorted ascending by
@@ -1612,7 +1691,7 @@ type LLOCodecSupportProto struct {
 
 func (x *LLOCodecSupportProto) Reset() {
 	*x = LLOCodecSupportProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[21]
+	mi := &file_plugin_codecs_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1624,7 +1703,7 @@ func (x *LLOCodecSupportProto) String() string {
 func (*LLOCodecSupportProto) ProtoMessage() {}
 
 func (x *LLOCodecSupportProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[21]
+	mi := &file_plugin_codecs_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1637,7 +1716,7 @@ func (x *LLOCodecSupportProto) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOCodecSupportProto.ProtoReflect.Descriptor instead.
 func (*LLOCodecSupportProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{21}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *LLOCodecSupportProto) GetOracles() []*LLOOracleCodecSupportProto {
@@ -1659,7 +1738,7 @@ type LLOOracleCodecSupportProto struct {
 
 func (x *LLOOracleCodecSupportProto) Reset() {
 	*x = LLOOracleCodecSupportProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[22]
+	mi := &file_plugin_codecs_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1671,7 +1750,7 @@ func (x *LLOOracleCodecSupportProto) String() string {
 func (*LLOOracleCodecSupportProto) ProtoMessage() {}
 
 func (x *LLOOracleCodecSupportProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[22]
+	mi := &file_plugin_codecs_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1684,7 +1763,7 @@ func (x *LLOOracleCodecSupportProto) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOOracleCodecSupportProto.ProtoReflect.Descriptor instead.
 func (*LLOOracleCodecSupportProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{22}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *LLOOracleCodecSupportProto) GetOracleID() uint32 {
@@ -1818,15 +1897,22 @@ const file_plugin_codecs_proto_rawDesc = "" +
 	"\x0eescapedLengths\x18\b \x03(\x11R\x0eescapedLengths\x12,\n" +
 	"\x11escapedMagnitudes\x18\t \x01(\fR\x11escapedMagnitudes\x12(\n" +
 	"\x0ftimestampDeltas\x18\n" +
-	" \x03(\x12R\x0ftimestampDeltas\"\xb4\x03\n" +
+	" \x03(\x12R\x0ftimestampDeltas\"\x8c\x04\n" +
 	"\x11LLOPrecursorProto\x12&\n" +
 	"\x0elifeCycleStage\x18\x01 \x01(\tR\x0elifeCycleStage\x12H\n" +
 	"\x1fobservationTimestampNanoseconds\x18\x02 \x01(\x04R\x1fobservationTimestampNanoseconds\x12\"\n" +
-	"\fchannelState\x18\x03 \x01(\fR\fchannelState\x12c\n" +
-	"\x15validAfterNanoseconds\x18\x04 \x03(\v2-.v1.LLOChannelIDAndValidAfterNanosecondsProtoR\x15validAfterNanoseconds\x12B\n" +
+	"\fchannelState\x18\x03 \x01(\fR\fchannelState\x12U\n" +
+	"\x16streamAggregateColumns\x18\x04 \x03(\v2\x1d.v1.LLOAggregatorColumnsProtoR\x16streamAggregateColumns\x12B\n" +
 	"\x10streamAggregates\x18\x05 \x03(\v2\x16.v1.LLOStreamAggregateR\x10streamAggregates\x12,\n" +
 	"\x11channelStateSeqNr\x18\x06 \x01(\x04R\x11channelStateSeqNr\x122\n" +
-	"\x14reportableChannelIDs\x18\a \x03(\rR\x14reportableChannelIDs\"P\n" +
+	"\x14reportableChannelIDs\x18\a \x03(\rR\x14reportableChannelIDs\x128\n" +
+	"\x17validAfterChannelIDGaps\x18\b \x03(\rR\x17validAfterChannelIDGaps\x12*\n" +
+	"\x10validAfterDeltas\x18\t \x03(\x12R\x10validAfterDeltas\"v\n" +
+	"\x19LLOAggregatorColumnsProto\x12\x1e\n" +
+	"\n" +
+	"aggregator\x18\x01 \x01(\rR\n" +
+	"aggregator\x129\n" +
+	"\acolumns\x18\x02 \x01(\v2\x1f.v1.LLOColumnarBlobPayloadProtoR\acolumns\"P\n" +
 	"\x14LLOCodecSupportProto\x128\n" +
 	"\aoracles\x18\x01 \x03(\v2\x1e.v1.LLOOracleCodecSupportProtoR\aoracles\"^\n" +
 	"\x1aLLOOracleCodecSupportProto\x12\x1a\n" +
@@ -1847,7 +1933,7 @@ func file_plugin_codecs_proto_rawDescGZIP() []byte {
 }
 
 var file_plugin_codecs_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_plugin_codecs_proto_msgTypes = make([]protoimpl.MessageInfo, 26)
+var file_plugin_codecs_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_plugin_codecs_proto_goTypes = []any{
 	(LLOStreamValue_Type)(0),                          // 0: v1.LLOStreamValue.Type
 	(*LLOObservationProto)(nil),                       // 1: v1.LLOObservationProto
@@ -1871,15 +1957,16 @@ var file_plugin_codecs_proto_goTypes = []any{
 	(*LLOBlobPayloadProto)(nil),                       // 19: v1.LLOBlobPayloadProto
 	(*LLOColumnarBlobPayloadProto)(nil),               // 20: v1.LLOColumnarBlobPayloadProto
 	(*LLOPrecursorProto)(nil),                         // 21: v1.LLOPrecursorProto
-	(*LLOCodecSupportProto)(nil),                      // 22: v1.LLOCodecSupportProto
-	(*LLOOracleCodecSupportProto)(nil),                // 23: v1.LLOOracleCodecSupportProto
-	nil,                                               // 24: v1.LLOObservationProto.UpdateChannelDefinitionsEntry
-	nil,                                               // 25: v1.LLOObservationProto.StreamValuesEntry
-	nil,                                               // 26: v1.LLOBlobPayloadProto.StreamValuesEntry
+	(*LLOAggregatorColumnsProto)(nil),                 // 22: v1.LLOAggregatorColumnsProto
+	(*LLOCodecSupportProto)(nil),                      // 23: v1.LLOCodecSupportProto
+	(*LLOOracleCodecSupportProto)(nil),                // 24: v1.LLOOracleCodecSupportProto
+	nil,                                               // 25: v1.LLOObservationProto.UpdateChannelDefinitionsEntry
+	nil,                                               // 26: v1.LLOObservationProto.StreamValuesEntry
+	nil,                                               // 27: v1.LLOBlobPayloadProto.StreamValuesEntry
 }
 var file_plugin_codecs_proto_depIdxs = []int32{
-	24, // 0: v1.LLOObservationProto.updateChannelDefinitions:type_name -> v1.LLOObservationProto.UpdateChannelDefinitionsEntry
-	25, // 1: v1.LLOObservationProto.streamValues:type_name -> v1.LLOObservationProto.StreamValuesEntry
+	25, // 0: v1.LLOObservationProto.updateChannelDefinitions:type_name -> v1.LLOObservationProto.UpdateChannelDefinitionsEntry
+	26, // 1: v1.LLOObservationProto.streamValues:type_name -> v1.LLOObservationProto.StreamValuesEntry
 	0,  // 2: v1.LLOStreamValue.type:type_name -> v1.LLOStreamValue.Type
 	2,  // 3: v1.LLOTimestampedStreamValue.streamValue:type_name -> v1.LLOStreamValue
 	2,  // 4: v1.LLOStreamHistoryRecord.value:type_name -> v1.LLOStreamValue
@@ -1896,18 +1983,19 @@ var file_plugin_codecs_proto_depIdxs = []int32{
 	13, // 15: v1.LLOChannelStateProto.channelDefinitions:type_name -> v1.LLOChannelIDAndDefinitionProto
 	15, // 16: v1.LLOHotStateProto.validAfterNanoseconds:type_name -> v1.LLOChannelIDAndValidAfterNanosecondsProto
 	16, // 17: v1.LLOHotStateProto.streamAggregates:type_name -> v1.LLOStreamAggregate
-	26, // 18: v1.LLOBlobPayloadProto.streamValues:type_name -> v1.LLOBlobPayloadProto.StreamValuesEntry
-	15, // 19: v1.LLOPrecursorProto.validAfterNanoseconds:type_name -> v1.LLOChannelIDAndValidAfterNanosecondsProto
+	27, // 18: v1.LLOBlobPayloadProto.streamValues:type_name -> v1.LLOBlobPayloadProto.StreamValuesEntry
+	22, // 19: v1.LLOPrecursorProto.streamAggregateColumns:type_name -> v1.LLOAggregatorColumnsProto
 	16, // 20: v1.LLOPrecursorProto.streamAggregates:type_name -> v1.LLOStreamAggregate
-	23, // 21: v1.LLOCodecSupportProto.oracles:type_name -> v1.LLOOracleCodecSupportProto
-	8,  // 22: v1.LLOObservationProto.UpdateChannelDefinitionsEntry.value:type_name -> v1.LLOChannelDefinitionProto
-	2,  // 23: v1.LLOObservationProto.StreamValuesEntry.value:type_name -> v1.LLOStreamValue
-	2,  // 24: v1.LLOBlobPayloadProto.StreamValuesEntry.value:type_name -> v1.LLOStreamValue
-	25, // [25:25] is the sub-list for method output_type
-	25, // [25:25] is the sub-list for method input_type
-	25, // [25:25] is the sub-list for extension type_name
-	25, // [25:25] is the sub-list for extension extendee
-	0,  // [0:25] is the sub-list for field type_name
+	20, // 21: v1.LLOAggregatorColumnsProto.columns:type_name -> v1.LLOColumnarBlobPayloadProto
+	24, // 22: v1.LLOCodecSupportProto.oracles:type_name -> v1.LLOOracleCodecSupportProto
+	8,  // 23: v1.LLOObservationProto.UpdateChannelDefinitionsEntry.value:type_name -> v1.LLOChannelDefinitionProto
+	2,  // 24: v1.LLOObservationProto.StreamValuesEntry.value:type_name -> v1.LLOStreamValue
+	2,  // 25: v1.LLOBlobPayloadProto.StreamValuesEntry.value:type_name -> v1.LLOStreamValue
+	26, // [26:26] is the sub-list for method output_type
+	26, // [26:26] is the sub-list for method input_type
+	26, // [26:26] is the sub-list for extension type_name
+	26, // [26:26] is the sub-list for extension extendee
+	0,  // [0:26] is the sub-list for field type_name
 }
 
 func init() { file_plugin_codecs_proto_init() }
@@ -1921,7 +2009,7 @@ func file_plugin_codecs_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plugin_codecs_proto_rawDesc), len(file_plugin_codecs_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   26,
+			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

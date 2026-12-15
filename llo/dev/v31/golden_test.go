@@ -45,7 +45,7 @@ func goldenBytes(t *testing.T, name string, got []byte) {
 // exercises every field, both stream value types, and out-of-order map keys so
 // that the sorting the encoder does is part of what is frozen.
 func goldenPrecursor() precursor {
-	return precursor{
+	p := precursor{
 		LifeCycleStage:                  llotypes.LifeCycleStage("production"),
 		ObservationTimestampNanoseconds: 1_700_000_000_000_000_000,
 		ChannelStateSeqNr:               42,
@@ -75,6 +75,15 @@ func goldenPrecursor() precursor {
 		},
 		ReportableChannelIDs: []llotypes.ChannelID{1, 3},
 	}
+	// A negative zero, which travels outside the columns.
+	p.StreamAggregates[400] = map[llotypes.Aggregator]protocol.StreamValue{llotypes.AggregatorMedian: protocol.ToDecimal(negativeZero(-8))}
+	// Enough similar prices that zstd shrinks the precursor.
+	for i := range 64 {
+		p.StreamAggregates[llotypes.StreamID(1000+i)] = map[llotypes.Aggregator]protocol.StreamValue{
+			llotypes.AggregatorMedian: protocol.ToDecimal(decimal.New(250_000_000_000+int64(i%4), -8)),
+		}
+	}
+	return p
 }
 
 func Test_Golden_Precursor(t *testing.T) {
