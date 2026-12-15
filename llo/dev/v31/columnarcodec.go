@@ -47,6 +47,16 @@ const (
 // applies the coefficient bound itself, as the proto codec's decode does.
 const maxColumnarMagnitudeBytes = (protocol.MaxDecimalCoefficientBits + 7) / 8
 
+// checkInt64Decimal applies the observed decimal rules to a coefficient that
+// fits an int64, without building the decimal.
+func checkInt64Decimal(coefficient int64, exponent int32) error {
+	mag := uint64(coefficient) //nolint:gosec // G115 two's complement, negated below
+	if coefficient < 0 {
+		mag = -mag
+	}
+	return protocol.CheckObservedDecimalParts(int64(exponent), bits.Len64(mag))
+}
+
 var errColumnarTruncated = errors.New("columnar blob payload: truncated or malformed varint")
 
 // encodeColumnarBlobPayload writes stream values as a framed columnar blob
@@ -295,6 +305,14 @@ func (r *columnarReader) bytes(n int) []byte {
 // It applies the same bounds as the proto path. Each count is checked against
 // the bytes left before anything is allocated for it.
 func decodeColumnarBlobPayload(body []byte, budget int) (blobPayloadEntry, error) {
+	return decodeColumnarBlobPayloadAs(body, budget, false)
+}
+
+// decodeColumnarBlobPayloadAs decodes like decodeColumnarBlobPayload. With
+// typed set, it decodes plain decimals whose coefficients fit an int64 into
+// columns (entry.cols) and only the other values into a map. Those decimals
+// are nearly all of a blob and cost no allocation per value.
+func decodeColumnarBlobPayloadAs(body []byte, budget int, typed bool) (blobPayloadEntry, error) {
 	if len(body) > budget {
 		return blobPayloadEntry{}, fmt.Errorf("decompressed blob payload too large: %d > %d bytes", len(body), budget)
 	}
@@ -381,6 +399,7 @@ func decodeColumnarBlobPayload(body []byte, budget int) (blobPayloadEntry, error
 
 	exps := make([]int32, nDecimals)
 	escaped := make([]bool, nDecimals)
+	nEscaped := 0
 	for i := range exps {
 		h := r.uvarint()
 		e := unzigzag64(h >> 1)
@@ -391,21 +410,60 @@ func decodeColumnarBlobPayload(body []byte, budget int) (blobPayloadEntry, error
 			return blobPayloadEntry{}, err
 		}
 		exps[i] = int32(e) //nolint:gosec // G115 bounded by CheckObservedDecimalParts
-		escaped[i] = h&1 == 1
+		if h&1 == 1 {
+			escaped[i] = true
+			nEscaped++
+		}
 	}
 
+	if typed && nQuotes+nTimestamps+nEscaped == 0 {
+		coef := make([]int64, nDecimals)
+		for i := range coef {
+			coef[i] = r.varint()
+			if err := checkInt64Decimal(coef[i], exps[i]); err != nil {
+				return blobPayloadEntry{}, err
+			}
+		}
+		if r.err != nil {
+			return blobPayloadEntry{}, r.err
+		}
+		if len(r.b) != 0 {
+			return blobPayloadEntry{}, fmt.Errorf("columnar blob payload: %d trailing bytes", len(r.b))
+		}
+		return blobPayloadEntry{
+			cols:                   &decimalColumns{ids: ids, coef: coef, exp: exps},
+			size:                   len(body),
+			cycleStartSeqNr:        cycleStartSeqNr,
+			observedTimestampNanos: observedAt,
+		}, nil
+	}
+
+	// At half wide or more the extra indexing costs as much as a map
+	// tally in BenchmarkStateTransitionWideCoefficients. Quote fields
+	// count separately in nEscaped, so only use that ratio for decimals.
+	if nQuotes+nTimestamps == int(n) || (nQuotes+nTimestamps == 0 && 2*nEscaped >= int(n)) {
+		typed = false
+	}
+
+	// If typed is set, the plain decimals that fit an int64 still go to
+	// columns. The rest of the blob needs the general types and goes to a
+	// map.
+	var raw []int64
+	if typed {
+		raw = make([]int64, nDecimals)
+	}
 	decs := make([]decimal.Decimal, nDecimals)
 	for i := range decs {
 		if !escaped[i] {
 			v := r.varint()
-			mag := uint64(v) //nolint:gosec // G115 two's complement, negated below
-			if v < 0 {
-				mag = -mag
-			}
-			if err := protocol.CheckObservedDecimalParts(int64(exps[i]), bits.Len64(mag)); err != nil {
+			if err := checkInt64Decimal(v, exps[i]); err != nil {
 				return blobPayloadEntry{}, err
 			}
-			decs[i] = decimal.New(v, exps[i])
+			if raw != nil {
+				raw[i] = v
+			} else {
+				decs[i] = decimal.New(v, exps[i])
+			}
 			continue
 		}
 		l := r.varint()
@@ -447,24 +505,55 @@ func decodeColumnarBlobPayload(body []byte, budget int) (blobPayloadEntry, error
 		return blobPayloadEntry{}, fmt.Errorf("columnar blob payload: %d trailing bytes", len(r.b))
 	}
 
+	var cols *decimalColumns
+	nMaps := n
+	if typed {
+		// Each value outside the columns holds at least one escaped decimal,
+		// a quote or a timestamp.
+		nMaps = min(n, uint64(nQuotes+nTimestamps+nEscaped)) //nolint:gosec // G115 non-negative counts
+		cols = &decimalColumns{
+			ids:  make([]llotypes.StreamID, 0, n),
+			coef: make([]int64, 0, n),
+			exp:  make([]int32, 0, n),
+		}
+	}
 	// One backing array per type instead of an allocation per value.
-	plain := make([]protocol.Decimal, 0, nDecimals-3*nQuotes)
+	nPlain := nDecimals - 3*nQuotes
+	if typed {
+		nPlain = int(nMaps) //nolint:gosec // G115 bounded by n
+	}
+	plain := make([]protocol.Decimal, 0, nPlain)
 	quotes := make([]protocol.Quote, 0, nQuotes)
 	stamped := make([]protocol.TimestampedStreamValue, 0, nTimestamps)
-	values := make(protocol.StreamValues, n)
+	// dec returns the k-th decimal. If typed is set, the unescaped decimals
+	// are only in raw, so dec builds them from it.
+	dec := func(k int) decimal.Decimal {
+		if raw != nil && !escaped[k] {
+			return decimal.New(raw[k], exps[k])
+		}
+		return decs[k]
+	}
+	values := make(protocol.StreamValues, nMaps)
 	di, ti := 0, 0
 	for i, id := range ids {
 		switch kinds[i] {
 		case columnarKindDecimal:
-			plain = append(plain, protocol.Decimal(decs[di]))
+			if cols != nil && !escaped[di] {
+				cols.ids = append(cols.ids, id)
+				cols.coef = append(cols.coef, raw[di])
+				cols.exp = append(cols.exp, exps[di])
+				di++
+				continue
+			}
+			plain = append(plain, protocol.Decimal(dec(di)))
 			values[id] = &plain[len(plain)-1]
 			di++
 		case columnarKindQuote:
-			quotes = append(quotes, protocol.Quote{Bid: decs[di], Benchmark: decs[di+1], Ask: decs[di+2]})
+			quotes = append(quotes, protocol.Quote{Bid: dec(di), Benchmark: dec(di + 1), Ask: dec(di + 2)})
 			values[id] = &quotes[len(quotes)-1]
 			di += 3
 		case columnarKindTimestampedDecimal:
-			plain = append(plain, protocol.Decimal(decs[di]))
+			plain = append(plain, protocol.Decimal(dec(di)))
 			stamped = append(stamped, protocol.TimestampedStreamValue{
 				ObservedAtNanoseconds: timestamps[ti],
 				StreamValue:           &plain[len(plain)-1],
@@ -475,6 +564,17 @@ func decodeColumnarBlobPayload(body []byte, budget int) (blobPayloadEntry, error
 		}
 	}
 
+	if cols != nil {
+		if len(values) > 0 {
+			cols.rest = values
+		}
+		return blobPayloadEntry{
+			cols:                   cols,
+			size:                   len(body),
+			cycleStartSeqNr:        cycleStartSeqNr,
+			observedTimestampNanos: observedAt,
+		}, nil
+	}
 	return blobPayloadEntry{
 		values:                 values,
 		size:                   len(body),

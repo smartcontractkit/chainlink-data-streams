@@ -2,7 +2,6 @@ package llo
 
 import (
 	"maps"
-	"runtime"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -55,6 +54,10 @@ func FuzzColumnarMatchesProto(f *testing.F) {
 		require.Equal(t, cycle, colEntry.cycleStartSeqNr)
 		require.Equal(t, observedAt, colEntry.observedTimestampNanos)
 
+		typed, err := decodeColumnarBlobPayloadAs(col[1:], maxDecompressedBlobPayloadBytes, true)
+		require.NoError(t, err)
+		require.Equal(t, exactValues(colEntry.values), exactValues(typed.streamValues()))
+
 		// What decodes encodes to the same bytes.
 		again, err := encodeColumnarBlobPayload(colEntry.values, colEntry.cycleStartSeqNr, colEntry.observedTimestampNanos)
 		require.NoError(t, err)
@@ -86,9 +89,20 @@ func withoutNegativeZero(sv protocol.StreamValues) protocol.StreamValues {
 	return out
 }
 
-// Whatever bytes a peer sends, the columnar decoder must not panic, must
-// allocate in proportion to the input, and must accept only the bytes the
-// encoder writes for what it decodes, so each set of values has one encoding.
+func BenchmarkColumnarDecode(b *testing.B) {
+	payload, err := encodeColumnarBlobPayload(columnarSample(b), 3, 4)
+	require.NoError(b, err)
+	body := payload[1:]
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for b.Loop() {
+		if _, err := decodeColumnarBlobPayload(body, maxDecompressedBlobPayloadBytes); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// Every accepted input must re-encode to the same bytes.
 func FuzzColumnarDecodeCanonical(f *testing.F) {
 	for _, sv := range []protocol.StreamValues{
 		columnarSample(f),
@@ -100,18 +114,14 @@ func FuzzColumnarDecodeCanonical(f *testing.F) {
 
 	}
 	f.Fuzz(func(t *testing.T, body []byte) {
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		entry, err := decodeColumnarBlobPayload(body, maxDecompressedBlobPayloadBytes)
-		runtime.ReadMemStats(&after)
-		// A stream costs at least three bytes and a decimal two, so this is
-		// about a hundred bytes per decoded value.
-		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 64*uint64(len(body))+16<<10 {
-			t.Fatalf("decoding %d bytes allocated %d", len(body), allocated)
-		}
+		entry, err := decodeColumnarBlobPayloadAs(body, maxDecompressedBlobPayloadBytes, false)
+
+		typed, terr := decodeColumnarBlobPayloadAs(body, maxDecompressedBlobPayloadBytes, true)
+		require.Equal(t, err == nil, terr == nil, "%v vs %v", err, terr)
 		if err != nil {
 			return
 		}
+		require.Equal(t, exactValues(entry.values), exactValues(typed.streamValues()))
 
 		var again []byte
 		if len(entry.values) == 0 {

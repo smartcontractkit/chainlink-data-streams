@@ -320,8 +320,9 @@ func (t *attributedObservationTelemeter) makeTelemetry(seqNr, agreedTs uint64, a
 		}
 	}
 
-	ids := make([]llotypes.StreamID, 0, len(ao.obs.StreamValues))
-	for id, sv := range ao.obs.StreamValues {
+	streamValues := ao.obs.streamValues()
+	ids := make([]llotypes.StreamID, 0, len(streamValues))
+	for id, sv := range streamValues {
 		if sv != nil {
 			ids = append(ids, id)
 		}
@@ -332,7 +333,7 @@ func (t *attributedObservationTelemeter) makeTelemetry(seqNr, agreedTs uint64, a
 	parts := []*protocol.LLOAttributedObservationTelemetry{first}
 	cur, size := first, proto.Size(first)
 	for _, id := range ids {
-		pv, err := protocol.StreamValueToProto(ao.obs.StreamValues[id])
+		pv, err := protocol.StreamValueToProto(streamValues[id])
 		if err != nil {
 			t.lggr.Warnw("Error making attributed observation telemetry", "seqNr", seqNr, "observer", ao.observer, "streamID", id, "err", err)
 			continue

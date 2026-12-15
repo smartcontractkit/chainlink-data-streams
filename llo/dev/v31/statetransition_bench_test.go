@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -35,6 +36,10 @@ type stateTransitionBenchCase struct {
 	n, f                     int
 	channels, streams        int
 	payloadStreamsPerChannel int
+	// missing is how many oracles leave out each payload stream. They are
+	// picked at random per stream, as when data sources cover different
+	// streams.
+	missing int
 }
 
 func (c stateTransitionBenchCase) String() string {
@@ -118,9 +123,21 @@ func benchChannelDefinitions(c stateTransitionBenchCase) llotypes.ChannelDefinit
 func benchObservationHandles(b *testing.B, c stateTransitionBenchCase, codec benchBlobCodec, blobs *llotest.BlobBroadcastFetcher, cycleStartSeqNr uint64) [][]byte {
 	b.Helper()
 	handles := make([][]byte, c.n)
+	absent := make([]uint64, c.streams+2)
+	if c.missing > 0 {
+		rng := rand.New(rand.NewPCG(51, 81))
+		for s := 2; s < len(absent); s++ {
+			for _, o := range rng.Perm(c.n)[:c.missing] {
+				absent[s] |= 1 << o
+			}
+		}
+	}
 	for o := range c.n {
 		values := make(protocol.StreamValues, c.streams+2)
 		for s := range c.streams + 2 {
+			if absent[s]&(1<<o) != 0 {
+				continue
+			}
 			values[llotypes.StreamID(s+1)] = protocol.ToDecimal(decimal.New(int64(1_000_000_000+s*1_000+o), -8)) //nolint:gosec // G115 bounded by the case
 		}
 		payload, err := codec.encode(values, cycleStartSeqNr, 0)
@@ -147,15 +164,22 @@ func BenchmarkStateTransition(b *testing.B) {
 	for _, codec := range benchBlobCodecs {
 		for _, c := range stateTransitionBenchCases {
 			b.Run(codec.name+"/"+c.String(), func(b *testing.B) {
-				benchStateTransition(b, c, codec)
+				benchStateTransition(b, c, codec, false)
 			})
 		}
 	}
+	for _, c := range stateTransitionBenchCases {
+		b.Run("columnar+typed/"+c.String(), func(b *testing.B) {
+			benchStateTransition(b, c, benchBlobCodecs[1], true)
+		})
+	}
 }
 
-func benchStateTransition(b *testing.B, c stateTransitionBenchCase, codec benchBlobCodec) {
+func benchStateTransition(b *testing.B, c stateTransitionBenchCase, codec benchBlobCodec, typed bool) {
 	ctx := context.Background()
 	p := benchStateTransitionPlugin(c)
+	p.BlobPayloads = newBlobPayloadCache()
+	p.BlobPayloads.typed = typed
 
 	const second = uint64(1_000_000_000)
 	ts := 1_000 * second
@@ -221,4 +245,73 @@ func benchStateTransition(b *testing.B, c stateTransitionBenchCase, codec benchB
 	// The hot state is rewritten every round, so its stored size is
 	// the per-round KV write the benchmark pays for.
 	b.ReportMetric(float64(len(kv.m[string(keyHotState)])), "hotStateBytes")
+}
+
+// BenchmarkStateTransitionUnevenCoverage is the largest case with each
+// payload stream left out by a few oracles, which gives most streams a
+// distinct set of contributing observations.
+func BenchmarkStateTransitionUnevenCoverage(b *testing.B) {
+	for _, missing := range []int{0, 1, 3, 6} {
+		c := stateTransitionBenchCases[len(stateTransitionBenchCases)-1]
+		c.missing = missing
+		b.Run(fmt.Sprintf("missing=%d", missing), func(b *testing.B) {
+			benchStateTransition(b, c, benchBlobCodecs[1], true)
+		})
+	}
+}
+func BenchmarkStateTransitionWideCoefficients(b *testing.B) {
+	c := stateTransitionBenchCases[2]
+	for _, tc := range []struct {
+		name             string
+		pct              int
+		proto, oneNarrow bool
+	}{
+		{"wide0", 0, false, false},
+		{"wide1", 1, false, false},
+		{"wide50", 50, false, false},
+		{"wide100", 100, false, false},
+		{"proto-wide", 100, true, false},
+		{"one-narrow", 100, false, true},
+	} {
+		for _, typed := range []bool{false, true} {
+			sender := 0
+			codec := benchBlobCodec{encode: func(v protocol.StreamValues, seq, ts uint64) ([]byte, error) {
+				sender++
+				if tc.oneNarrow && (sender-1)%c.n == 0 {
+					return compressedColumnarBlob(v, seq, ts)
+				}
+				// Widen the coefficient without changing the price.
+				for id, d := range v {
+					if int(id-1)%100 < tc.pct {
+						v[id] = protocol.ToDecimal(d.(*protocol.Decimal).Decimal().Mul(decimal.New(1000000000000, -12)))
+					}
+				}
+				if tc.proto {
+					return marshalStreamValues(v, seq, ts)
+				}
+				return compressedColumnarBlob(v, seq, ts)
+			}}
+			b.Run(fmt.Sprintf("%s/typed%t", tc.name, typed), func(b *testing.B) { benchStateTransition(b, c, codec, typed) })
+		}
+	}
+}
+
+func BenchmarkStateTransitionMixedSenders(b *testing.B) {
+	c := stateTransitionBenchCases[2]
+	for _, columnar := range []int{0, 1, c.n - 1, c.n} {
+		for _, typed := range []bool{false, true} {
+			b.Run(fmt.Sprintf("columnar=%d/typed=%t", columnar, typed), func(b *testing.B) {
+				sender := 0
+				codec := benchBlobCodec{encode: func(v protocol.StreamValues, cycle, ts uint64) ([]byte, error) {
+					i := sender % c.n
+					sender++
+					if i < columnar {
+						return compressedColumnarBlob(v, cycle, ts)
+					}
+					return marshalStreamValues(v, cycle, ts)
+				}}
+				benchStateTransition(b, c, codec, typed)
+			})
+		}
+	}
 }

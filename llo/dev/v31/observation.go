@@ -30,6 +30,11 @@ type Observation struct {
 	// StreamValues may be the blob memo's own map (see blobPayloadCache) and
 	// must not be written after decode.
 	StreamValues protocol.StreamValues
+	// columns holds the stream values instead of StreamValues when the
+	// observation's blobs decoded to typed columns. Not serialized. Read the
+	// values through streamValues or streamCount unless the caller handles
+	// both forms.
+	columns *decimalColumns
 	// SupportedReportFormats are the report formats this oracle has a report
 	// codec for. Encoding is node-local state that the state transition cannot
 	// read without forking; advertising it here turns it into a replicated fact
@@ -248,10 +253,10 @@ func (p *Plugin) fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtype
 				}
 				var layout []byte
 				if layout, err = decompressColumnarBlobPayload(payload[1:], budget); err == nil {
-					entry, err = decodeColumnarBlobPayload(layout, budget)
+					entry, err = decodeColumnarBlobPayloadAs(layout, budget, memo.typed())
 				}
 			} else {
-				entry, err = decodeProtoBlobPayload(payload, budget)
+				entry, err = decodeProtoBlobPayloadAs(payload, budget, memo.typed())
 			}
 			if err != nil {
 				return Observation{}, err
@@ -275,9 +280,16 @@ func (p *Plugin) fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtype
 			return Observation{}, fmt.Errorf("observation references blobs from different reads: observed at %d and %d", obs.ObservedTimestampNanoseconds, entry.observedTimestampNanos)
 		}
 		switch {
-		case obs.StreamValues == nil:
+		case obs.StreamValues == nil && obs.columns == nil && entry.cols != nil:
+			obs.columns = entry.cols
+		case obs.StreamValues == nil && obs.columns == nil:
 			obs.StreamValues = entry.values
 			sharedValues = memoized
+		case obs.columns != nil:
+			// A second blob: merge as maps.
+			obs.StreamValues = obs.columns.streamValues()
+			obs.columns = nil
+			maps.Copy(obs.StreamValues, entry.streamValues())
 		case sharedValues:
 			merged := make(protocol.StreamValues, len(obs.StreamValues)+len(entry.values))
 			maps.Copy(merged, obs.StreamValues)
@@ -285,7 +297,7 @@ func (p *Plugin) fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtype
 			sharedValues = false
 			fallthrough
 		default:
-			maps.Copy(obs.StreamValues, entry.values)
+			maps.Copy(obs.StreamValues, entry.streamValues())
 		}
 	}
 
@@ -295,6 +307,10 @@ func (p *Plugin) fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtype
 // decodeProtoBlobPayload decodes a blob payload framed raw or zstd around an
 // LLOBlobPayloadProto.
 func decodeProtoBlobPayload(payload []byte, budget int) (blobPayloadEntry, error) {
+	return decodeProtoBlobPayloadAs(payload, budget, false)
+}
+
+func decodeProtoBlobPayloadAs(payload []byte, budget int, typed bool) (blobPayloadEntry, error) {
 	raw, err := decodeBlobPayload(payload, budget)
 	if err != nil {
 		return blobPayloadEntry{}, err
@@ -314,15 +330,33 @@ func decodeProtoBlobPayload(payload []byte, budget int) (blobPayloadEntry, error
 		return blobPayloadEntry{}, errors.New("blob payload carries no cycle start seqNr")
 	}
 	values := make(protocol.StreamValues, len(chunk.StreamValues))
+	var narrow int
 	for id, pbSv := range chunk.StreamValues {
 		sv, err := streamValueFromProtoAllowNil(pbSv)
 		if err != nil {
 			return blobPayloadEntry{}, err
 		}
 		values[id] = sv
+		if d, ok := sv.(*protocol.Decimal); typed && ok && d != nil {
+			// Four exponent bytes and one gob header precede the magnitude.
+			// Only eight-byte magnitudes need a signed range check here.
+			const boundary = 4 + 1 + 8
+			if len(pbSv.Value) < boundary {
+				narrow++
+			} else if len(pbSv.Value) == boundary {
+				if _, fits := int64Coefficient(d.Decimal()); fits {
+					narrow++
+				}
+			}
+		}
+	}
+	var cols *decimalColumns
+	if narrow > len(values)/2 {
+		cols, values = columnsOf(values), nil
 	}
 	return blobPayloadEntry{
 		values:                 values,
+		cols:                   cols,
 		size:                   len(raw),
 		cycleStartSeqNr:        chunk.CycleStartSeqNr,
 		observedTimestampNanos: chunk.ObservedTimestampNanoseconds,

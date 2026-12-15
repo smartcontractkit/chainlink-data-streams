@@ -71,9 +71,10 @@ func Test_BlobPayloadCache_SkipsSecondFetch(t *testing.T) {
 
 	// A hit and a miss must produce the same observation, or the round's outcome
 	// would depend on whether the memo was populated.
-	require.Len(t, second.StreamValues, len(first.StreamValues))
-	for id, want := range first.StreamValues {
-		require.True(t, equalStreamValue(want, second.StreamValues[id]), "stream %d", id)
+	firstValues, secondValues := first.streamValues(), second.streamValues()
+	require.Len(t, secondValues, len(firstValues))
+	for id, want := range firstValues {
+		require.True(t, equalStreamValue(want, secondValues[id]), "stream %d", id)
 	}
 
 	// Without a memo the fetch happens again, which is what the memo replaces.
@@ -155,7 +156,7 @@ func Test_BlobPayloadCache_BudgetChargedOnHit(t *testing.T) {
 	// memo; the payloads here are small, so both are expected to succeed.
 	require.Equal(t, plainErr == nil, memoErr == nil)
 	require.NoError(t, memoErr)
-	require.Len(t, withMemo.StreamValues, len(withoutMemo.StreamValues))
+	require.Equal(t, withoutMemo.streamValues(), withMemo.streamValues())
 }
 
 // The memo declines to grow past its budget.
@@ -239,7 +240,7 @@ func Test_BlobPayloadCache_MergeCopies(t *testing.T) {
 	decode := func(raw ocrtypes.Observation, memo *roundBlobPayloads) protocol.StreamValues {
 		obs, err := fetchBlobsAndDecodeObservation(ctx, raw, bc, memo)
 		require.NoError(t, err)
-		return obs.StreamValues
+		return obs.streamValues()
 	}
 	wantSingle := decode(single, nil)
 	wantBoth := decode(both, nil)
@@ -278,7 +279,7 @@ func Test_BlobPayloadCache_DeclinedEntryNotShared(t *testing.T) {
 
 	obs, err := fetchBlobsAndDecodeObservation(ctx, blobsObservation(t, first, second), bc, memo)
 	require.NoError(t, err)
-	require.Len(t, obs.StreamValues, 2)
+	require.Len(t, obs.streamValues(), 2)
 	require.Len(t, c.entries, 1, "neither blob fits the full memo")
 }
 
@@ -287,7 +288,7 @@ func Test_BlobPayloadCache_DeclinedEntryNotShared(t *testing.T) {
 func Test_Tally_ReservesAfterSecondAndKeepsMemoIntact(t *testing.T) {
 	ctx := tests.Context(t)
 	p := testPlugin(t)
-	p.BlobPayloads = newBlobPayloadCache()
+	p.BlobPayloads.typed = false // Exercise the map tally capacity policy.
 
 	value := protocol.ToDecimal(decimal.NewFromInt(1))
 	honest := mustEncodeObs(t, Observation{ObservationTimestampNanoseconds: 1, StreamValues: protocol.StreamValues{1: value}})

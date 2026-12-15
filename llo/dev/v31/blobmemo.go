@@ -50,6 +50,8 @@ const maxMemoizedPayloads = ocrtypes.MaxOracles * maxObservationBlobHandles
 // That degrades to running without the memo and bound in the observation
 // decompression budget in fetchBlobsAndDecodeObservation, not the memo.
 type blobPayloadCache struct {
+	// Tests disable typed decoding to compare both aggregation paths.
+	typed bool
 	mu    sync.Mutex
 	seqNr uint64
 	// bytes is the sum of entries' sizes, tracked so the budget does not have
@@ -65,15 +67,27 @@ type blobPayloadCache struct {
 // a hit than on a miss.
 type blobPayloadEntry struct {
 	values protocol.StreamValues
-	size   int
+	// cols holds the values instead when the blob was decoded to columns (see
+	// decodeColumnarBlobPayloadAs). values is then nil.
+	cols *decimalColumns
+	size int
 	// cycleStartSeqNr and observedTimestampNanos are the blob's own, see
 	// LLOBlobPayloadProto.
 	cycleStartSeqNr        uint64
 	observedTimestampNanos uint64
 }
 
+// streamValues returns the entry's values as a map, building it from the
+// columns of a typed entry.
+func (e blobPayloadEntry) streamValues() protocol.StreamValues {
+	if e.cols != nil {
+		return e.cols.streamValues()
+	}
+	return e.values
+}
+
 func newBlobPayloadCache() *blobPayloadCache {
-	return &blobPayloadCache{}
+	return &blobPayloadCache{typed: true}
 }
 
 // round returns the memo scoped to seqNr, discarding whatever was held for an
@@ -98,6 +112,12 @@ func (c *blobPayloadCache) round(seqNr uint64) *roundBlobPayloads {
 type roundBlobPayloads struct {
 	cache *blobPayloadCache
 	seqNr uint64
+}
+
+// typed reports whether blobs decode to columns where they can. A nil
+// handle decodes to maps.
+func (r *roundBlobPayloads) typed() bool {
+	return r != nil && r.cache.typed
 }
 
 func (r *roundBlobPayloads) get(handle []byte) (blobPayloadEntry, bool) {
