@@ -284,11 +284,21 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 		case obs.StreamValues == nil && obs.columns == nil:
 			obs.StreamValues = entry.values
 			sharedValues = memoized
-		case obs.columns != nil:
-			// A second blob: merge as maps.
-			obs.StreamValues = obs.columns.streamValues()
-			obs.columns = nil
-			maps.Copy(obs.StreamValues, entry.streamValues())
+		case obs.columns != nil || entry.cols != nil:
+			// A later blob overrides an earlier one stream by stream, as
+			// maps.Copy does below. The merge keeps columns so that the
+			// streams of an oracle naming several blobs still use the typed
+			// median.
+			base := obs.columns
+			if base == nil {
+				base = columnsOf(obs.StreamValues)
+				obs.StreamValues, sharedValues = nil, false
+			}
+			over := entry.cols
+			if over == nil {
+				over = columnsOf(entry.values)
+			}
+			obs.columns = overlayColumns(base, over)
 		case sharedValues:
 			merged := make(protocol.StreamValues, len(obs.StreamValues)+len(entry.values))
 			maps.Copy(merged, obs.StreamValues)

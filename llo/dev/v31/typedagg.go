@@ -100,6 +100,51 @@ func int64Coefficient(d decimal.Decimal) (int64, bool) {
 	return c.Int64(), true
 }
 
+// overlayColumns returns a's values overlaid with b's, as copying b's map
+// onto a's with maps.Copy would. A stream that b holds replaces a's value
+// even if b's value is nil. Neither input is modified, because memoized
+// columns are shared.
+func overlayColumns(a, b *decimalColumns) *decimalColumns {
+	out := &decimalColumns{
+		ids:  make([]llotypes.StreamID, 0, max(len(a.ids), len(b.ids))),
+		coef: make([]int64, 0, max(len(a.ids), len(b.ids))),
+		exp:  make([]int32, 0, max(len(a.ids), len(b.ids))),
+	}
+	take := func(c *decimalColumns, i int) {
+		out.ids = append(out.ids, c.ids[i])
+		out.coef = append(out.coef, c.coef[i])
+		out.exp = append(out.exp, c.exp[i])
+	}
+	i, j := 0, 0
+	for i < len(a.ids) || j < len(b.ids) {
+		switch {
+		case j == len(b.ids) || (i < len(a.ids) && a.ids[i] < b.ids[j]):
+			// b may hold the stream outside its columns.
+			if _, over := b.rest[a.ids[i]]; !over {
+				take(a, i)
+			}
+			i++
+		case i == len(a.ids) || b.ids[j] < a.ids[i]:
+			take(b, j)
+			j++
+		default:
+			take(b, j)
+			i++
+			j++
+		}
+	}
+	if len(a.rest)+len(b.rest) > 0 {
+		out.rest = make(protocol.StreamValues, len(a.rest)+len(b.rest))
+		for id, v := range a.rest {
+			if !b.has(id) {
+				out.rest[id] = v
+			}
+		}
+		maps.Copy(out.rest, b.rest)
+	}
+	return out
+}
+
 func (o Observation) streamValues() protocol.StreamValues {
 	if o.columns != nil {
 		return o.columns.streamValues()
@@ -357,6 +402,8 @@ type freshColumns struct {
 	// kept from the same observations share one list.
 	direct  [][]columnView
 	scratch []int64
+	// decimals is medianOfDecimals' scratch.
+	decimals []decimal.Decimal
 }
 
 // selectFreshColumns is selectFreshContributions for a column tally. A
@@ -460,19 +507,20 @@ func (f *freshColumns) values(sid llotypes.StreamID) []protocol.StreamValue {
 	return out
 }
 
-// median is MedianAggregatorV31 over sid's kept contributions when every one
-// is in columns and they share an exponent: then equal decimals are
-// identical, so the median of the coefficients is the decimal the generic
-// median picks. ok is false otherwise, and the caller falls back to the
-// generic aggregator, which also produces its errors.
+// median is MedianAggregatorV31 over sid's kept contributions. If each is a
+// decimal whose coefficient fits an int64, or a quote whose benchmark does,
+// and they all share an exponent, the median of the coefficients is exactly
+// the decimal the generic median picks. Otherwise median uses
+// medianOfDecimals. A nil result with ok=true means too few contributions.
+// Only ok=false requires the generic aggregator.
 func (f *freshColumns) median(sid llotypes.StreamID, minContributions int) (v protocol.StreamValue, ok bool) {
 	u, found := slices.BinarySearch(f.t.ids, sid)
 	if !found {
-		return nil, false
+		return nil, true
 	}
 	keep := f.keep[u]
 	if n := bits.OnesCount64(keep); n == 0 || n < minContributions {
-		return nil, false
+		return nil, true
 	}
 	coefs := f.scratch[:0]
 	if direct := f.direct[u]; direct != nil {
@@ -482,13 +530,13 @@ func (f *freshColumns) median(sid llotypes.StreamID, minContributions int) (v pr
 			if view.pos != nil {
 				j = int(view.pos[u])
 				if j < 0 {
-					return nil, false
+					return f.medianOfDecimals(u, minContributions)
 				}
 			}
 			if i == 0 {
 				exp = view.c.exp[j]
 			} else if view.c.exp[j] != exp {
-				return nil, false
+				return f.medianOfDecimals(u, minContributions)
 			}
 			coefs = append(coefs, view.c.coef[j])
 		}
@@ -501,26 +549,75 @@ func (f *freshColumns) median(sid llotypes.StreamID, minContributions int) (v pr
 	exp := int32(math.MinInt32)
 	for b := keep; b != 0; b &= b - 1 {
 		i := bits.TrailingZeros64(b)
-		c := f.t.cols[i]
-		if c == nil {
-			return nil, false
-		}
-		j := u
-		if p := f.t.pos[i]; p != nil {
-			if j = int(p[u]); j < 0 {
-				return nil, false
+		var coef int64
+		var e int32
+		if j := f.t.column(i, u); j >= 0 {
+			coef, e = f.t.cols[i].coef[j], f.t.cols[i].exp[j]
+		} else {
+			// A value outside the columns counts by its decimal, or by its
+			// benchmark if it is a quote. That decimal joins the coefficients
+			// if it fits an int64.
+			d, ok := decimalOrBenchmark(f.t.refs[i].restValues()[f.t.ids[u]])
+			if !ok {
+				return f.medianOfDecimals(u, minContributions)
 			}
+			c, fits := int64Coefficient(d)
+			if !fits {
+				return f.medianOfDecimals(u, minContributions)
+			}
+			coef, e = c, d.Exponent()
 		}
-		switch e := c.exp[j]; {
+		switch {
 		case e == exp:
 		case exp == math.MinInt32:
 			exp = e
 		default:
-			return nil, false
+			return f.medianOfDecimals(u, minContributions)
 		}
-		coefs = append(coefs, c.coef[j])
+		coefs = append(coefs, coef)
 	}
 	slices.Sort(coefs)
 	f.scratch = coefs
 	return protocol.ToDecimal(decimal.New(coefs[len(coefs)/2], exp)), true
+}
+
+// medianOfDecimals takes the median of stream u's kept contributions when
+// median cannot use their coefficients alone. If every contribution is a
+// decimal or a quote, the generic aggregator takes the median of their
+// decimals in contribution order, using a quote's benchmark. This function
+// passes those decimals to protocol.MedianOfDecimals directly. A faulty
+// oracle that sends such a value on every stream then costs each stream only
+// a sort, not a boxed value per contribution and a tally by type. ok is false
+// if a contribution has another type. The most common type then decides the
+// result, so the caller runs the generic aggregator.
+func (f *freshColumns) medianOfDecimals(u int, minContributions int) (protocol.StreamValue, bool) {
+	ds := f.decimals[:0]
+	for b := f.keep[u]; b != 0; b &= b - 1 {
+		i := bits.TrailingZeros64(b)
+		if j := f.t.column(i, u); j >= 0 {
+			c := f.t.cols[i]
+			ds = append(ds, decimal.New(c.coef[j], c.exp[j]))
+			continue
+		}
+		d, ok := decimalOrBenchmark(f.t.refs[i].restValues()[f.t.ids[u]])
+		if !ok {
+			return nil, false
+		}
+		ds = append(ds, d)
+	}
+	f.decimals = ds
+	v, err := protocol.MedianOfDecimals(ds, minContributions)
+	return v, err == nil
+}
+
+// decimalOrBenchmark is the decimal the median compares v by, if v is a
+// decimal or a quote.
+func decimalOrBenchmark(v protocol.StreamValue) (decimal.Decimal, bool) {
+	switch v := v.(type) {
+	case *protocol.Decimal:
+		return v.Decimal(), true
+	case *protocol.Quote:
+		return v.Benchmark, true
+	}
+	return decimal.Decimal{}, false
 }

@@ -2,6 +2,8 @@ package llo
 
 import (
 	"context"
+
+	"fmt"
 	"math/big"
 	"math/rand"
 	"slices"
@@ -71,7 +73,7 @@ func TestTypedAggregation_SameRound(t *testing.T) {
 			ts += rigSecond
 			// Each round draws a scenario. Most rounds are the common case of
 			// fresh plain decimals with one exponent per stream.
-			scenario := rng.Intn(8)
+			scenario := rng.Intn(10)
 			aos := make([]ocrtypes.AttributedObservation, c.n)
 			for o := range c.n {
 				values := make(protocol.StreamValues, c.streams+2)
@@ -120,22 +122,65 @@ func TestTypedAggregation_SameRound(t *testing.T) {
 						observed = ts - uint64(rng.Intn(5))*rigSecond //nolint:gosec // bounded
 					}
 				}
+				if scenario == 9 && o < c.f {
+					// Faulty oracles send values that leave the int64 columns
+					// on every stream, either quotes or coefficients wider
+					// than int64 at other exponents.
+					for id, v := range values {
+						d := v.(*protocol.Decimal).Decimal()
+						if o == 0 {
+							values[id] = &protocol.Quote{Bid: d, Benchmark: d, Ask: d}
+						} else {
+							values[id] = protocol.ToDecimal(decimal.NewFromBigInt(new(big.Int).Lsh(d.Coefficient(), 70), int32(rng.Intn(5)-12))) //nolint:gosec // bounded
+						}
+					}
+				}
 				encode := compressedColumnarBlob
 				if scenario == 7 && o == 3 {
-					// An oracle still on the proto payload, whose values
-					// decode to a map.
 					encode = marshalStreamValues
 				}
-				payload, err := encode(values, cycle, observed)
-				require.NoError(t, err)
-				h, err := blobs.BroadcastBlob(ctx, payload, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: seqNr + 10})
-				require.NoError(t, err)
-				hb, err := h.MarshalBinary()
-				require.NoError(t, err)
+				blobValues := []protocol.StreamValues{values}
+				if scenario == 8 && o < c.f {
+					// An observation naming two blobs. The second overrides a
+					// third of the streams with other values and carries one
+					// stream the first lacks.
+					over := protocol.StreamValues{llotypes.StreamID(2000 + o): protocol.ToDecimal(decimal.New(5, 0))} //nolint:gosec // bounded
+					for id, v := range values {
+						if id%3 != 0 {
+							continue
+						}
+						d := v.(*protocol.Decimal).Decimal()
+						switch id % 4 {
+						case 0:
+							over[id] = protocol.ToDecimal(decimal.New(d.Coefficient().Int64()+7, d.Exponent()))
+						case 1:
+							over[id] = &protocol.Quote{Bid: d, Benchmark: d, Ask: d}
+						case 2:
+							over[id] = protocol.ToDecimal(decimal.NewFromBigInt(new(big.Int).Lsh(d.Coefficient(), 70), d.Exponent()))
+						default:
+							over[id] = protocol.ToDecimal(decimal.New(d.Coefficient().Int64(), d.Exponent()-1))
+						}
+					}
+					blobValues = append(blobValues, over)
+				}
+				var handles [][]byte
+				for k, bv := range blobValues {
+					enc := encode
+					if k == 1 && o == 1 {
+						enc = marshalStreamValues
+					}
+					payload, err := enc(bv, cycle, observed)
+					require.NoError(t, err)
+					h, err := blobs.BroadcastBlob(ctx, payload, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: seqNr + 10})
+					require.NoError(t, err)
+					hb, err := h.MarshalBinary()
+					require.NoError(t, err)
+					handles = append(handles, hb)
+				}
 				obs, err := encodeObservation(Observation{
 					ObservationTimestampNanoseconds: ts,
 					SupportedReportFormats:          formatSet(llotypes.ReportFormatEVMABIEncodeUnpacked),
-				}, [][]byte{hb})
+				}, handles)
 				require.NoError(t, err)
 				aos[o] = ao(o, obs)
 			}
@@ -154,6 +199,65 @@ func TestTypedAggregation_SameRound(t *testing.T) {
 	}
 	// Rounds in which oracles carried different streams.
 	require.Greater(t, mixedRounds, 60)
+}
+
+// A negative zero takes the generic median, which sorts it below zero and
+// returns it with its sign. A typed node that read it as an int64 zero would
+// report another value than an untyped one.
+func TestTypedAggregation_NegativeZero(t *testing.T) {
+	c := stateTransitionBenchCase{n: 4, f: 1, channels: 4, streams: 4, payloadStreamsPerChannel: 3}
+	defs := benchChannelDefinitions(c)
+	blobs := llotest.NewBlobBroadcastFetcher()
+	ctx := context.Background()
+	var precursors [2][][]byte
+	var kvs [2]*memKV
+	for k, typed := range []bool{false, true} {
+		p := benchStateTransitionPlugin(c)
+		p.BlobPayloads = newBlobPayloadCache()
+		p.BlobPayloads.typed = typed
+		kvs[k] = newMemKV()
+		_, err := p.StateTransition(ctx, 1, ocrtypes.AttributedQuery{}, emptyRound(), kvs[k], blobs)
+		require.NoError(t, err)
+		require.NoError(t, writeChannelState(kvs[k], 1, defs))
+		ts := uint64(1_000) * rigSecond
+		for seqNr := uint64(2); seqNr < 4; seqNr++ {
+			ts += rigSecond
+			aos := make([]ocrtypes.AttributedObservation, c.n)
+			for o := range c.n {
+				// Honest -1, -1 and 1 put the faulty oracle's value at the
+				// median. It writes the proto codec, the only one that
+				// carries a negative zero.
+				d, encode := decimal.New(-1, -6), compressedColumnarBlob
+				switch o {
+				case 2:
+					d = decimal.New(1, -6)
+				case 3:
+					d, encode = negativeZero(-6), marshalStreamValues
+				}
+				sv := protocol.StreamValues{}
+				for s := llotypes.StreamID(1); s <= llotypes.StreamID(c.streams+2); s++ {
+					sv[s] = protocol.ToDecimal(d)
+				}
+				payload, err := encode(sv, seqNr-1, ts)
+				require.NoError(t, err)
+				h, err := blobs.BroadcastBlob(ctx, payload, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: seqNr + 10})
+				require.NoError(t, err)
+				hb, err := h.MarshalBinary()
+				require.NoError(t, err)
+				obs, err := encodeObservation(Observation{
+					ObservationTimestampNanoseconds: ts,
+					SupportedReportFormats:          formatSet(llotypes.ReportFormatEVMABIEncodeUnpacked),
+				}, [][]byte{hb})
+				require.NoError(t, err)
+				aos[o] = ao(o, obs)
+			}
+			out, err := p.StateTransition(ctx, seqNr, ocrtypes.AttributedQuery{}, aos, kvs[k], blobs)
+			require.NoError(t, err)
+			precursors[k] = append(precursors[k], out)
+		}
+	}
+	require.Equal(t, precursors[0], precursors[1])
+	require.Equal(t, kvs[0].m, kvs[1].m)
 }
 
 // columnsWouldApply reports whether the round's observations tally as columns,
@@ -253,6 +357,11 @@ func TestTallyColumnsMatchesPerStream(t *testing.T) {
 			require.Equal(t, values, fresh.values(id), "iter %d stream %d", iter, id)
 			if m, ok := fresh.median(id, min); ok {
 				wantMedian, err := protocol.MedianAggregatorV31(values, min)
+				if len(values) < min {
+					require.Error(t, err)
+					require.Nil(t, m)
+					continue
+				}
 				require.NoError(t, err)
 				require.Equal(t, wantMedian, m, "iter %d stream %d", iter, id)
 			}
@@ -262,53 +371,69 @@ func TestTallyColumnsMatchesPerStream(t *testing.T) {
 	require.Greater(t, direct, 1000)
 }
 
-// freshOf keeps the contributions in keep, per stream.
-func freshOf(t *columnTally, keep ...uint64) *freshColumns {
-	f := &freshColumns{t: t, keep: keep}
-	for _, k := range keep {
-		f.direct = append(f.direct, t.direct(k))
+func TestOverlayColumnsMatchesMapCopy(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	value := func() protocol.StreamValue {
+		switch rng.Intn(6) {
+		case 0:
+			return nil
+		case 1:
+			return &protocol.Quote{Bid: decimal.New(1, 0), Benchmark: decimal.New(int64(rng.Intn(9)), 0), Ask: decimal.New(3, 0)}
+		case 2:
+			return protocol.ToDecimal(decimal.NewFromBigInt(new(big.Int).Lsh(big.NewInt(int64(rng.Intn(9)+1)), 70), -3))
+		default:
+			return protocol.ToDecimal(decimal.New(int64(rng.Intn(2000)-1000), int32(rng.Intn(5)-2))) //nolint:gosec // bounded
+		}
 	}
-	return f
+	values := func() protocol.StreamValues {
+		out := protocol.StreamValues{}
+		for range rng.Intn(30) {
+			out[llotypes.StreamID(rng.Intn(40))] = value() //nolint:gosec // bounded
+		}
+		return out
+	}
+	for range 2000 {
+		av, bv := values(), values()
+		a, b := columnsOf(av), columnsOf(bv)
+		require.Equal(t, decimalStrings(av), decimalStrings(a.streamValues()), "columnsOf keeps every value")
+
+		want := protocol.StreamValues{}
+		for id, v := range av {
+			want[id] = v
+		}
+		for id, v := range bv {
+			want[id] = v
+		}
+		got := overlayColumns(a, b)
+		require.Equal(t, decimalStrings(want), decimalStrings(got.streamValues()))
+		require.True(t, slices.IsSorted(got.ids))
+		for id := range got.rest {
+			_, inColumns := slices.BinarySearch(got.ids, id)
+			require.False(t, inColumns, "stream %d is in both columns and rest", id)
+		}
+		require.Equal(t, decimalStrings(av), decimalStrings(a.streamValues()), "the base is not written")
+		require.Equal(t, decimalStrings(bv), decimalStrings(b.streamValues()), "the overlay is not written")
+	}
 }
 
-func TestFreshColumnsMedian(t *testing.T) {
-	cols := func(coef int64, exp int32) *decimalColumns {
-		return &decimalColumns{ids: []llotypes.StreamID{1, 2}, coef: []int64{coef, 7}, exp: []int32{exp, 0}}
+// decimalStrings is values in a form that compares by value, whatever the
+// decimals' internal representation.
+func decimalStrings(values protocol.StreamValues) map[llotypes.StreamID]string {
+	out := make(map[llotypes.StreamID]string, len(values))
+	for id, v := range values {
+		switch v := v.(type) {
+		case nil:
+			out[id] = "nil"
+		case *protocol.Decimal:
+			d := v.Decimal()
+			out[id] = fmt.Sprintf("decimal %se%d", d.Coefficient(), d.Exponent())
+		case *protocol.Quote:
+			out[id] = fmt.Sprintf("quote %s %s %s", v.Bid, v.Benchmark, v.Ask)
+		default:
+			out[id] = fmt.Sprintf("%T %v", v, v)
+		}
 	}
-	refs := []valuesRef{{cols: cols(5, -2)}, {cols: cols(-3, -2)}, {cols: cols(9, -2)}, {cols: cols(5, -2)}}
-	f := freshOf(tallyColumns(refs), 0b1111, 0b1111)
-	v, ok := f.median(1, 3)
-	require.True(t, ok)
-	// The upper median of -3, 5, 5, 9 at scale -2.
-	assert.Equal(t, "0.05", v.(*protocol.Decimal).Decimal().String())
-	want, err := protocol.MedianAggregatorV31(f.values(1), 3)
-	require.NoError(t, err)
-	assert.Equal(t, want, v)
-
-	_, ok = f.median(1, 5)
-	assert.False(t, ok, "below the contribution floor the generic aggregator errors")
-	_, ok = f.median(3, 1)
-	assert.False(t, ok, "absent stream")
-	assert.Nil(t, f.values(3))
-
-	f = freshOf(tallyColumns(refs), 0b1011, 0b1111)
-	require.NotNil(t, f.direct[0])
-	v, ok = f.median(1, 3)
-	require.True(t, ok)
-	assert.Equal(t, "0.05", v.(*protocol.Decimal).Decimal().String(), "the median of the kept 5, -3, 5")
-
-	refs[2] = valuesRef{cols: cols(90, -3)}
-	f = freshOf(tallyColumns(refs), 0b1111, 0b1111)
-	_, ok = f.median(1, 3)
-	assert.False(t, ok, "mixed exponents keep the generic sort")
-
-	refs[2] = valuesRef{values: protocol.StreamValues{1: protocol.ToDecimal(decimal.New(9, -2))}}
-	f = freshOf(tallyColumns(refs), 0b1111, 0b1011)
-	_, ok = f.median(1, 3)
-	assert.False(t, ok, "a contribution outside columns keeps the generic sort")
-	v, ok = f.median(2, 3)
-	require.True(t, ok, "streams that observation doesn't carry stay typed")
-	assert.Equal(t, "7", v.(*protocol.Decimal).Decimal().String())
+	return out
 }
 
 func TestDecodeColumnarTyped(t *testing.T) {
@@ -383,8 +508,9 @@ func TestTallyOneExtraStream(t *testing.T) {
 	got, ok := f.median(3, 3)
 	require.True(t, ok)
 	require.Equal(t, protocol.ToDecimal(decimal.New(40, 0)), got)
-	_, ok = f.median(2, 3)
-	require.False(t, ok)
+	got, ok = f.median(2, 3)
+	require.True(t, ok)
+	require.Nil(t, got)
 }
 
 func TestSparseColumnTallyUsesMaps(t *testing.T) {
@@ -410,5 +536,35 @@ func TestWideDecimalMapFallback(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, e.cols)
 		require.Equal(t, sv, e.values)
+	}
+}
+
+func TestSharedMedianAtQuorum(t *testing.T) {
+	p := benchStateTransitionPlugin(stateTransitionBenchCases[2])
+	const agg = llotypes.AggregatorMedian
+	cd := llotypes.ChannelDefinition{Streams: []llotypes.Stream{{StreamID: 1, Aggregator: agg}}}
+	defs := llotypes.ChannelDefinitions{1: cd, 2: cd}
+	type carry = map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue
+	prev := &protocol.TimestampedStreamValue{ObservedAtNanoseconds: 1, StreamValue: protocol.ToDecimal(decimal.NewFromInt(99))}
+	for _, n := range []int{20, 21} {
+		refs := make([]valuesRef, n)
+		for i := range refs {
+			refs[i] = valuesRef{cols: &decimalColumns{ids: []llotypes.StreamID{1}, coef: []int64{int64(i)}, exp: []int32{0}}, cycleStartSeqNr: 1}
+		}
+		fresh, _ := selectFreshColumns(tallyColumns(refs), 1, 1, []uint64{1}, 0, p.minContributions())
+		for _, prior := range []carry{nil, {1: {agg: prev}}} {
+			out, next := protocol.StreamAggregates{}, carry{}
+			require.NoError(t, p.aggregate(prior, next, defs, nil, fresh, out, nil, historyRequirements{}, 2))
+			if n == 21 {
+				require.Equal(t, protocol.ToDecimal(decimal.NewFromInt(10)), out[1][agg])
+				require.Empty(t, next)
+			} else if prior != nil {
+				require.Same(t, prev, out[1][agg])
+				require.Equal(t, prior, next)
+			} else {
+				require.NotContains(t, out[1], agg)
+				require.Empty(t, next)
+			}
+		}
 	}
 }

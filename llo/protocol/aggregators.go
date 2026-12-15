@@ -98,26 +98,7 @@ func medianAggregator(values []StreamValue, minContributions int, countSkippedTi
 				continue
 			}
 		}
-		if len(observations) < minContributions {
-			// Below the contribution floor the median is not guaranteed to sit
-			// inside the honest value range, so refuse to produce one.
-			return nil, fmt.Errorf("not enough contributions to calculate median: got %d, need %d", len(observations), minContributions)
-		}
-		if sameExponent(observations) {
-			// With one exponent, equal values are identical, so tie order
-			// can't change the pick. With mixed exponents 1.0 and 1.00 tie,
-			// and the pick rests on sort.Slice's tie order, which every node
-			// must share. slices.SortFunc breaks ties the same way today, but
-			// nothing promises that.
-			slices.SortFunc(observations, func(a, b decimal.Decimal) int { return a.Cmp(b) })
-		} else {
-			sortByDecimal(observations, func(d decimal.Decimal) decimal.Decimal { return d })
-		}
-		// We use a "rank-k" median here, instead one could average in case of
-		// an even number of observations.
-		// In the case of an even number, the higher value is chosen.
-		// e.g. [1, 2, 3, 4] -> 3
-		return ToDecimal(observations[len(observations)/2]), nil
+		return MedianOfDecimals(observations, minContributions)
 	default:
 		return nil, fmt.Errorf("cannot take median of unsupported StreamValue type %v", typ)
 	}
@@ -248,6 +229,37 @@ func canonicalDecimal(d decimal.Decimal) decimal.Decimal {
 		exp++
 	}
 	return decimal.NewFromBigInt(coef, exp)
+}
+
+// MedianOfDecimals is the median aggregator for contributions that are all
+// decimals or quotes. It takes the decimals the median compares, in
+// contribution order, with a quote's benchmark in place of the quote. Callers
+// that already hold the decimals use it to avoid boxing them. It sorts
+// observations in place.
+func MedianOfDecimals(observations []decimal.Decimal, minContributions int) (StreamValue, error) {
+	if len(observations) == 0 && minContributions <= 0 {
+		return nil, fmt.Errorf("cannot take median of empty observations")
+	}
+	if len(observations) < minContributions {
+		// Below the contribution floor the median is not guaranteed to sit
+		// inside the honest value range, so refuse to produce one.
+		return nil, fmt.Errorf("not enough contributions to calculate median: got %d, need %d", len(observations), minContributions)
+	}
+	if sameExponent(observations) {
+		// With one exponent, equal values are identical, so the order of
+		// ties can't change the pick. With mixed exponents, 1.0 and 1.00
+		// tie and the pick depends on the order sort.Slice leaves ties in.
+		// Every node must share that order. slices.SortFunc orders ties the
+		// same way today, but nothing promises that.
+		slices.SortFunc(observations, func(a, b decimal.Decimal) int { return a.Cmp(b) })
+	} else {
+		sortByDecimal(observations, func(d decimal.Decimal) decimal.Decimal { return d })
+	}
+	// We use a "rank-k" median here, instead one could average in case of
+	// an even number of observations.
+	// In the case of an even number, the higher value is chosen.
+	// e.g. [1, 2, 3, 4] -> 3
+	return ToDecimal(observations[len(observations)/2]), nil
 }
 
 func sameExponent(ds []decimal.Decimal) bool {

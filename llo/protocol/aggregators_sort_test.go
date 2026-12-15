@@ -100,3 +100,10 @@ func BenchmarkQuoteAggregatorScale(b *testing.B) {
 		})
 	}
 }
+
+func TestMedianOfDecimalsEmpty(t *testing.T) {
+	for _, min := range []int{-1, 0, 1} {
+		_, err := MedianOfDecimals(nil, min)
+		require.Error(t, err)
+	}
+}
