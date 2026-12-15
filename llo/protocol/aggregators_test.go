@@ -1,6 +1,12 @@
 package protocol
 
 import (
+	"cmp"
+	"encoding/binary"
+	"fmt"
+	"math"
+	"slices"
+	"sort"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -383,5 +389,142 @@ func Test_GetAggregatorFuncV31(t *testing.T) {
 
 	for _, a := range []llotypes.Aggregator{llotypes.AggregatorMode, llotypes.AggregatorQuote, llotypes.AggregatorCalculated} {
 		assert.Equal(t, GetAggregatorFunc(a) == nil, GetAggregatorFuncV31(a) == nil, "aggregator %v", a)
+	}
+}
+
+// mixedScaleTies returns n contributions that interleave values below, at and
+// above 1. The ones are written as 1.0, 1.00 and 1.000 in turn, and they span
+// the median rank, so the pick depends on how ties are ordered.
+func mixedScaleTies(n int) []decimal.Decimal {
+	ds := make([]decimal.Decimal, n)
+	for i := range ds {
+		// 7 is coprime with every n used here, so j permutes the slots.
+		j := (i * 7) % n
+		switch {
+		case j < n/3:
+			ds[i] = decimal.New(5, -1)
+		case j >= n-n/3:
+			ds[i] = decimal.New(2, 0)
+		default:
+			scale := int32(1 + j%3)
+			ds[i] = decimal.New(int64(math.Pow10(int(scale))), -scale)
+		}
+	}
+	return ds
+}
+
+// Test_MedianAggregator_MixedScaleTies pins the encoding each median picks
+// among values that compare equal but differ in scale. A change to the v30
+// pick, such as a toolchain whose sort.Slice orders ties differently, forks
+// nodes that run the old pick.
+func Test_MedianAggregator_MixedScaleTies(t *testing.T) {
+	for _, tc := range []struct {
+		n       int
+		wantV30 int32
+	}{
+		{n: 5, wantV30: -2},
+		{n: 11, wantV30: -1},
+		{n: 23, wantV30: -3},
+		{n: 31, wantV30: -1},
+	} {
+		t.Run(fmt.Sprintf("n=%d", tc.n), func(t *testing.T) {
+			ds := mixedScaleTies(tc.n)
+			values := make([]StreamValue, len(ds))
+			quotes := make([]StreamValue, len(ds))
+			for i, d := range ds {
+				values[i] = ToDecimal(d)
+				quotes[i] = &Quote{Bid: d, Benchmark: d, Ask: d}
+			}
+
+			sv, err := MedianAggregator(values, 1)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantV30, sv.(*Decimal).Decimal().Exponent(), "v30 median")
+
+			sv, err = QuoteAggregator(quotes, 1)
+			require.NoError(t, err)
+			q := sv.(*Quote)
+			assert.Equal(t, []int32{tc.wantV30, tc.wantV30, tc.wantV30}, []int32{q.Bid.Exponent(), q.Benchmark.Exponent(), q.Ask.Exponent()}, "v30 quote")
+
+			// v31 orders ties by exponent, so the pick is the one that rank
+			// selects in that order whatever the input order.
+			sorted := slices.Clone(ds)
+			sort.SliceStable(sorted, func(i, j int) bool {
+				if c := sorted[i].Cmp(sorted[j]); c != 0 {
+					return c < 0
+				}
+				return sorted[i].Exponent() < sorted[j].Exponent()
+			})
+			want := sorted[len(sorted)/2]
+
+			sv, err = MedianAggregatorV31(values, 1)
+			require.NoError(t, err)
+			assert.Equal(t, want, sv.(*Decimal).Decimal(), "v31 median")
+
+			sv, err = QuoteAggregatorV31(quotes, 1)
+			require.NoError(t, err)
+			assert.Equal(t, &Quote{Bid: want, Benchmark: want, Ask: want}, sv, "v31 quote")
+		})
+	}
+}
+
+func Test_Aggregators_EmptyInput(t *testing.T) {
+	for name, f := range map[string]AggregatorFunc{
+		"MedianAggregator":    MedianAggregator,
+		"MedianAggregatorV31": MedianAggregatorV31,
+		"QuoteAggregator":     QuoteAggregator,
+		"QuoteAggregatorV31":  QuoteAggregatorV31,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := f(nil, 0)
+			require.Error(t, err)
+		})
+	}
+	t.Run("median of timestamped values that are all skipped", func(t *testing.T) {
+		values := []StreamValue{&TimestampedStreamValue{StreamValue: &Quote{}}}
+		_, err := MedianAggregatorV31(values, 0)
+		require.Error(t, err)
+		_, err = MedianAggregator(values, 0)
+		require.Error(t, err)
+	})
+}
+
+// Test_cmpDecimalByExponent_NegativeZero pins the order of signed zeros, which
+// rests on big.Int and shopspring/decimal behavior. If an upgrade made -0 and 0
+// compare equal at one exponent, they would tie with different bytes and the
+// v31 median would depend on the sort algorithm again.
+func Test_cmpDecimalByExponent_NegativeZero(t *testing.T) {
+	// zero decodes a zero coefficient at exp. The gob encoding of a big.Int
+	// is a version byte 02, with the low bit set for a negative sign.
+	zero := func(exp int32, negative bool) decimal.Decimal {
+		enc := binary.BigEndian.AppendUint32(nil, uint32(exp))
+		if negative {
+			enc = append(enc, 0x03)
+		} else {
+			enc = append(enc, 0x02)
+		}
+		var d decimal.Decimal
+		require.NoError(t, d.UnmarshalBinary(enc))
+		return d
+	}
+	encode := func(d decimal.Decimal) []byte {
+		b, err := d.MarshalBinary()
+		require.NoError(t, err)
+		return b
+	}
+
+	// The expected order, smallest first.
+	want := []decimal.Decimal{
+		decimal.New(-1, -3),
+		zero(-3, true), zero(-3, false),
+		zero(-2, true), zero(-2, false),
+		zero(-1, true), zero(-1, false),
+		decimal.New(1, -3),
+	}
+	require.NotEqual(t, encode(want[1]), encode(want[2]), "negative zero must keep its sign through decode")
+
+	for i, a := range want {
+		for j, b := range want {
+			assert.Equal(t, cmp.Compare(i, j), cmpDecimalByExponent(a, b), "%x vs %x", encode(a), encode(b))
+		}
 	}
 }
