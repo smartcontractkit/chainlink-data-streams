@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jpillora/backoff"
@@ -144,8 +145,9 @@ func (s *server) transmitBatchOnce(ctx context.Context, stopCh services.StopChan
 		req, err := s.pack(t)
 		if err != nil {
 			s.transmitEncodeErrorCount.Inc()
-			s.lggr.Errorw("Transmit report failed; dropping report that cannot be encoded", "transmission", t, "err", err)
-			s.pm.AsyncDelete(t.Hash())
+			hash := t.Hash()
+			s.lggr.Errorw("Transmit report failed; dropping report that cannot be encoded", slices.Concat(transmissionFields(t, hash, nil, nil), []any{"err", err})...)
+			s.pm.AsyncDelete(hash)
 			continue
 		}
 		entry := batchEntrySize(req)
@@ -221,7 +223,7 @@ func (s *server) sendBatch(ctx context.Context, donIDStr string, sent []*Transmi
 	s.batchUnsupportedUntil.Store(0)
 	for i, t := range sent {
 		hash := t.Hash()
-		s.handleResponse(transmissionFields(t, hash, res.Results[i]), donIDStr, res.Results[i])
+		s.handleResponse(transmissionFields(t, hash, reqs[i], res.Results[i]), donIDStr, res.Results[i])
 		s.pm.AsyncDelete(hash)
 	}
 	return sendDone
