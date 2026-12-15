@@ -15,7 +15,6 @@ import (
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
@@ -90,13 +89,12 @@ func Test_blobPump_TakeKicksNextCycle(t *testing.T) {
 	require.NotEmpty(t, payload)
 
 	// The payload carries the cycle start and the time Observe returned.
-	raw, err := decodeBlobPayload(payload, maxDecompressedBlobPayloadBytes)
+	require.Equal(t, payloadCodecColumnar, payload[0])
+	entry, err := decodeEitherCodec(payload, maxDecompressedBlobPayloadBytes)
 	require.NoError(t, err)
-	chunk := &protocol.LLOBlobPayloadProto{}
-	require.NoError(t, proto.Unmarshal(raw, chunk))
-	require.EqualValues(t, 2, chunk.CycleStartSeqNr)
-	require.GreaterOrEqual(t, chunk.ObservedTimestampNanoseconds, before)
-	require.LessOrEqual(t, chunk.ObservedTimestampNanoseconds, after)
+	require.EqualValues(t, 2, entry.cycleStartSeqNr)
+	require.GreaterOrEqual(t, entry.observedTimestampNanos, before)
+	require.LessOrEqual(t, entry.observedTimestampNanos, after)
 
 	// Taking a snapshot also kicks, so the pump keeps running.
 	require.Eventually(t, func() bool { return p.Cycles() >= 2 }, tests.WaitTimeout(t), 10*time.Millisecond)
@@ -131,15 +129,12 @@ func Test_dropUnobservable(t *testing.T) {
 	assert.Nil(t, sv[3])
 
 	// What is left decodes on the receiving side.
-	payload, err := marshalStreamValues(sv, 1, 0)
+	payload, err := compressedColumnarBlob(sv, 1, 0)
 	require.NoError(t, err)
-	raw, err := decodeBlobPayload(payload, maxDecompressedBlobPayloadBytes)
+	entry, err := decodeEitherCodec(payload, maxDecompressedBlobPayloadBytes)
 	require.NoError(t, err)
-	chunk := &protocol.LLOBlobPayloadProto{}
-	require.NoError(t, proto.Unmarshal(raw, chunk))
-	require.Len(t, chunk.StreamValues, 1)
-	_, err = streamValueFromProtoAllowNil(chunk.StreamValues[1])
-	require.NoError(t, err)
+	require.Len(t, entry.values, 1)
+	require.Contains(t, entry.values, llotypes.StreamID(1))
 }
 
 // referenceCheckObservable is checkObservable without the decimal shortcut. It

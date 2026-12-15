@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync/atomic"
 
 	"github.com/goccy/go-json"
 	"github.com/shopspring/decimal"
@@ -121,13 +122,27 @@ var powersOfTen = func() (t [96]*big.Int) {
 	return t
 }()
 
-// powerOfTen returns 10^k for k >= 0. A result from the table is shared and
+// widePowersOfTen caches 10^k for the larger exponent gaps that decode
+// admits, filling each entry on first use. A faulty oracle can send values
+// with such gaps. Without the cache, every sort of a stream's values would
+// compute the power again.
+var widePowersOfTen [2*MaxDecimalExponent + 1]atomic.Pointer[big.Int]
+
+// powerOfTen returns 10^k for k >= 0. A result from a table is shared and
 // must not be written to.
 func powerOfTen(k int64) *big.Int {
 	if k < int64(len(powersOfTen)) {
 		return powersOfTen[k]
 	}
-	return new(big.Int).Exp(big.NewInt(10), big.NewInt(k), nil)
+	if k >= int64(len(widePowersOfTen)) {
+		return new(big.Int).Exp(big.NewInt(10), big.NewInt(k), nil)
+	}
+	if p := widePowersOfTen[k].Load(); p != nil {
+		return p
+	}
+	p := new(big.Int).Exp(big.NewInt(10), big.NewInt(k), nil)
+	widePowersOfTen[k].Store(p)
+	return p
 }
 
 // check returns an error when the scaled d does not fit the element's type.
