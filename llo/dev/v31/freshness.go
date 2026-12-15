@@ -199,40 +199,124 @@ func selectFreshContributions(
 	stats := freshnessStats{maxStreamValueAge: time.Duration(maxAge), roundInterval: roundInterval} //nolint:gosec // G115 bounded above
 	out := make(map[llotypes.StreamID][]protocol.StreamValue, len(byStream))
 
+	// A contribution's cycle and read time are its observation's, so streams
+	// with contributions from the same observations get the same verdict. Most
+	// streams have a contribution from every observation. Verdicts are keyed by
+	// a hash of the contribution times and every one is kept, so streams with
+	// different contributors do not evict each other.
+	verdicts := make(map[uint64][]*freshnessVerdict)
 	for sid, contributions := range byStream {
-		// keep marks the contributions this stream aggregates.
-		keep := make([]bool, len(contributions))
-		fresh := make([]int, 0, len(contributions))
-		freshTs := make([]uint64, len(contributions))
-		for i, c := range contributions {
-			cycleTs, inWindow := agreedTimestampAt(window, seqNr, c.cycleStartSeqNr)
-			if !inWindow {
-				stats.staleByRounds++
-				continue
-			}
-			readTs := readTimestamp(c.observedTimestampNanos, cycleTs, roundTs)
-			if maxAge > 0 && roundTs > readTs && roundTs-readTs > maxAge {
-				stats.staleByTime++
-				continue
-			}
-			keep[i] = true
-			fresh = append(fresh, i)
-			freshTs[i] = cycleTs
+		key := hashContributionTimes(contributions)
+		v := findVerdict(verdicts[key], contributions)
+		if v == nil {
+			v = judgeContributions(contributions, seqNr, roundTs, window, roundInterval, maxAge, minContributions)
+			verdicts[key] = append(verdicts[key], v)
 		}
-		stats.contributionsLagging += leaveOutLagging(contributions, fresh, freshTs, keep, roundInterval, minContributions)
-		if stale := len(contributions) - len(fresh); stale > 0 {
-			stats.contributionsStale += stale
+		stats.staleByRounds += v.staleByRounds
+		stats.staleByTime += v.staleByTime
+		stats.contributionsLagging += v.lagging
+		if v.stale > 0 {
+			stats.contributionsStale += v.stale
 			stats.streamsFiltered++
 		}
-		values := make([]protocol.StreamValue, 0, len(contributions))
+		values := make([]protocol.StreamValue, 0, v.kept)
 		for i, c := range contributions {
-			if keep[i] {
+			if v.keep[i] {
 				values = append(values, c.value)
 			}
 		}
 		out[sid] = values
 	}
 	return out, stats
+}
+
+// hashContributionTimes hashes the times of contributions in order with
+// FNV-1a over their 64-bit words. The hash only picks the bucket. matches
+// decides whether a cached verdict applies, so collisions cost a comparison
+// and never a wrong verdict.
+func hashContributionTimes(contributions []streamContribution) uint64 {
+	const prime = 1099511628211
+	h := uint64(14695981039346656037)
+	for _, c := range contributions {
+		h = (h ^ c.cycleStartSeqNr) * prime
+		h = (h ^ c.observedTimestampNanos) * prime
+	}
+	return h
+}
+
+// findVerdict returns the verdict whose contribution times match
+// contributions, or nil.
+func findVerdict(verdicts []*freshnessVerdict, contributions []streamContribution) *freshnessVerdict {
+	for _, v := range verdicts {
+		if v.matches(contributions) {
+			return v
+		}
+	}
+	return nil
+}
+
+// contributionTime is what the freshness of a contribution depends on.
+type contributionTime struct {
+	cycleStartSeqNr, observedTimestampNanos uint64
+}
+
+// freshnessVerdict is the selection for one sequence of contribution times.
+type freshnessVerdict struct {
+	times []contributionTime
+	// keep marks the contributions the stream aggregates.
+	keep []bool
+	// kept counts the true entries of keep.
+	kept                                       int
+	staleByRounds, staleByTime, stale, lagging int
+}
+
+// matches reports whether contributions have the same times, in the same
+// order, as the ones v was judged on. Only then does v apply to them.
+func (v *freshnessVerdict) matches(contributions []streamContribution) bool {
+	if len(v.times) != len(contributions) {
+		return false
+	}
+	for i, c := range contributions {
+		if v.times[i] != (contributionTime{c.cycleStartSeqNr, c.observedTimestampNanos}) {
+			return false
+		}
+	}
+	return true
+}
+
+// judgeContributions selects the contributions of one stream: it drops those
+// outside the window or older than maxAge, then leaves out the lagging ones.
+func judgeContributions(contributions []streamContribution, seqNr, roundTs uint64, window []uint64, roundInterval time.Duration, maxAge uint64, minContributions int) *freshnessVerdict {
+	v := &freshnessVerdict{
+		times: make([]contributionTime, len(contributions)),
+		keep:  make([]bool, len(contributions)),
+	}
+	fresh := make([]int, 0, len(contributions))
+	freshTs := make([]uint64, len(contributions))
+	for i, c := range contributions {
+		v.times[i] = contributionTime{c.cycleStartSeqNr, c.observedTimestampNanos}
+		cycleTs, inWindow := agreedTimestampAt(window, seqNr, c.cycleStartSeqNr)
+		if !inWindow {
+			v.staleByRounds++
+			continue
+		}
+		readTs := readTimestamp(c.observedTimestampNanos, cycleTs, roundTs)
+		if maxAge > 0 && roundTs > readTs && roundTs-readTs > maxAge {
+			v.staleByTime++
+			continue
+		}
+		v.keep[i] = true
+		fresh = append(fresh, i)
+		freshTs[i] = cycleTs
+	}
+	v.lagging = leaveOutLagging(contributions, fresh, freshTs, v.keep, roundInterval, minContributions)
+	v.stale = len(contributions) - len(fresh)
+	for _, k := range v.keep {
+		if k {
+			v.kept++
+		}
+	}
+	return v
 }
 
 // readTimestamp returns the read time a contribution in the window is judged

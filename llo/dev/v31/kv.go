@@ -3,6 +3,7 @@ package llo
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
@@ -451,78 +452,105 @@ func encodeChannelState(defs llotypes.ChannelDefinitions) ([]byte, error) {
 // writeHotState persists the per-round state: observation timestamp, validAfter
 // watermarks, reportability decisions, carry-forward timestamped aggregates
 // and the recent agreed timestamps window. It is written every round.
+// reportable must be strictly ascending, as precursor.ReportableChannelIDs is.
 func writeHotState(
 	w ocr3_1types.KeyValueStateReadWriter,
 	observationTimestampNs uint64,
 	validAfterNanoseconds map[llotypes.ChannelID]uint64,
-	reportable map[llotypes.ChannelID]bool,
+	reportable []llotypes.ChannelID,
 	carryForward map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue,
 	recentAgreedTimestamps []uint64,
 	lggr logger.Logger,
 ) error {
+	b, err := encodeHotState(observationTimestampNs, validAfterNanoseconds, reportable, carryForward, recentAgreedTimestamps, lggr)
+	if err != nil {
+		return err
+	}
+	return writeKVRecord(w, keyHotState, b, "hot state")
+}
+
+// encodeHotState marshals the hot state record. As marshalPrecursor does, it
+// builds each repeated field in ascending key order from one backing array
+// instead of allocating messages one by one and sorting them. It copies
+// reportable as given, so every oracle writes the same bytes only if the
+// caller passes it strictly ascending.
+func encodeHotState(
+	observationTimestampNs uint64,
+	validAfterNanoseconds map[llotypes.ChannelID]uint64,
+	reportable []llotypes.ChannelID,
+	carryForward map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue,
+	recentAgreedTimestamps []uint64,
+	lggr logger.Logger,
+) ([]byte, error) {
 	pb := &protocol.LLOHotStateProto{
 		ObservationTimestampNanoseconds:   observationTimestampNs,
+		ValidAfterNanoseconds:             validAfterProtos(validAfterNanoseconds),
 		RecentAgreedTimestampsNanoseconds: recentAgreedTimestamps,
+		ReportableChannelIDs:              reportable,
 	}
 
-	pb.ValidAfterNanoseconds = make([]*protocol.LLOChannelIDAndValidAfterNanosecondsProto, 0, len(validAfterNanoseconds))
-	for id, va := range validAfterNanoseconds {
-		pb.ValidAfterNanoseconds = append(pb.ValidAfterNanoseconds, &protocol.LLOChannelIDAndValidAfterNanosecondsProto{
-			ChannelID:             id,
-			ValidAfterNanoseconds: va,
-		})
-	}
-	sort.Slice(pb.ValidAfterNanoseconds, func(i, j int) bool {
-		return pb.ValidAfterNanoseconds[i].ChannelID < pb.ValidAfterNanoseconds[j].ChannelID
-	})
-
-	for id, ok := range reportable {
-		if ok {
-			pb.ReportableChannelIDs = append(pb.ReportableChannelIDs, id)
+	if len(carryForward) > 0 {
+		sids := make([]llotypes.StreamID, 0, len(carryForward))
+		total := 0
+		for sid, aggregates := range carryForward {
+			sids = append(sids, sid)
+			total += len(aggregates)
 		}
-	}
-	sort.Slice(pb.ReportableChannelIDs, func(i, j int) bool {
-		return pb.ReportableChannelIDs[i] < pb.ReportableChannelIDs[j]
-	})
-
-	for sid, aggregates := range carryForward {
-		for agg, tsv := range aggregates {
-			if tsv == nil {
-				continue
+		slices.Sort(sids)
+		// Truncation happens while building, after ordering, so that every
+		// oracle keeps the same pairs. The (streamID, aggregator) order is
+		// total, and this is the only place the whole set is known. Pairs past
+		// the limit are counted but never marshaled, so a value that would not
+		// marshal cannot fail a round that drops it. See MaxPersistedAggregates.
+		capacity := min(total, protocol.MaxPersistedAggregates)
+		entries := make([]protocol.LLOStreamAggregate, capacity)
+		values := make([]protocol.LLOStreamValue, capacity)
+		pb.StreamAggregates = make([]*protocol.LLOStreamAggregate, 0, capacity)
+		aggs := make([]llotypes.Aggregator, 0, 4)
+		dropped := 0
+		for _, sid := range sids {
+			aggregates := carryForward[sid]
+			aggs = aggs[:0]
+			for agg, tsv := range aggregates {
+				if tsv != nil {
+					aggs = append(aggs, agg)
+				}
 			}
-			value, err := tsv.MarshalBinary()
-			if err != nil {
-				return fmt.Errorf("marshal carry-forward aggregate for stream %d aggregator %v: %w", sid, agg, err)
+			if room := protocol.MaxPersistedAggregates - len(pb.StreamAggregates); len(aggs) > room {
+				dropped += len(aggs) - room
+				if room == 0 {
+					continue
+				}
 			}
-			pb.StreamAggregates = append(pb.StreamAggregates, &protocol.LLOStreamAggregate{
-				StreamID:    sid,
-				StreamValue: &protocol.LLOStreamValue{Type: tsv.Type(), Value: value},
-				Aggregator:  uint32(agg),
-			})
+			slices.Sort(aggs)
+			for _, agg := range aggs {
+				if len(pb.StreamAggregates) == protocol.MaxPersistedAggregates {
+					break
+				}
+				tsv := aggregates[agg]
+				value, err := tsv.MarshalBinary()
+				if err != nil {
+					return nil, fmt.Errorf("marshal carry-forward aggregate for stream %d aggregator %v: %w", sid, agg, err)
+				}
+				i := len(pb.StreamAggregates)
+				values[i].Type, values[i].Value = tsv.Type(), value
+				entries[i].StreamID, entries[i].StreamValue, entries[i].Aggregator = sid, &values[i], uint32(agg)
+				pb.StreamAggregates = append(pb.StreamAggregates, &entries[i])
+			}
 		}
-	}
-	sort.Slice(pb.StreamAggregates, func(i, j int) bool {
-		if pb.StreamAggregates[i].StreamID == pb.StreamAggregates[j].StreamID {
-			return pb.StreamAggregates[i].Aggregator < pb.StreamAggregates[j].Aggregator
+		if dropped > 0 {
+			lggr.Errorw("Too many carry-forward aggregates to persist; dropping the highest (streamID, aggregator) pairs",
+				"dropped", dropped,
+				"maxPersistedAggregates", protocol.MaxPersistedAggregates,
+			)
 		}
-		return pb.StreamAggregates[i].StreamID < pb.StreamAggregates[j].StreamID
-	})
-	// Truncation happens here, after the sort, so that every oracle keeps the
-	// same pairs: (streamID, aggregator) order is total, and the write is the
-	// only place the whole set is known. See MaxPersistedAggregates.
-	if dropped := len(pb.StreamAggregates) - protocol.MaxPersistedAggregates; dropped > 0 {
-		pb.StreamAggregates = pb.StreamAggregates[:protocol.MaxPersistedAggregates]
-		lggr.Errorw("Too many carry-forward aggregates to persist; dropping the highest (streamID, aggregator) pairs",
-			"dropped", dropped,
-			"maxPersistedAggregates", protocol.MaxPersistedAggregates,
-		)
 	}
 
 	b, err := deterministicMarshal.Marshal(pb)
 	if err != nil {
-		return fmt.Errorf("marshal hot state: %w", err)
+		return nil, fmt.Errorf("marshal hot state: %w", err)
 	}
-	return writeKVRecord(w, keyHotState, b, "hot state")
+	return b, nil
 }
 
 // histKey identifies one history window. The aggregator is part of the identity

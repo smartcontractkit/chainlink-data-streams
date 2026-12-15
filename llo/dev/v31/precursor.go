@@ -52,6 +52,28 @@ func framePrecursor(raw []byte) (ocr3_1types.ReportsPlusPrecursor, error) {
 	return encodeFramedPayload(raw, precursorCodec, maxDecompressedPrecursorBytes, ocr3_1types.MaxMaxReportsPlusPrecursorBytes, "precursor")
 }
 
+// validAfterProtos builds the validAfter messages in ascending channel order
+// from one backing array. The precursor and the hot state record both use it,
+// so they encode the same set identically. It returns nil for an empty map.
+func validAfterProtos(validAfter map[llotypes.ChannelID]uint64) []*protocol.LLOChannelIDAndValidAfterNanosecondsProto {
+	if len(validAfter) == 0 {
+		return nil
+	}
+	ids := make([]llotypes.ChannelID, 0, len(validAfter))
+	for id := range validAfter {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	entries := make([]protocol.LLOChannelIDAndValidAfterNanosecondsProto, len(ids))
+	out := make([]*protocol.LLOChannelIDAndValidAfterNanosecondsProto, len(ids))
+	for i, id := range ids {
+		entries[i].ChannelID = id
+		entries[i].ValidAfterNanoseconds = validAfter[id]
+		out[i] = &entries[i]
+	}
+	return out
+}
+
 // marshalPrecursor serializes the precursor deterministically as
 // LLOPrecursorProto, before framing.
 func marshalPrecursor(p precursor) ([]byte, error) {
@@ -73,20 +95,7 @@ func marshalPrecursor(p precursor) ([]byte, error) {
 	// Build ValidAfterNanoseconds and StreamAggregates in ascending key order
 	// from one backing array each. This avoids allocating every message on its
 	// own and sorting the built messages.
-	if n := len(p.ValidAfterNanoseconds); n > 0 {
-		ids := make([]llotypes.ChannelID, 0, n)
-		for id := range p.ValidAfterNanoseconds {
-			ids = append(ids, id)
-		}
-		slices.Sort(ids)
-		entries := make([]protocol.LLOChannelIDAndValidAfterNanosecondsProto, n)
-		pb.ValidAfterNanoseconds = make([]*protocol.LLOChannelIDAndValidAfterNanosecondsProto, n)
-		for i, id := range ids {
-			entries[i].ChannelID = id
-			entries[i].ValidAfterNanoseconds = p.ValidAfterNanoseconds[id]
-			pb.ValidAfterNanoseconds[i] = &entries[i]
-		}
-	}
+	pb.ValidAfterNanoseconds = validAfterProtos(p.ValidAfterNanoseconds)
 
 	if len(p.StreamAggregates) > 0 {
 		sids := make([]llotypes.StreamID, 0, len(p.StreamAggregates))

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -466,7 +467,17 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 			if sv == nil {
 				continue
 			}
-			tally.streamObservations[id] = append(tally.streamObservations[id], streamContribution{
+			contributions := tally.streamObservations[id]
+			if len(contributions) == 1 {
+				// A stream two observations carry usually comes from all of
+				// them. Waiting for the second keeps one faulty oracle's junk
+				// stream IDs from reserving a slot per oracle each. Faulty
+				// oracles that share junk IDs still reserve them, about 10 MB
+				// per pair at the stream value limit. Waiting for f+1 instead
+				// would cost every honest stream the appends before it.
+				contributions = slices.Grow(contributions, len(aos)-1)
+			}
+			tally.streamObservations[id] = append(contributions, streamContribution{
 				value:                  sv,
 				cycleStartSeqNr:        observation.CycleStartSeqNr,
 				observedTimestampNanos: observation.ObservedTimestampNanoseconds,
@@ -860,13 +871,6 @@ func (p *Plugin) flushKV(
 		}
 	}
 
-	// Reportability: persist this round's decision so the next round can
-	// advance validAfter faithfully (see prevReportable).
-	reportable := make(map[llotypes.ChannelID]bool, len(out.ReportableChannelIDs))
-	for _, id := range out.ReportableChannelIDs {
-		reportable[id] = true
-	}
-
 	// Stream history: write modified windows, delete pairs no live channel
 	// requires, and rewrite the history index if the stored set changed.
 	if history != nil {
@@ -875,7 +879,9 @@ func (p *Plugin) flushKV(
 		}
 	}
 
-	return writeHotState(kvRW, out.ObservationTimestampNanoseconds, out.ValidAfterNanoseconds, reportable, carryForward, recentAgreedTimestamps, p.Logger)
+	// Reportability is persisted so the next round can advance validAfter
+	// faithfully (see prevReportable).
+	return writeHotState(kvRW, out.ObservationTimestampNanoseconds, out.ValidAfterNanoseconds, out.ReportableChannelIDs, carryForward, recentAgreedTimestamps, p.Logger)
 }
 
 // channelDefinitionsChanged reports whether the channel set or any individual

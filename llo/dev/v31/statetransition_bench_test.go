@@ -111,9 +111,10 @@ func benchChannelDefinitions(c stateTransitionBenchCase) llotypes.ChannelDefinit
 	return defs
 }
 
-// benchObservationHandles broadcasts one stream value payload per oracle and
-// returns each oracle's marshaled blob handle.
-func benchObservationHandles(b *testing.B, c stateTransitionBenchCase, blobs *llotest.BlobBroadcastFetcher) [][]byte {
+// benchObservationHandles broadcasts one stream value payload per oracle, with
+// its cycle started at cycleStartSeqNr, and returns each oracle's marshaled
+// blob handle.
+func benchObservationHandles(b *testing.B, c stateTransitionBenchCase, blobs *llotest.BlobBroadcastFetcher, cycleStartSeqNr uint64) [][]byte {
 	b.Helper()
 	handles := make([][]byte, c.n)
 	for o := range c.n {
@@ -121,7 +122,7 @@ func benchObservationHandles(b *testing.B, c stateTransitionBenchCase, blobs *ll
 		for s := range c.streams + 2 {
 			values[llotypes.StreamID(s+1)] = protocol.ToDecimal(decimal.New(int64(1_000_000_000+s*1_000+o), -8)) //nolint:gosec // G115 bounded by the case
 		}
-		payload, err := marshalStreamValues(values, 1, 0)
+		payload, err := marshalStreamValues(values, cycleStartSeqNr, 0)
 		require.NoError(b, err)
 		handle, err := blobs.BroadcastBlob(context.Background(), payload, ocr3_1types.BlobExpirationHintSequenceNumber{SeqNr: 0})
 		require.NoError(b, err)
@@ -136,12 +137,16 @@ func BenchmarkStateTransition(b *testing.B) {
 		b.Run(c.String(), func(b *testing.B) {
 			ctx := context.Background()
 			p := benchStateTransitionPlugin(c)
-			blobs := llotest.NewBlobBroadcastFetcher()
-			handles := benchObservationHandles(b, c, blobs)
 
 			const second = uint64(1_000_000_000)
 			ts := 1_000 * second
-			round := func() []ocrtypes.AttributedObservation {
+			// round builds the observations for seqNr. Each oracle's blob
+			// cycle starts in that round, as the blob pump's freshest cycle
+			// does, so every contribution is fresh. The blobs go to a new
+			// fetcher so earlier rounds' blobs are not retained.
+			round := func(seqNr uint64) ([]ocrtypes.AttributedObservation, *llotest.BlobBroadcastFetcher) {
+				blobs := llotest.NewBlobBroadcastFetcher()
+				handles := benchObservationHandles(b, c, blobs, seqNr)
 				aos := make([]ocrtypes.AttributedObservation, c.n)
 				for o := range c.n {
 					obs, err := encodeObservation(Observation{
@@ -151,7 +156,7 @@ func BenchmarkStateTransition(b *testing.B) {
 					require.NoError(b, err)
 					aos[o] = ao(o, obs)
 				}
-				return aos
+				return aos, blobs
 			}
 
 			// Bootstrap, then install the channels directly: voting them in
@@ -163,7 +168,7 @@ func BenchmarkStateTransition(b *testing.B) {
 			for o := range c.n {
 				bootstrap[o] = ao(o, nil)
 			}
-			_, err := p.StateTransition(ctx, seqNr, ocrtypes.AttributedQuery{}, bootstrap, kv, blobs)
+			_, err := p.StateTransition(ctx, seqNr, ocrtypes.AttributedQuery{}, bootstrap, kv, llotest.NewBlobBroadcastFetcher())
 			require.NoError(b, err)
 			seqNr++
 			require.NoError(b, writeChannelState(kv, seqNr, benchChannelDefinitions(c)))
@@ -173,7 +178,8 @@ func BenchmarkStateTransition(b *testing.B) {
 			var reportable int
 			for range 2 {
 				ts += second
-				out, err := p.StateTransition(ctx, seqNr, ocrtypes.AttributedQuery{}, round(), kv, blobs)
+				aos, blobs := round(seqNr)
+				out, err := p.StateTransition(ctx, seqNr, ocrtypes.AttributedQuery{}, aos, kv, blobs)
 				require.NoError(b, err)
 				pre, err := decodePrecursor(out)
 				require.NoError(b, err)
@@ -186,7 +192,7 @@ func BenchmarkStateTransition(b *testing.B) {
 			for b.Loop() {
 				b.StopTimer()
 				ts += second
-				aos := round()
+				aos, blobs := round(seqNr)
 				b.StartTimer()
 				if _, err := p.StateTransition(ctx, seqNr, ocrtypes.AttributedQuery{}, aos, kv, blobs); err != nil {
 					b.Fatal(err)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -1535,6 +1536,44 @@ func (o precursor) decided(p *Plugin) precursor {
 	return o
 }
 
+// encodeHotState copies ReportableChannelIDs into the hot state record as
+// given, so reportableChannels must return them strictly ascending or oracles
+// that agree on the decision would write different bytes.
+func Test_ReportableChannels_StrictlyAscending(t *testing.T) {
+	const obsTs = 2 * uint64(time.Second)
+	o := precursor{
+		LifeCycleStage:                  protocol.LifeCycleStageProduction,
+		ObservationTimestampNanoseconds: obsTs,
+		ChannelDefinitions:              llotypes.ChannelDefinitions{},
+		ValidAfterNanoseconds:           map[llotypes.ChannelID]uint64{},
+		StreamAggregates: protocol.StreamAggregates{
+			100: {llotypes.AggregatorMedian: protocol.ToDecimal(decimal.NewFromInt(1))},
+		},
+	}
+	var want []llotypes.ChannelID
+	for i := range llotypes.ChannelID(200) {
+		cid := (i*7919)%1000 + 1
+		o.ChannelDefinitions[cid] = jsonChannel()
+		// Every third channel is not past its validAfter, so the result is a
+		// strict subset of the definitions.
+		if i%3 == 0 {
+			o.ValidAfterNanoseconds[cid] = obsTs
+			continue
+		}
+		o.ValidAfterNanoseconds[cid] = uint64(time.Second)
+		want = append(want, cid)
+	}
+	slices.Sort(want)
+
+	for range 10 {
+		got := o.reportableChannels(0, 0, o.supportFor(1), protocol.NewOptsCache(), nil)
+		require.Equal(t, want, got)
+		for i := 1; i < len(got); i++ {
+			require.Less(t, got[i-1], got[i])
+		}
+	}
+}
+
 func Test_ReportFormatSupportGate(t *testing.T) {
 	const cid = llotypes.ChannelID(1)
 	cd := llotypes.ChannelDefinition{
@@ -2464,7 +2503,7 @@ func Test_StateTransition_BackfillValidAfterRequiresPreviousReport(t *testing.T)
 			require.NoError(t, writeChannelState(kv, 1, tc.defs))
 			require.NoError(t, writeHotState(kv, tenSec,
 				map[llotypes.ChannelID]uint64{targetCID: tenSec, backfillCID: 0},
-				map[llotypes.ChannelID]bool{targetCID: false, backfillCID: false},
+				nil,
 				nil, nil, logger.Test(t)))
 
 			// The verdict round.
