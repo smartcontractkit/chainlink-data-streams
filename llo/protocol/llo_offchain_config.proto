@@ -14,4 +14,6 @@ message LLOOffchainConfigProto {
     // presence-tracked: unset and 0 are different configs, and LLO v31 refuses
     // to start when unset.
     optional uint32 aggregationFaultTolerance = 4;
+    // AllowColumnarBlobs admits columnar v31 blobs once every oracle can read them.
+    bool allowColumnarBlobs = 5;
 }

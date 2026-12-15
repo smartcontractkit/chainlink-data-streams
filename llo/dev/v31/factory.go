@@ -53,6 +53,8 @@ type PluginFactoryParams struct {
 	// MaxDurationBlobBroadcast overrides the deadline of a pump cycle's
 	// BroadcastBlob call (default: 10s).
 	MaxDurationBlobBroadcast time.Duration
+	// ColumnarBlobPayloads selects columnar writes when the DON allows them.
+	ColumnarBlobPayloads bool
 }
 
 func NewPluginFactory(p PluginFactoryParams) *PluginFactory {
@@ -147,6 +149,7 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 		DonID:                               f.DonID,
 		OutcomeTelemetryCh:                  f.OutcomeTelemetryCh,
 		ReportTelemetryCh:                   f.ReportTelemetryCh,
+		allowColumnarBlobs:                  offchainConfig.AllowColumnarBlobs,
 		ProtocolVersion:                     offchainConfig.ProtocolVersion,
 		DefaultMinReportIntervalNanoseconds: offchainConfig.DefaultMinReportIntervalNanoseconds,
 		AggregationFaultTolerance:           aggregationFaultTolerance,
@@ -172,6 +175,7 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 		verboseLogging:     f.Config.VerboseLogging,
 		observationTimeout: blobObservationTimeout,
 		broadcastTimeout:   blobBroadcastTimeout,
+		columnar:           offchainConfig.AllowColumnarBlobs && f.ColumnarBlobPayloads,
 	})
 	p.pump.Start()
 
@@ -208,7 +212,7 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 	//	                              compile time fits the budget, so it cannot
 	//	                              consume the whole budget on its own.
 	//	MaxBlobPayloadBytes           enforced on the write side by
-	//	                              encodeBlobPayload.
+	//	                              blobEncoder.
 	info := ocr3_1types.ReportingPluginInfo1{
 		Name: "LLO-3.1",
 		Limits: ocr3_1types.ReportingPluginLimits{

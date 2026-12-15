@@ -161,7 +161,7 @@ func (e *blobFetchError) Unwrap() error { return e.err }
 // memo, when non-nil, memoizes decoded blob payloads for the round so the same
 // handle is fetched and decompressed once instead of once per plugin phase. It
 // changes cost only: an observation decodes identically on a hit and on a miss.
-func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observation, bf ocr3_1types.BlobFetcher, memo *roundBlobPayloads) (Observation, error) {
+func (p *Plugin) fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observation, bf ocr3_1types.BlobFetcher, memo *roundBlobPayloads) (Observation, error) {
 	if len(raw) == 0 {
 		return Observation{}, nil
 	}
@@ -241,41 +241,24 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 			// Framing/codec faults are deterministic across oracles (every one sees
 			// the same bytes), so they stay plain errors and drop this observation
 			// alone, unlike the fetch failure above.
-			raw, err := decodeBlobPayload(payload, budget)
+			var err error
+			if len(payload) > 0 && payload[0] == payloadCodecColumnar {
+				if !p.allowColumnarBlobs {
+					return Observation{}, errors.New("columnar blobs disabled for this config")
+				}
+				var layout []byte
+				if layout, err = decompressColumnarBlobPayload(payload[1:], budget); err == nil {
+					entry, err = decodeColumnarBlobPayload(layout, budget)
+				}
+			} else {
+				entry, err = decodeProtoBlobPayload(payload, budget)
+			}
 			if err != nil {
 				return Observation{}, err
-			}
-			n, err := countBlobStreamValues(raw)
-			if err != nil {
-				return Observation{}, fmt.Errorf("unmarshal blob payload: %w", err)
-			}
-			if n > protocol.MaxObservationStreamValuesLength {
-				return Observation{}, fmt.Errorf("blob payload has too many stream values: %d (max %d)", n, protocol.MaxObservationStreamValuesLength)
-			}
-			chunk := &protocol.LLOBlobPayloadProto{}
-			if err := proto.Unmarshal(raw, chunk); err != nil {
-				return Observation{}, fmt.Errorf("unmarshal blob payload: %w", err)
-			}
-			if chunk.CycleStartSeqNr == 0 {
-				return Observation{}, errors.New("blob payload carries no cycle start seqNr")
-			}
-			values := make(protocol.StreamValues, len(chunk.StreamValues))
-			for id, pbSv := range chunk.StreamValues {
-				sv, err := streamValueFromProtoAllowNil(pbSv)
-				if err != nil {
-					return Observation{}, err
-				}
-				values[id] = sv
 			}
 			// Only a payload that decoded cleanly is memoized. A fetch failure is
 			// node-local and transient, and a decode failure is deterministic and
 			// recomputed for free, so neither is worth remembering.
-			entry = blobPayloadEntry{
-				values:                 values,
-				size:                   len(raw),
-				cycleStartSeqNr:        chunk.CycleStartSeqNr,
-				observedTimestampNanos: chunk.ObservedTimestampNanoseconds,
-			}
 			memoized = memo.put(h.key, entry)
 		}
 
@@ -307,6 +290,43 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 	}
 
 	return obs, nil
+}
+
+// decodeProtoBlobPayload decodes a blob payload framed raw or zstd around an
+// LLOBlobPayloadProto.
+func decodeProtoBlobPayload(payload []byte, budget int) (blobPayloadEntry, error) {
+	raw, err := decodeBlobPayload(payload, budget)
+	if err != nil {
+		return blobPayloadEntry{}, err
+	}
+	n, err := countBlobStreamValues(raw)
+	if err != nil {
+		return blobPayloadEntry{}, fmt.Errorf("unmarshal blob payload: %w", err)
+	}
+	if n > protocol.MaxObservationStreamValuesLength {
+		return blobPayloadEntry{}, fmt.Errorf("blob payload has too many stream values: %d (max %d)", n, protocol.MaxObservationStreamValuesLength)
+	}
+	chunk := &protocol.LLOBlobPayloadProto{}
+	if err := proto.Unmarshal(raw, chunk); err != nil {
+		return blobPayloadEntry{}, fmt.Errorf("unmarshal blob payload: %w", err)
+	}
+	if chunk.CycleStartSeqNr == 0 {
+		return blobPayloadEntry{}, errors.New("blob payload carries no cycle start seqNr")
+	}
+	values := make(protocol.StreamValues, len(chunk.StreamValues))
+	for id, pbSv := range chunk.StreamValues {
+		sv, err := streamValueFromProtoAllowNil(pbSv)
+		if err != nil {
+			return blobPayloadEntry{}, err
+		}
+		values[id] = sv
+	}
+	return blobPayloadEntry{
+		values:                 values,
+		size:                   len(raw),
+		cycleStartSeqNr:        chunk.CycleStartSeqNr,
+		observedTimestampNanos: chunk.ObservedTimestampNanoseconds,
+	}, nil
 }
 
 var blobStreamValuesField = (&protocol.LLOBlobPayloadProto{}).ProtoReflect().Descriptor().Fields().ByName("streamValues").Number()

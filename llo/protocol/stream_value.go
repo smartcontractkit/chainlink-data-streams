@@ -124,10 +124,21 @@ func CheckObservedDecimal(d decimal.Decimal) error {
 // already enforces the exponent in unmarshalBinaryDecimal. Repeating it here
 // keeps this function the full set of observed decimal rules.
 func checkObservedDecimal(d decimal.Decimal) error {
-	if err := checkDecimalExponent(d); err != nil {
+	return checkObservedDecimalParts(int64(d.Exponent()), d.Coefficient().BitLen())
+}
+
+// CheckObservedDecimalParts is CheckObservedDecimal for a decimal given as its
+// exponent and the bit length of its coefficient's magnitude. Codecs that hold
+// those already use it, since d.Coefficient copies the coefficient.
+func CheckObservedDecimalParts(exponent int64, coefficientBits int) error {
+	return checkObservedDecimalParts(exponent, coefficientBits)
+}
+
+func checkObservedDecimalParts(exponent int64, coefficientBits int) error {
+	if err := checkExponent(exponent); err != nil {
 		return err
 	}
-	return checkDecimalCoefficient(d)
+	return checkCoefficientBits(coefficientBits)
 }
 
 // CheckDecimalCoefficient bounds the coefficient length of a decimal that is
@@ -139,7 +150,11 @@ func CheckDecimalCoefficient(d decimal.Decimal) error {
 // checkDecimalCoefficient bounds the coefficient length of a decimal carried by
 // an observation. See MaxDecimalCoefficientBits.
 func checkDecimalCoefficient(d decimal.Decimal) error {
-	if bits := d.Coefficient().BitLen(); bits > MaxDecimalCoefficientBits {
+	return checkCoefficientBits(d.Coefficient().BitLen())
+}
+
+func checkCoefficientBits(bits int) error {
+	if bits > MaxDecimalCoefficientBits {
 		return fmt.Errorf("%w: got %d bits, expected <= %d", ErrDecimalCoefficientOutOfRange, bits, MaxDecimalCoefficientBits)
 	}
 	return nil
@@ -154,7 +169,10 @@ func CheckDecimalExponent(d decimal.Decimal) error {
 // checkDecimalExponent bounds the exponent of a decimal decoded from an
 // untrusted source. See MaxDecimalExponent.
 func checkDecimalExponent(d decimal.Decimal) error {
-	exp := d.Exponent()
+	return checkExponent(int64(d.Exponent()))
+}
+
+func checkExponent(exp int64) error {
 	if exp > MaxDecimalExponent || exp < -MaxDecimalExponent {
 		return fmt.Errorf("%w: got %d, expected absolute value <= %d", ErrDecimalExponentOutOfRange, exp, MaxDecimalExponent)
 	}
