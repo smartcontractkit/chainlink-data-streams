@@ -130,6 +130,10 @@ type blobPump struct {
 	// is the last round that can reference that cycle's values.
 	cancelCycle  context.CancelCauseFunc
 	cycleHorizon uint64
+
+	// blobs is used only by the loop goroutine, which drops it on exit so that
+	// a closed plugin's encoder can be collected.
+	blobs blobEncoder
 }
 
 // errPastReuseHorizon is the cause a cycle is cancelled with once the rounds
@@ -147,6 +151,8 @@ type blobPumpParams struct {
 	observationTimeout time.Duration
 	// broadcastTimeout is the deadline of a cycle's BroadcastBlob call.
 	broadcastTimeout time.Duration
+	// columnar selects the columnar blob codec over proto plus zstd.
+	columnar bool
 }
 
 func newBlobPump(lggr logger.Logger, params blobPumpParams) *blobPump {
@@ -374,6 +380,7 @@ func (p *blobPump) kick() {
 
 func (p *blobPump) run() {
 	defer p.wg.Done()
+	defer func() { p.blobs = blobEncoder{} }()
 	for {
 		select {
 		case <-p.ctx.Done():
@@ -477,12 +484,19 @@ func (p *blobPump) observeStreamValuesAndBroadcastBlob(ctx context.Context, in p
 		}
 	}
 
-	payload, err := marshalStreamValues(sv, in.seqNr, readAt)
+	encode, compress := marshalBlobPayloadProto, p.blobs.encodeProto
+	if p.columnar {
+		encode, compress = encodeColumnarBlobPayload, p.blobs.compressColumnar
+	}
+	payload, err := encode(sv, in.seqNr, readAt)
 	if err != nil {
 		return nil, err
 	}
 	if len(payload) == 0 {
 		return nil, fmt.Errorf("no stream values observed for %d streams", len(in.streams))
+	}
+	if payload, err = compress(payload); err != nil {
+		return nil, err
 	}
 
 	// The broadcast gets its own deadline. The data source scales its cache to
@@ -572,11 +586,11 @@ func checkObservable(v protocol.StreamValue) error {
 	return err
 }
 
-// marshalStreamValues serializes stream values, the seqNr the cycle that
+// marshalBlobPayloadProto serializes stream values, the seqNr the cycle that
 // gathered them started in and the time Observe returned them into the blob
-// payload proto, framed by encodeBlobPayload (which compresses it when that
-// shrinks the payload). Returns nil when nothing was observed.
-func marshalStreamValues(sv protocol.StreamValues, cycleStartSeqNr, observedTimestampNanos uint64) ([]byte, error) {
+// payload proto, for blobEncoder.encodeProto to frame. Returns nil when
+// nothing was observed.
+func marshalBlobPayloadProto(sv protocol.StreamValues, cycleStartSeqNr, observedTimestampNanos uint64) ([]byte, error) {
 	pb, err := streamValuesToProto(sv)
 	if err != nil {
 		return nil, err
@@ -593,5 +607,5 @@ func marshalStreamValues(sv protocol.StreamValues, cycleStartSeqNr, observedTime
 	if err != nil {
 		return nil, fmt.Errorf("marshal stream values: %w", err)
 	}
-	return encodeBlobPayload(raw)
+	return raw, nil
 }

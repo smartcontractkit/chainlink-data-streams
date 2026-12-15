@@ -86,7 +86,8 @@ type Plugin struct {
 	// referenced by an observation is fetched and decompressed once for
 	// ValidateObservation and StateTransition together. May be nil, in which
 	// case nothing is memoized.
-	BlobPayloads *blobPayloadCache
+	BlobPayloads       *blobPayloadCache
+	allowColumnarBlobs bool
 
 	// Optional telemetry sinks; best-effort, non-blocking.
 	OutcomeTelemetryCh chan<- *protocol.LLOOutcomeTelemetry
@@ -552,7 +553,7 @@ func (p *Plugin) ValidateObservation(ctx context.Context, seqNr uint64, _ ocrtyp
 // A blob fetch failure is returned wrapped in blobFetchError, so the caller
 // can tell a node-local failure from a malformed observation.
 func (p *Plugin) fetchBlobsDecodeAndValidateObservation(ctx context.Context, seqNr uint64, ao ocrtypes.AttributedObservation, bf ocr3_1types.BlobFetcher) (Observation, error) {
-	observation, err := fetchBlobsAndDecodeObservation(ctx, ao.Observation, bf, p.BlobPayloads.round(seqNr))
+	observation, err := p.fetchBlobsAndDecodeObservation(ctx, ao.Observation, bf, p.BlobPayloads.round(seqNr))
 	if err != nil {
 		return Observation{}, fmt.Errorf("observation decode error: %w", err)
 	}

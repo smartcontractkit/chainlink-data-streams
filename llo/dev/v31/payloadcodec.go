@@ -23,11 +23,12 @@ const (
 
 // Codec each framed payload kind is written with. payloadCodecZstd compresses
 // when that shrinks the payload and falls back to raw otherwise.
-// payloadCodecRaw never compresses. Readers accept every codec, so these only
-// steer the write side. The precursor is digested and signed and KV records
-// feed the state root, so changing precursorCodec or kvRecordCodec changes
-// consensus bytes and needs every oracle to switch together. blobPayloadCodec
-// can change freely: each node decodes blobs on its own.
+// payloadCodecRaw never compresses. The precursor is digested and signed and
+// KV records feed the state root, so changing precursorCodec or kvRecordCodec
+// changes consensus bytes and needs every oracle to switch together. A blob is
+// decoded in whichever codec it was written, so blobPayloadCodec can change
+// between the codecs every reader knows; payloadCodecColumnar is not one of
+// them until every oracle runs a build that decodes it.
 const (
 	blobPayloadCodec = payloadCodecZstd
 	precursorCodec   = payloadCodecZstd
@@ -35,8 +36,8 @@ const (
 )
 
 // maxDecompressedBlobPayloadBytes bounds the size of a blob payload after
-// decompression. A blob is a stream-values-only observation proto, so the same
-// bound the v30 observation codec uses applies here: it is generously above any
+// decompression. A blob carries one observation's stream values, as a proto or
+// in columns, so the same bound the v30 observation codec uses applies here: it is generously above any
 // honest payload while keeping a malicious peer from turning a small blob into
 // a huge allocation (zstd bomb).
 const maxDecompressedBlobPayloadBytes = protocol.MaxDecompressedObservationLength
@@ -123,6 +124,18 @@ func getPayloadCompressor() (payloadCompressor, error) {
 // same bound can decode it, and maxFramed is the size libocr accepts. what
 // names the payload in errors.
 func encodeFramedPayload(raw []byte, codec byte, maxRaw, maxFramed int, what string) ([]byte, error) {
+	return encodeFramedPayloadWith(raw, codec, maxRaw, maxFramed, what, func(dst, src []byte) ([]byte, error) {
+		c, err := getPayloadCompressor()
+		if err != nil {
+			return nil, err
+		}
+		return c.encoder.EncodeAll(src, dst), nil
+	})
+}
+
+// encodeFramedPayloadWith is encodeFramedPayload with the zstd encoder chosen
+// by the caller. compress appends the frame for src to dst.
+func encodeFramedPayloadWith(raw []byte, codec byte, maxRaw, maxFramed int, what string, compress func(dst, src []byte) ([]byte, error)) ([]byte, error) {
 	if codec == payloadCodecRaw {
 		// The codec byte must fit too, so raw gets one byte less than the
 		// framed limit.
@@ -137,11 +150,11 @@ func encodeFramedPayload(raw []byte, codec byte, maxRaw, maxFramed int, what str
 	switch codec {
 	case payloadCodecRaw:
 	case payloadCodecZstd:
-		c, err := getPayloadCompressor()
+		var err error
+		out, err = compress([]byte{payloadCodecZstd}, raw)
 		if err != nil {
 			return nil, err
 		}
-		out = c.encoder.EncodeAll(raw, []byte{payloadCodecZstd})
 	default:
 		return nil, fmt.Errorf("unknown %s codec %d", what, codec)
 	}
@@ -158,10 +171,8 @@ func encodeFramedPayload(raw []byte, codec byte, maxRaw, maxFramed int, what str
 	return out, nil
 }
 
-// decodeFramedPayload reverses encodeFramedPayload. The payload is untrusted,
-// so the decompressed size is bounded by maxOut up front via the content size
-// the zstd frame header declares, and during decompression via the capacity of
-// the destination buffer, which is that declared size.
+// decodeFramedPayload reverses encodeFramedPayload. The payload is untrusted;
+// decompressFrame bounds what it decompresses to maxOut.
 func decodeFramedPayload(payload []byte, maxOut int, what string) ([]byte, error) {
 	if len(payload) == 0 {
 		return nil, fmt.Errorf("empty %s", what)
@@ -177,48 +188,95 @@ func decodeFramedPayload(payload []byte, maxOut int, what string) ([]byte, error
 		}
 		return body, nil
 	case payloadCodecZstd:
-		c, err := getPayloadCompressor()
-		if err != nil {
-			return nil, err
-		}
-		// encodeFramedPayload always declares the content size. Require it, so
-		// a tiny frame cannot make every decode allocate the whole budget, and
-		// reject an oversized frame before spending decompression work on it.
-		var hdr zstd.Header
-		if err := hdr.Decode(body); err != nil {
-			return nil, fmt.Errorf("decode %s header: %w", what, err)
-		}
-		if !hdr.HasFCS {
-			return nil, fmt.Errorf("%s frame does not declare its content size", what)
-		}
-		if hdr.FrameContentSize > uint64(maxOut) {
-			return nil, fmt.Errorf("declared decompressed %s too large: %d > %d bytes", what, hdr.FrameContentSize, maxOut)
-		}
-		// A hostile peer can understate the declared size. The decoder stops
-		// once the output outgrows the destination capacity, so the declared
-		// size holds while decompressing, not only after.
-		out, err := c.decoder.DecodeAll(body, make([]byte, 0, int(hdr.FrameContentSize))) //nolint:gosec // bounded by maxOut above
-		if err != nil {
-			return nil, fmt.Errorf("decompress %s: %w", what, err)
-		}
-		// The cap limit is checked per block, so a block can overshoot it.
-		if len(out) > maxOut {
-			return nil, fmt.Errorf("decompressed %s too large: %d > %d bytes", what, len(out), maxOut)
-		}
-		return out, nil
+		return decompressFrame(body, maxOut, what)
 	default:
 		return nil, fmt.Errorf("unknown %s codec %d", what, codec)
 	}
 }
 
-// encodeBlobPayload frames raw proto bytes for broadcast. Unlike the
-// precursor, nodes need not agree on these bytes: each blob is fetched and
-// decoded on its own.
-func encodeBlobPayload(raw []byte) ([]byte, error) {
-	return encodeFramedPayload(raw, blobPayloadCodec, maxDecompressedBlobPayloadBytes, MaxBlobPayloadBytes, "blob payload")
+// decompressFrame decompresses one zstd frame from an untrusted peer. The
+// decompressed size is bounded by maxOut up front via the content size the
+// frame header declares, and during decompression via the capacity of the
+// destination buffer, which is that declared size.
+func decompressFrame(body []byte, maxOut int, what string) ([]byte, error) {
+	c, err := getPayloadCompressor()
+	if err != nil {
+		return nil, err
+	}
+	// Every encoder here writes single-segment frames, which declare the
+	// content size. Require it, so a tiny frame cannot make every decode
+	// allocate the whole budget, and reject an oversized frame before
+	// spending decompression work on it.
+	var hdr zstd.Header
+	if err := hdr.Decode(body); err != nil {
+		return nil, fmt.Errorf("decode %s header: %w", what, err)
+	}
+	if !hdr.HasFCS {
+		return nil, fmt.Errorf("%s frame does not declare its content size", what)
+	}
+	if hdr.FrameContentSize > uint64(maxOut) {
+		return nil, fmt.Errorf("declared decompressed %s too large: %d > %d bytes", what, hdr.FrameContentSize, maxOut)
+	}
+	// A hostile peer can understate the declared size. The decoder stops
+	// once the output outgrows the destination capacity, so the declared
+	// size holds while decompressing, not only after.
+	out, err := c.decoder.DecodeAll(body, make([]byte, 0, int(hdr.FrameContentSize))) //nolint:gosec // bounded by maxOut above
+	if err != nil {
+		return nil, fmt.Errorf("decompress %s: %w", what, err)
+	}
+	// The cap limit is checked per block, so a block can overshoot it.
+	if len(out) > maxOut {
+		return nil, fmt.Errorf("decompressed %s too large: %d > %d bytes", what, len(out), maxOut)
+	}
+	return out, nil
 }
 
-// decodeBlobPayload reverses encodeBlobPayload. maxOut is a caller-supplied
+// blobEncoder compresses one blob pump's payloads. Blob bytes are never
+// compared across nodes, so blobs use upstream zstd at its fastest level. The
+// frozen encoder is only needed for consensus bytes, which must not change
+// between library versions.
+//
+// A pump encodes one blob at a time, so its encoder has a single worker. One
+// encoder shared by every pump would either queue the pumps of a node's DONs
+// behind each other or, with a worker per CPU, keep a window of history per CPU
+// for the life of the process. This one is made on the first blob and dropped
+// with the pump's loop.
+type blobEncoder struct {
+	enc *zstd.Encoder
+}
+
+func (e *blobEncoder) encoder() (*zstd.Encoder, error) {
+	if e.enc != nil {
+		return e.enc, nil
+	}
+	// Single-segment frames declare their content size, as the frozen
+	// encoder's do, and decodeFramedPayload requires it.
+	enc, err := zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithEncoderCRC(true),
+		zstd.WithZeroFrames(false),
+		zstd.WithSingleSegment(true),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("new blob zstd encoder: %w", err)
+	}
+	e.enc = enc
+	return enc, nil
+}
+
+// encodeProto frames raw proto bytes for broadcast.
+func (e *blobEncoder) encodeProto(raw []byte) ([]byte, error) {
+	return encodeFramedPayloadWith(raw, blobPayloadCodec, maxDecompressedBlobPayloadBytes, MaxBlobPayloadBytes, "blob payload", func(dst, src []byte) ([]byte, error) {
+		enc, err := e.encoder()
+		if err != nil {
+			return nil, err
+		}
+		return enc.EncodeAll(src, dst), nil
+	})
+}
+
+// decodeBlobPayload reverses blobEncoder.encodeProto. maxOut is a caller-supplied
 // budget (see fetchBlobsAndDecodeObservation) and is clamped to
 // maxDecompressedBlobPayloadBytes.
 func decodeBlobPayload(payload []byte, maxOut int) ([]byte, error) {
