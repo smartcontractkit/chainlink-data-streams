@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jpillora/backoff"
@@ -144,8 +145,9 @@ func (s *server) transmitBatchOnce(ctx context.Context, stopCh services.StopChan
 		req, err := s.pack(t)
 		if err != nil {
 			s.transmitEncodeErrorCount.Inc()
-			s.lggr.Errorw("Transmit report failed; dropping report that cannot be encoded", "transmission", t, "err", err)
-			s.pm.AsyncDelete(t.Hash())
+			hash := t.Hash()
+			s.lggr.Errorw("Transmit report failed; dropping report that cannot be encoded", slices.Concat(transmissionFields(t, hash, nil, nil), []any{"err", err})...)
+			s.pm.AsyncDelete(hash)
 			continue
 		}
 		entry := batchEntrySize(req)
@@ -210,19 +212,19 @@ func (s *server) sendBatch(ctx context.Context, donIDStr string, sent []*Transmi
 		// batch as a whole would fail the same way.
 		s.batchUnsupportedUntil.Store(0)
 		s.transmitBatchRejectedCount.Inc()
-		s.rateLimitedLogError(s.lggr.With("reports", len(sent)), "Transmit batch rejected; sending it again in halves", err.Error())
+		s.rateLimitedLogError("Transmit batch rejected; sending it again in halves", err.Error(), []any{"reports", len(sent)})
 		return s.sendHalves(ctx, donIDStr, sent, reqs)
 	default:
 		s.transmitConnectionErrorCount.Add(float64(len(sent)))
-		s.rateLimitedLogError(s.lggr.With("reports", len(sent)), "Transmit batch failed", err.Error())
+		s.rateLimitedLogError("Transmit batch failed", err.Error(), []any{"reports", len(sent)})
 		return s.pushBackAfter(sendRetry, sent)
 	}
 
 	s.batchUnsupportedUntil.Store(0)
 	for i, t := range sent {
-		lggr := s.lggr.With("transmission", t, "response", res.Results[i], "transmissionHash", fmt.Sprintf("%x", t.Hash()))
-		s.handleResponse(lggr, donIDStr, res.Results[i])
-		s.pm.AsyncDelete(t.Hash())
+		hash := t.Hash()
+		s.handleResponse(transmissionFields(t, hash, reqs[i], res.Results[i]), donIDStr, res.Results[i])
+		s.pm.AsyncDelete(hash)
 	}
 	return sendDone
 }

@@ -2,6 +2,7 @@ package dataengine
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -280,22 +281,24 @@ func (s *server) transmitSingle(ctx context.Context, donIDStr string, t *Transmi
 		return s.transmit(ctx, t)
 	}(ctx)
 
-	lggr := s.lggr.With("transmission", t, "response", res, "transmissionHash", fmt.Sprintf("%x", t.Hash()))
-	if req != nil {
-		lggr = lggr.With("req.Payload", req.Payload, "req.ReportFormat", req.ReportFormat)
-	}
-
 	if ctx.Err() != nil {
 		// only canceled on transmitter close so we can exit
 		return sendExit
-	} else if errors.Is(err, errEncode) {
+	}
+
+	// With would encode the fields on every send, report and signatures
+	// included. A success only logs at debug, so the fields go to each log
+	// call instead.
+	hash := t.Hash()
+	fields := transmissionFields(t, hash, req, res)
+	if errors.Is(err, errEncode) {
 		s.transmitEncodeErrorCount.Inc()
-		lggr.Errorw("Transmit report failed; dropping report that cannot be encoded", "err", err)
-		s.pm.AsyncDelete(t.Hash())
+		s.lggr.Errorw("Transmit report failed; dropping report that cannot be encoded", slices.Concat(fields, []any{"err", err})...)
+		s.pm.AsyncDelete(hash)
 		return sendDone
 	} else if err != nil {
 		s.transmitConnectionErrorCount.Inc()
-		s.rateLimitedLogError(lggr, "Transmit report failed", err.Error())
+		s.rateLimitedLogError("Transmit report failed", err.Error(), fields)
 		if ok := s.q.Push(t); !ok {
 			s.lggr.Error("Failed to push report to transmit queue; queue is closed")
 			return sendExit
@@ -303,19 +306,19 @@ func (s *server) transmitSingle(ctx context.Context, donIDStr string, t *Transmi
 		return sendRetry
 	}
 
-	s.handleResponse(lggr, donIDStr, res)
-	s.pm.AsyncDelete(t.Hash())
+	s.handleResponse(fields, donIDStr, res)
+	s.pm.AsyncDelete(hash)
 	return sendDone
 }
 
 // handleResponse records the server's result for one report. The server has
 // received the report either way, so no result is retried. Only transport
 // errors are.
-func (s *server) handleResponse(lggr logger.SugaredLogger, donIDStr string, res *rpc.TransmitResponse) {
+func (s *server) handleResponse(fields []any, donIDStr string, res *rpc.TransmitResponse) {
 	if res.Error == "" {
 		s.transmitSuccessCount.Inc()
 		s.resetConsecutiveTransmitFailures()
-		lggr.Debug("Transmit report success")
+		s.lggr.Debugw("Transmit report success", fields...)
 		return
 	}
 	switch res.Code {
@@ -323,33 +326,52 @@ func (s *server) handleResponse(lggr logger.SugaredLogger, donIDStr string, res 
 		s.transmitSuccessCount.Inc()
 		s.transmitDuplicateCount.Inc()
 		s.resetConsecutiveTransmitFailures()
-		lggr.Debug("Transmit report success; duplicate report")
+		s.lggr.Debugw("Transmit report success; duplicate report", fields...)
 	default:
 		promTransmitServerErrorCount.WithLabelValues(donIDStr, s.url, strconv.FormatInt(int64(res.Code), 10)).Inc()
-		s.rateLimitedLogError(lggr, "Transmit report failed; mercury server returned error", fmt.Sprintf("mercury server returned error: %q, statusCode: %d", res.Error, res.Code))
+		s.rateLimitedLogError("Transmit report failed; mercury server returned error", fmt.Sprintf("mercury server returned error: %q, statusCode: %d", res.Error, res.Code), fields)
 	}
 }
 
-func (s *server) rateLimitedLogError(lggr logger.Logger, msg string, err string) {
+// hexHash formats a transmission hash only when a log line is written.
+type hexHash [32]byte
+
+func (h hexHash) String() string { return hex.EncodeToString(h[:]) }
+
+// transmissionFields returns the log fields that describe one transmission.
+// req and res may be nil. Log calls that add fields copy the slice with
+// slices.Concat, so callers can log the same fields more than once.
+func transmissionFields(t *Transmission, hash [32]byte, req *rpc.TransmitRequest, res *rpc.TransmitResponse) []any {
+	fields := make([]any, 0, 10)
+	fields = append(fields, "transmission", t, "response", res, "transmissionHash", hexHash(hash))
+	if req != nil {
+		fields = append(fields, "req.Payload", req.Payload, "req.ReportFormat", req.ReportFormat)
+	}
+	return fields
+}
+
+// rateLimitedLogError logs the first 10 consecutive errors with fields. After
+// that it logs a summary every 100 errors up to 10k, then every 10k. A summary
+// counts the errors since the previous line and carries no transmission
+// fields, since those errors span many reports.
+func (s *server) rateLimitedLogError(msg string, err string, fields []any) {
 	cnt := s.incConsecutiveTransmitErrorCount(err)
-	switch {
-	case cnt < 10:
-		// Log first 10 errors individually
-		lggr.Errorw(msg, "nErrs", 1, "err", err)
-		return
-	case cnt < 10_000:
-		// Log errors up to 10k in batches of 100
-		if cnt%100 == 0 {
-			lggr.Errorw(msg+" (100 failures)", "nErrs", 100, "uniqueErrors", s.uniqueTransmitErrors())
-		}
-		return
-	default:
-		// After that, log every 10k errors
-		if cnt%10_000 == 0 {
-			lggr.Errorw(msg+" (10,000 failures)", "nErrs", 10_000, "uniqueErrors", s.uniqueTransmitErrors())
-		}
+	if cnt <= 10 {
+		s.lggr.Errorw(msg, slices.Concat(fields, []any{"nErrs", 1, "err", err})...)
 		return
 	}
+	var n int
+	switch {
+	case cnt == 100:
+		n = 90
+	case cnt <= 10_000 && cnt%100 == 0:
+		n = 100
+	case cnt%10_000 == 0:
+		n = 10_000
+	default:
+		return
+	}
+	s.lggr.Errorw(fmt.Sprintf("%s (%d failures)", msg, n), "nErrs", n, "uniqueErrors", s.uniqueTransmitErrors())
 }
 
 // maxConsecutiveTransmitUniqueErrors bounds the unique error set tracked between
@@ -376,9 +398,12 @@ func (s *server) uniqueTransmitErrors() []string {
 
 func (s *server) resetConsecutiveTransmitFailures() {
 	s.consecutiveTransmitErrorMu.Lock()
+	defer s.consecutiveTransmitErrorMu.Unlock()
+	if s.consecutiveTransmitErrorCount == 0 {
+		return
+	}
 	s.consecutiveTransmitErrorCount = 0
-	s.consecutiveTransmitUniqueErrors = make(map[string]struct{})
-	s.consecutiveTransmitErrorMu.Unlock()
+	clear(s.consecutiveTransmitUniqueErrors)
 }
 
 // errEncode marks a transmission that this build can never pack. Retrying it
