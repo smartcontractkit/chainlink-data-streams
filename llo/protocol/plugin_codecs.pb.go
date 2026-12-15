@@ -1494,10 +1494,11 @@ func (x *LLOColumnarBlobPayloadProto) GetTimestampDeltas() []int64 {
 // from, so that consumers can tell whether their decoded-opts cache already
 // matches these definitions.
 //
-// channelState is that record as stored under c/defs, an encoded
-// LLOChannelStateProto. It is carried as bytes so a consumer whose cache holds
-// the generation for channelStateSeqNr skips decoding it, and one that does not
-// decodes it exactly as the KeyValueState read does.
+// The record itself travels ahead of this message, as the KV store holds it
+// under c/defs (see framePrecursor in llo/dev/v31). It is already compressed,
+// so the frame that compresses this message leaves it out. A consumer whose
+// cache holds the generation for channelStateSeqNr skips decoding it, and one
+// that does not decodes it exactly as the KeyValueState read does.
 //
 // reportableChannelIDs is the reportability decision StateTransition made for
 // the round, so Reports emits exactly the channels whose watermark advances.
@@ -1519,13 +1520,12 @@ type LLOPrecursorProto struct {
 	state                           protoimpl.MessageState       `protogen:"open.v1"`
 	LifeCycleStage                  string                       `protobuf:"bytes,1,opt,name=lifeCycleStage,proto3" json:"lifeCycleStage,omitempty"`
 	ObservationTimestampNanoseconds uint64                       `protobuf:"varint,2,opt,name=observationTimestampNanoseconds,proto3" json:"observationTimestampNanoseconds,omitempty"`
-	ChannelState                    []byte                       `protobuf:"bytes,3,opt,name=channelState,proto3" json:"channelState,omitempty"`
-	StreamAggregateColumns          []*LLOAggregatorColumnsProto `protobuf:"bytes,4,rep,name=streamAggregateColumns,proto3" json:"streamAggregateColumns,omitempty"`
-	StreamAggregates                []*LLOStreamAggregate        `protobuf:"bytes,5,rep,name=streamAggregates,proto3" json:"streamAggregates,omitempty"`
-	ChannelStateSeqNr               uint64                       `protobuf:"varint,6,opt,name=channelStateSeqNr,proto3" json:"channelStateSeqNr,omitempty"`
-	ReportableChannelIDs            []uint32                     `protobuf:"varint,7,rep,packed,name=reportableChannelIDs,proto3" json:"reportableChannelIDs,omitempty"`
-	ValidAfterChannelIDGaps         []uint32                     `protobuf:"varint,8,rep,packed,name=validAfterChannelIDGaps,proto3" json:"validAfterChannelIDGaps,omitempty"`
-	ValidAfterDeltas                []int64                      `protobuf:"zigzag64,9,rep,packed,name=validAfterDeltas,proto3" json:"validAfterDeltas,omitempty"`
+	StreamAggregateColumns          []*LLOAggregatorColumnsProto `protobuf:"bytes,3,rep,name=streamAggregateColumns,proto3" json:"streamAggregateColumns,omitempty"`
+	StreamAggregates                []*LLOStreamAggregate        `protobuf:"bytes,4,rep,name=streamAggregates,proto3" json:"streamAggregates,omitempty"`
+	ChannelStateSeqNr               uint64                       `protobuf:"varint,5,opt,name=channelStateSeqNr,proto3" json:"channelStateSeqNr,omitempty"`
+	ReportableChannelIDs            []uint32                     `protobuf:"varint,6,rep,packed,name=reportableChannelIDs,proto3" json:"reportableChannelIDs,omitempty"`
+	ValidAfterChannelIDGaps         []uint32                     `protobuf:"varint,7,rep,packed,name=validAfterChannelIDGaps,proto3" json:"validAfterChannelIDGaps,omitempty"`
+	ValidAfterDeltas                []int64                      `protobuf:"zigzag64,8,rep,packed,name=validAfterDeltas,proto3" json:"validAfterDeltas,omitempty"`
 	unknownFields                   protoimpl.UnknownFields
 	sizeCache                       protoimpl.SizeCache
 }
@@ -1572,13 +1572,6 @@ func (x *LLOPrecursorProto) GetObservationTimestampNanoseconds() uint64 {
 		return x.ObservationTimestampNanoseconds
 	}
 	return 0
-}
-
-func (x *LLOPrecursorProto) GetChannelState() []byte {
-	if x != nil {
-		return x.ChannelState
-	}
-	return nil
 }
 
 func (x *LLOPrecursorProto) GetStreamAggregateColumns() []*LLOAggregatorColumnsProto {
@@ -1897,17 +1890,16 @@ const file_plugin_codecs_proto_rawDesc = "" +
 	"\x0eescapedLengths\x18\b \x03(\x11R\x0eescapedLengths\x12,\n" +
 	"\x11escapedMagnitudes\x18\t \x01(\fR\x11escapedMagnitudes\x12(\n" +
 	"\x0ftimestampDeltas\x18\n" +
-	" \x03(\x12R\x0ftimestampDeltas\"\x8c\x04\n" +
+	" \x03(\x12R\x0ftimestampDeltas\"\xe8\x03\n" +
 	"\x11LLOPrecursorProto\x12&\n" +
 	"\x0elifeCycleStage\x18\x01 \x01(\tR\x0elifeCycleStage\x12H\n" +
-	"\x1fobservationTimestampNanoseconds\x18\x02 \x01(\x04R\x1fobservationTimestampNanoseconds\x12\"\n" +
-	"\fchannelState\x18\x03 \x01(\fR\fchannelState\x12U\n" +
-	"\x16streamAggregateColumns\x18\x04 \x03(\v2\x1d.v1.LLOAggregatorColumnsProtoR\x16streamAggregateColumns\x12B\n" +
-	"\x10streamAggregates\x18\x05 \x03(\v2\x16.v1.LLOStreamAggregateR\x10streamAggregates\x12,\n" +
-	"\x11channelStateSeqNr\x18\x06 \x01(\x04R\x11channelStateSeqNr\x122\n" +
-	"\x14reportableChannelIDs\x18\a \x03(\rR\x14reportableChannelIDs\x128\n" +
-	"\x17validAfterChannelIDGaps\x18\b \x03(\rR\x17validAfterChannelIDGaps\x12*\n" +
-	"\x10validAfterDeltas\x18\t \x03(\x12R\x10validAfterDeltas\"v\n" +
+	"\x1fobservationTimestampNanoseconds\x18\x02 \x01(\x04R\x1fobservationTimestampNanoseconds\x12U\n" +
+	"\x16streamAggregateColumns\x18\x03 \x03(\v2\x1d.v1.LLOAggregatorColumnsProtoR\x16streamAggregateColumns\x12B\n" +
+	"\x10streamAggregates\x18\x04 \x03(\v2\x16.v1.LLOStreamAggregateR\x10streamAggregates\x12,\n" +
+	"\x11channelStateSeqNr\x18\x05 \x01(\x04R\x11channelStateSeqNr\x122\n" +
+	"\x14reportableChannelIDs\x18\x06 \x03(\rR\x14reportableChannelIDs\x128\n" +
+	"\x17validAfterChannelIDGaps\x18\a \x03(\rR\x17validAfterChannelIDGaps\x12*\n" +
+	"\x10validAfterDeltas\x18\b \x03(\x12R\x10validAfterDeltas\"v\n" +
 	"\x19LLOAggregatorColumnsProto\x12\x1e\n" +
 	"\n" +
 	"aggregator\x18\x01 \x01(\rR\n" +

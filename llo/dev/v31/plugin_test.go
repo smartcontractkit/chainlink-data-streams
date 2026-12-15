@@ -1800,11 +1800,11 @@ func Test_Precursor_ReportableChannelIDs_RoundTrip(t *testing.T) {
 	require.ErrorContains(t, err, "reportable channel 4 has no definition")
 
 	encodeRaw := func(ids ...uint32) []byte {
-		state, err := encodeChannelState(defs)
+		state, err := encodeChannelStateRecord(defs)
 		require.NoError(t, err)
-		b, err := proto.Marshal(&protocol.LLOPrecursorProto{ReportableChannelIDs: ids, ChannelState: state})
+		b, err := proto.Marshal(&protocol.LLOPrecursorProto{ReportableChannelIDs: ids})
 		require.NoError(t, err)
-		framed, err := framePrecursor(b)
+		framed, err := framePrecursor(state, b)
 		require.NoError(t, err)
 		return framed
 	}
@@ -2626,5 +2626,5 @@ func Test_Precursor_ReportedAggregates(t *testing.T) {
 // loadDefinitions loads defs into c under seqNr as an encoded c/defs record,
 // the way StateTransition and Reports load them.
 func loadDefinitions(c *protocol.ChannelCache, seqNr uint64, defs llotypes.ChannelDefinitions) (*protocol.ChannelGeneration, error) {
-	return c.Load(seqNr, func() ([]byte, error) { return encodeChannelState(defs) }, decodeChannelState)
+	return c.Load(seqNr, func() ([]byte, error) { return encodeChannelStateRecord(defs) }, decodeChannelState)
 }

@@ -337,15 +337,15 @@ func (p *Plugin) retiredStateTransition(r ocr3_1types.KeyValueStateReader) (ocr3
 
 // encodePrecursor encodes the round's precursor and records its sizes.
 func (p *Plugin) encodePrecursor(out precursor) (ocr3_1types.ReportsPlusPrecursor, error) {
-	raw, err := marshalPrecursor(out)
+	channelState, raw, err := marshalPrecursor(out)
 	if err != nil {
 		return nil, err
 	}
-	framed, err := framePrecursor(raw)
+	framed, err := framePrecursor(channelState, raw)
 	if err != nil {
 		return nil, err
 	}
-	p.precursorMetrics.record(len(raw), len(framed))
+	p.precursorMetrics.record(len(channelState)+len(raw), len(framed))
 	return framed, nil
 }
 

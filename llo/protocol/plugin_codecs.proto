@@ -266,10 +266,11 @@ message LLOColumnarBlobPayloadProto {
 // from, so that consumers can tell whether their decoded-opts cache already
 // matches these definitions.
 //
-// channelState is that record as stored under c/defs, an encoded
-// LLOChannelStateProto. It is carried as bytes so a consumer whose cache holds
-// the generation for channelStateSeqNr skips decoding it, and one that does not
-// decodes it exactly as the KeyValueState read does.
+// The record itself travels ahead of this message, as the KV store holds it
+// under c/defs (see framePrecursor in llo/dev/v31). It is already compressed,
+// so the frame that compresses this message leaves it out. A consumer whose
+// cache holds the generation for channelStateSeqNr skips decoding it, and one
+// that does not decodes it exactly as the KeyValueState read does.
 //
 // reportableChannelIDs is the reportability decision StateTransition made for
 // the round, so Reports emits exactly the channels whose watermark advances.
@@ -290,13 +291,12 @@ message LLOColumnarBlobPayloadProto {
 message LLOPrecursorProto {
     string lifeCycleStage = 1;
     uint64 observationTimestampNanoseconds = 2;
-    bytes channelState = 3;
-    repeated LLOAggregatorColumnsProto streamAggregateColumns = 4;
-    repeated LLOStreamAggregate streamAggregates = 5;
-    uint64 channelStateSeqNr = 6;
-    repeated uint32 reportableChannelIDs = 7;
-    repeated uint32 validAfterChannelIDGaps = 8;
-    repeated sint64 validAfterDeltas = 9;
+    repeated LLOAggregatorColumnsProto streamAggregateColumns = 3;
+    repeated LLOStreamAggregate streamAggregates = 4;
+    uint64 channelStateSeqNr = 5;
+    repeated uint32 reportableChannelIDs = 6;
+    repeated uint32 validAfterChannelIDGaps = 7;
+    repeated sint64 validAfterDeltas = 8;
 }
 
 // LLOAggregatorColumnsProto holds one aggregator's precursor values. columns

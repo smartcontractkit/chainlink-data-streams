@@ -3,6 +3,7 @@ package llo
 import (
 	"math"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -162,7 +163,7 @@ func TestDecodePrecursor_RejectsNonCanonical(t *testing.T) {
 		pb.ObservationTimestampNanoseconds = observedAt
 		raw, err := proto.Marshal(pb)
 		require.NoError(t, err)
-		framed, err := framePrecursor(raw)
+		framed, err := framePrecursor(nil, raw)
 		require.NoError(t, err)
 		_, err = decodePrecursor(framed)
 		return err
@@ -215,9 +216,27 @@ func TestDecodePrecursor_RejectsNonCanonical(t *testing.T) {
 		raw, err := proto.Marshal(&protocol.LLOPrecursorProto{LifeCycleStage: "production"})
 		require.NoError(t, err)
 		raw = append(raw, 15<<3, 1)
-		framed, err := framePrecursor(raw)
+		framed, err := framePrecursor(nil, raw)
 		require.NoError(t, err)
 		_, err = decodePrecursor(framed)
 		require.ErrorContains(t, err, "fields this version does not know")
 	})
+}
+
+// TestPrecursorDefinitions_CopiesChannelState requires the channel cache to
+// keep its own copy of a decoded precursor's channel state. The decoded field
+// points into the buffer libocr passed in, and StateTransition writes the
+// cached record into later precursors.
+func TestPrecursorDefinitions_CopiesChannelState(t *testing.T) {
+	b, err := encodePrecursor(goldenPrecursor())
+	require.NoError(t, err)
+	p, err := decodePrecursor(b)
+	require.NoError(t, err)
+	want := slices.Clone(p.ChannelState)
+
+	cache := protocol.NewChannelCache()
+	gen, err := p.definitions(cache)
+	require.NoError(t, err)
+	clear(b)
+	require.Equal(t, want, gen.Record())
 }

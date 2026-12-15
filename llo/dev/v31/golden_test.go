@@ -1,6 +1,7 @@
 package llo
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -101,7 +102,7 @@ func Test_Golden_Precursor(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b, err := encodePrecursor(tc.p)
 			require.NoError(t, err)
-			require.Equal(t, tc.codec, b[0])
+			require.Equal(t, tc.codec, precursorFrame(t, b)[0])
 			goldenBytes(t, tc.name, b)
 
 			// The golden bytes must also decode back to the same projection, so
@@ -114,12 +115,21 @@ func Test_Golden_Precursor(t *testing.T) {
 	}
 }
 
+// precursorFrame returns the framed part of an encoded precursor, after its
+// channel state.
+func precursorFrame(t *testing.T, b []byte) []byte {
+	t.Helper()
+	n, k := binary.Uvarint(b)
+	require.Positive(t, k)
+	return b[k+int(n):] //nolint:gosec // G115 test input
+}
+
 // normalizePrecursor fills in the empty maps decodePrecursor always returns, so
 // that a nil-map input compares equal to its decoded form.
 func normalizePrecursor(t *testing.T, p precursor) precursor {
 	t.Helper()
 	if p.ChannelState == nil && len(p.ChannelDefinitions) > 0 {
-		b, err := encodeChannelState(p.ChannelDefinitions)
+		b, err := encodeChannelStateRecord(p.ChannelDefinitions)
 		require.NoError(t, err)
 		p.ChannelState = b
 	}

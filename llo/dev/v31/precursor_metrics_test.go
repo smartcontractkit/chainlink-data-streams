@@ -18,13 +18,13 @@ func gaugeValue(t *testing.T, g prometheus.Gauge) float64 {
 
 func Test_Plugin_encodePrecursor_RecordsSizes(t *testing.T) {
 	p := &Plugin{precursorMetrics: newPrecursorMetrics(4242)}
-	raw, err := marshalPrecursor(goldenPrecursor())
+	channelState, raw, err := marshalPrecursor(goldenPrecursor())
 	require.NoError(t, err)
 
 	framed, err := p.encodePrecursor(goldenPrecursor())
 	require.NoError(t, err)
 
-	assert.InDelta(t, float64(len(raw)), gaugeValue(t, precursorSizeMetric.WithLabelValues("4242", "raw")), 0)
+	assert.InDelta(t, float64(len(channelState)+len(raw)), gaugeValue(t, precursorSizeMetric.WithLabelValues("4242", "raw")), 0)
 	assert.InDelta(t, float64(len(framed)), gaugeValue(t, precursorSizeMetric.WithLabelValues("4242", "framed")), 0)
 }
 

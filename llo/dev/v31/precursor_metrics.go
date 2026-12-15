@@ -15,7 +15,7 @@ var precursorSizeMetric = promauto.NewGaugeVec(prometheus.GaugeOpts{
 	Namespace: "llo",
 	Subsystem: "precursor",
 	Name:      "size_bytes",
-	Help:      "Size of the latest precursor: raw is the marshaled proto, framed is what libocr digests, stores and serves to peers.",
+	Help:      "Size of the latest precursor: raw is before the precursor's own compression (the channel definitions record as stored plus the marshaled proto), framed is what libocr digests, stores and serves to peers.",
 }, []string{"donID", "encoding"})
 
 // precursorMetrics holds the label children for one DON, resolved once at

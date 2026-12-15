@@ -2,6 +2,7 @@ package llo
 
 import (
 	"cmp"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -27,8 +28,9 @@ type precursor struct {
 	// carries ChannelState only, so a decoded precursor leaves this nil and
 	// Reports resolves it through the channel cache (see definitions).
 	ChannelDefinitions llotypes.ChannelDefinitions
-	// ChannelState is the encoded c/defs record ChannelDefinitions were decoded
-	// from. Nil encodes ChannelDefinitions instead, which yields the same bytes.
+	// ChannelState is the c/defs record ChannelDefinitions were decoded from,
+	// framed as the KV store holds it. Nil encodes ChannelDefinitions instead,
+	// which yields the same bytes.
 	ChannelState          []byte
 	ValidAfterNanoseconds map[llotypes.ChannelID]uint64
 	StreamAggregates      protocol.StreamAggregates
@@ -46,15 +48,31 @@ type precursor struct {
 // encodePrecursor marshals and frames the precursor. libocr digests these
 // bytes, so the framing must be deterministic, which encodeFramedPayload is.
 func encodePrecursor(p precursor) (ocr3_1types.ReportsPlusPrecursor, error) {
-	raw, err := marshalPrecursor(p)
+	channelState, raw, err := marshalPrecursor(p)
 	if err != nil {
 		return nil, err
 	}
-	return framePrecursor(raw)
+	return framePrecursor(channelState, raw)
 }
 
-func framePrecursor(raw []byte) (ocr3_1types.ReportsPlusPrecursor, error) {
-	return encodeFramedPayload(raw, precursorCodec, maxDecompressedPrecursorBytes, ocr3_1types.MaxMaxReportsPlusPrecursorBytes, "precursor")
+// framePrecursor writes the length of the c/defs record as a uvarint, the
+// record as the KV store holds it, then the framed rest of the precursor. The
+// record is already compressed, and compressing it again with the rest would
+// cost most of the frame's time and save nothing.
+func framePrecursor(channelState, raw []byte) (ocr3_1types.ReportsPlusPrecursor, error) {
+	prefix := binary.AppendUvarint(nil, uint64(len(channelState)))
+	head := len(prefix) + len(channelState)
+	if head >= ocr3_1types.MaxMaxReportsPlusPrecursorBytes {
+		return nil, fmt.Errorf("precursor channel state too large: %d bytes", head)
+	}
+	framed, err := encodeFramedPayload(raw, precursorCodec, maxDecompressedPrecursorBytes, ocr3_1types.MaxMaxReportsPlusPrecursorBytes-head, "precursor")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, head+len(framed))
+	out = append(out, prefix...)
+	out = append(out, channelState...)
+	return append(out, framed...), nil
 }
 
 // validAfterProtos builds the hot state record's validAfter messages in
@@ -79,26 +97,26 @@ func validAfterProtos(validAfter map[llotypes.ChannelID]uint64) []*protocol.LLOC
 	return out
 }
 
-// marshalPrecursor serializes the precursor deterministically as
+// marshalPrecursor returns the precursor's c/defs record as the KV store
+// holds it, and the rest of it serialized deterministically as
 // LLOPrecursorProto, before framing.
-func marshalPrecursor(p precursor) ([]byte, error) {
+func marshalPrecursor(p precursor) (channelState, raw []byte, err error) {
 	pb := &protocol.LLOPrecursorProto{
 		LifeCycleStage:                  string(p.LifeCycleStage),
 		ObservationTimestampNanoseconds: p.ObservationTimestampNanoseconds,
 		ChannelStateSeqNr:               p.ChannelStateSeqNr,
-		ChannelState:                    p.ChannelState,
 	}
 
-	var err error
-	if pb.ChannelState == nil && len(p.ChannelDefinitions) > 0 {
-		if pb.ChannelState, err = encodeChannelState(p.ChannelDefinitions); err != nil {
-			return nil, err
+	channelState = p.ChannelState
+	if channelState == nil && len(p.ChannelDefinitions) > 0 {
+		if channelState, err = encodeChannelStateRecord(p.ChannelDefinitions); err != nil {
+			return nil, nil, err
 		}
 	}
 
 	pb.ValidAfterChannelIDGaps, pb.ValidAfterDeltas = watermarkColumns(p.ValidAfterNanoseconds, p.ObservationTimestampNanoseconds)
 	if pb.StreamAggregateColumns, pb.StreamAggregates, err = encodeAggregates(p.StreamAggregates, p.ObservationTimestampNanoseconds); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if len(p.ReportableChannelIDs) > 0 {
@@ -107,18 +125,17 @@ func marshalPrecursor(p precursor) ([]byte, error) {
 			// A decoded precursor holds its definitions only encoded, and
 			// definitions checks them when Reports resolves them.
 			if _, ok := p.ChannelDefinitions[id]; !ok && p.ChannelDefinitions != nil {
-				return nil, fmt.Errorf("reportable channel %d has no definition", id)
+				return nil, nil, fmt.Errorf("reportable channel %d has no definition", id)
 			}
 			pb.ReportableChannelIDs = append(pb.ReportableChannelIDs, id)
 		}
 		slices.Sort(pb.ReportableChannelIDs)
 	}
 
-	b, err := deterministicMarshal.Marshal(pb)
-	if err != nil {
-		return nil, fmt.Errorf("marshal precursor: %w", err)
+	if raw, err = deterministicMarshal.Marshal(pb); err != nil {
+		return nil, nil, fmt.Errorf("marshal precursor: %w", err)
 	}
-	return b, nil
+	return channelState, raw, nil
 }
 
 // decodePrecursor decodes a precursor this oracle produced, or one fetched from
@@ -129,7 +146,13 @@ func marshalPrecursor(p precursor) ([]byte, error) {
 // to them: they are admission-only, and rejecting a committed definition would
 // fail Reports on every oracle.
 func decodePrecursor(b ocr3_1types.ReportsPlusPrecursor) (precursor, error) {
-	raw, err := decodeFramedPayload(b, maxDecompressedPrecursorBytes, "precursor")
+	n, k := binary.Uvarint(b)
+	if k <= 0 || n > uint64(len(b)-k) {
+		return precursor{}, errors.New("precursor channel state: truncated")
+	}
+	end := k + int(n) //nolint:gosec // G115 bounded by len(b)
+	channelState := b[k:end:end]
+	raw, err := decodeFramedPayload(b[end:], maxDecompressedPrecursorBytes, "precursor")
 	if err != nil {
 		return precursor{}, err
 	}
@@ -146,7 +169,9 @@ func decodePrecursor(b ocr3_1types.ReportsPlusPrecursor) (precursor, error) {
 		LifeCycleStage:                  llotypes.LifeCycleStage(pb.LifeCycleStage),
 		ObservationTimestampNanoseconds: pb.ObservationTimestampNanoseconds,
 		ChannelStateSeqNr:               pb.ChannelStateSeqNr,
-		ChannelState:                    pb.ChannelState,
+	}
+	if n > 0 {
+		p.ChannelState = channelState
 	}
 	if p.ValidAfterNanoseconds, err = decodeWatermarkColumns(pb.ValidAfterChannelIDGaps, pb.ValidAfterDeltas, pb.ObservationTimestampNanoseconds); err != nil {
 		return precursor{}, err
