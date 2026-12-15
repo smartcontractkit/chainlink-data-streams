@@ -102,13 +102,15 @@ func encodeColumnarBlobPayload(sv protocol.StreamValues, cycleStartSeqNr, observ
 		pb.Coefficients = append(pb.Coefficients, 0)
 		pb.EscapedIndexGaps = append(pb.EscapedIndexGaps, uint32(i-lastEscaped)) //nolint:gosec // G115 bounded by 3*MaxObservationStreamValuesLength
 		lastEscaped = i
-		mag := c.Bytes()
-		l := int32(len(mag)) //nolint:gosec // G115 bounded by CheckObservedDecimalParts
+		size := (c.BitLen() + 7) / 8
+		l := int32(size) //nolint:gosec // G115 bounded by CheckObservedDecimalParts
 		if c.Sign() < 0 {
 			l = -l
 		}
 		pb.EscapedLengths = append(pb.EscapedLengths, l)
-		pb.EscapedMagnitudes = append(pb.EscapedMagnitudes, mag...)
+		start := len(pb.EscapedMagnitudes)
+		pb.EscapedMagnitudes = append(pb.EscapedMagnitudes, make([]byte, size)...)
+		c.FillBytes(pb.EscapedMagnitudes[start:])
 		return nil
 	}
 	prev := llotypes.StreamID(0)
@@ -229,24 +231,23 @@ func decodeColumnarBlobPayload(raw []byte, budget int) (blobPayloadEntry, error)
 	}
 
 	decs := make([]decimal.Decimal, nDecimals)
-	for i, c := range coefs {
-		mag := uint64(c) //nolint:gosec // G115 two's complement, negated below
-		if c < 0 {
-			mag = -mag
-		}
-		if err := protocol.CheckObservedDecimalParts(int64(exps[i]), bits.Len64(mag)); err != nil {
-			return blobPayloadEntry{}, err
-		}
-		decs[i] = decimal.New(c, exps[i])
+	var escaped []bool
+	if len(pb.EscapedIndexGaps) > 0 {
+		escaped = make([]bool, nDecimals)
 	}
+	// NewFromBigInt copies the coefficient, so all escapes can share this scratch space.
+	var coefficient big.Int
 	idx, mags := 0, pb.EscapedMagnitudes
 	for i, gap := range pb.EscapedIndexGaps {
 		if i > 0 && gap == 0 {
 			return blobPayloadEntry{}, errors.New("columnar blob payload: escaped indexes not strictly ascending")
 		}
+		if uint64(gap) >= uint64(nDecimals-idx) {
+			return blobPayloadEntry{}, errors.New("columnar blob payload: escaped index out of range")
+		}
 		idx += int(gap)
 		// An escaped coefficient leaves a zero in the coefficients column.
-		if idx >= nDecimals || coefs[idx] != 0 {
+		if coefs[idx] != 0 {
 			return blobPayloadEntry{}, errors.New("columnar blob payload: escaped index out of range")
 		}
 		l := pb.EscapedLengths[i]
@@ -257,7 +258,7 @@ func decodeColumnarBlobPayload(raw []byte, budget int) (blobPayloadEntry, error)
 		if l <= 0 || l > maxColumnarMagnitudeBytes || int(l) > len(mags) {
 			return blobPayloadEntry{}, fmt.Errorf("%w: escaped magnitude of %d bytes", protocol.ErrDecimalCoefficientOutOfRange, pb.EscapedLengths[i])
 		}
-		c := new(big.Int).SetBytes(mags[:l])
+		c := coefficient.SetBytes(mags[:l])
 		mags = mags[l:]
 		if neg {
 			c.Neg(c)
@@ -266,9 +267,24 @@ func decodeColumnarBlobPayload(raw []byte, budget int) (blobPayloadEntry, error)
 			return blobPayloadEntry{}, err
 		}
 		decs[idx] = decimal.NewFromBigInt(c, exps[idx])
+		escaped[idx] = true
 	}
 	if len(mags) != 0 {
 		return blobPayloadEntry{}, fmt.Errorf("columnar blob payload: %d trailing escaped bytes", len(mags))
+	}
+
+	for i, c := range coefs {
+		if escaped != nil && escaped[i] {
+			continue
+		}
+		mag := uint64(c) //nolint:gosec // G115 two's complement, negated below
+		if c < 0 {
+			mag = -mag
+		}
+		if err := protocol.CheckObservedDecimalParts(int64(exps[i]), bits.Len64(mag)); err != nil {
+			return blobPayloadEntry{}, err
+		}
+		decs[i] = decimal.New(c, exps[i])
 	}
 
 	// One backing array per type instead of an allocation per value.
