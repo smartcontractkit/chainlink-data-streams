@@ -585,7 +585,7 @@ func (f *freshColumns) median(sid llotypes.StreamID, minContributions int) (v pr
 // median cannot use their coefficients alone. If every contribution is a
 // decimal or a quote, the generic aggregator takes the median of their
 // decimals in contribution order, using a quote's benchmark. This function
-// passes those decimals to protocol.MedianOfDecimals directly. A faulty
+// passes those decimals to protocol.MedianOfDecimalsV31 directly. A faulty
 // oracle that sends such a value on every stream then costs each stream only
 // a sort, not a boxed value per contribution and a tally by type. ok is false
 // if a contribution has another type. The most common type then decides the
@@ -606,7 +606,7 @@ func (f *freshColumns) medianOfDecimals(u int, minContributions int) (protocol.S
 		ds = append(ds, d)
 	}
 	f.decimals = ds
-	v, err := protocol.MedianOfDecimals(ds, minContributions)
+	v, err := protocol.MedianOfDecimalsV31(ds, minContributions)
 	return v, err == nil
 }
 

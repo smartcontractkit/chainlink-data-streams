@@ -91,13 +91,57 @@ func BenchmarkQuoteAggregatorScale(b *testing.B) {
 				}
 				v = append(v, &Quote{Benchmark: decimal.New(x*mult, e), Bid: decimal.New((x-1)*mult, e), Ask: decimal.New((x+1)*mult, e)})
 			}
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, err := QuoteAggregator(v, 21); err != nil {
-					b.Fatal(err)
-				}
+			for _, agg := range []struct {
+				name string
+				f    AggregatorFunc
+			}{{"v30", QuoteAggregator}, {"v31", QuoteAggregatorV31}} {
+				b.Run(agg.name, func(b *testing.B) {
+					b.ReportAllocs()
+					for b.Loop() {
+						if _, err := agg.f(v, 21); err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
 			}
 		})
+	}
+}
+
+// BenchmarkMedianOfDecimalsScale compares the v30 and v31 tie orders on 31
+// contributions at one scale, at two adjacent scales, and at the exponent
+// bounds, where a comparison rescales by ten to the 2,000.
+func BenchmarkMedianOfDecimalsScale(b *testing.B) {
+	for _, name := range []string{"uniform", "mixed", "wide"} {
+		ds := make([]decimal.Decimal, 31)
+		for i := range ds {
+			x := int64(1000000000 + (i*13)%31)
+			switch {
+			case name == "mixed" && i%2 == 0:
+				ds[i] = decimal.New(x*10, -9)
+			case name == "wide" && i%3 == 0:
+				ds[i] = decimal.New(x, MaxDecimalExponent)
+			case name == "wide" && i%3 == 1:
+				ds[i] = decimal.New(x, -MaxDecimalExponent)
+			default:
+				ds[i] = decimal.New(x, -8)
+			}
+		}
+		for _, median := range []struct {
+			name string
+			f    func([]decimal.Decimal, int) (StreamValue, error)
+		}{{"v30", MedianOfDecimals}, {"v31", MedianOfDecimalsV31}} {
+			b.Run(name+"/"+median.name, func(b *testing.B) {
+				buf := make([]decimal.Decimal, len(ds))
+				b.ReportAllocs()
+				for b.Loop() {
+					copy(buf, ds)
+					if _, err := median.f(buf, 21); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
 	}
 }
 

@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"cmp"
 	"fmt"
 	"math/big"
 	"slices"
@@ -31,25 +32,36 @@ func GetAggregatorFunc(a llotypes.Aggregator) AggregatorFunc {
 }
 
 // GetAggregatorFuncV31 returns the v31 aggregator for a. It differs from
-// GetAggregatorFunc only in the median, see MedianAggregatorV31.
+// GetAggregatorFunc in the median and the quote, see MedianAggregatorV31 and
+// QuoteAggregatorV31.
 func GetAggregatorFuncV31(a llotypes.Aggregator) AggregatorFunc {
-	if a == llotypes.AggregatorMedian {
+	switch a {
+	case llotypes.AggregatorMedian:
 		return MedianAggregatorV31
+	case llotypes.AggregatorQuote:
+		return QuoteAggregatorV31
+	default:
+		return GetAggregatorFunc(a)
 	}
-	return GetAggregatorFunc(a)
 }
 
-// MedianAggregator is the v30 median.
+// MedianAggregator is the v30 median. Among decimals that compare equal but
+// differ in scale, such as 1.0 and 1.00, it picks whichever sort.Slice leaves
+// at the median rank.
 func MedianAggregator(values []StreamValue, minContributions int) (StreamValue, error) {
 	return medianAggregator(values, minContributions, true)
 }
 
-// MedianAggregatorV31 is the v31 median
+// MedianAggregatorV31 is the v31 median. It does not count timestamped
+// contributions it skips, and it orders decimals that compare equal by
+// exponent, so the pick does not depend on the sort algorithm.
 func MedianAggregatorV31(values []StreamValue, minContributions int) (StreamValue, error) {
 	return medianAggregator(values, minContributions, false)
 }
 
-func medianAggregator(values []StreamValue, minContributions int, countSkippedTimestamps bool) (StreamValue, error) {
+// medianAggregator computes the v30 median when v30 is set and the v31 median
+// otherwise.
+func medianAggregator(values []StreamValue, minContributions int, v30 bool) (StreamValue, error) {
 	typ, typValues := mostCommonType(values)
 
 	switch typ {
@@ -67,7 +79,7 @@ func medianAggregator(values []StreamValue, minContributions int, countSkippedTi
 				// NOTE: This could get into an infinite loop if a malicious node sends
 				// a TimestampedStreamValue with nested TimestampedStreamValues inside
 				// it, so you definitely want to discard those.
-				if countSkippedTimestamps {
+				if v30 {
 					timestamps = append(timestamps, 0)
 				}
 				continue
@@ -76,7 +88,7 @@ func medianAggregator(values []StreamValue, minContributions int, countSkippedTi
 			timestamps = append(timestamps, v.ObservedAtNanoseconds)
 		}
 
-		medianValue, err := medianAggregator(svalues, minContributions, countSkippedTimestamps)
+		medianValue, err := medianAggregator(svalues, minContributions, v30)
 		if err != nil {
 			return nil, err
 		}
@@ -98,7 +110,7 @@ func medianAggregator(values []StreamValue, minContributions int, countSkippedTi
 				continue
 			}
 		}
-		return MedianOfDecimals(observations, minContributions)
+		return medianOfDecimals(observations, minContributions, v30)
 	default:
 		return nil, fmt.Errorf("cannot take median of unsupported StreamValue type %v", typ)
 	}
@@ -231,12 +243,24 @@ func canonicalDecimal(d decimal.Decimal) decimal.Decimal {
 	return decimal.NewFromBigInt(coef, exp)
 }
 
-// MedianOfDecimals is the median aggregator for contributions that are all
-// decimals or quotes. It takes the decimals the median compares, in
-// contribution order, with a quote's benchmark in place of the quote. Callers
-// that already hold the decimals use it to avoid boxing them. It sorts
-// observations in place.
+// MedianOfDecimals is the v30 median for contributions that are all decimals
+// or quotes. It takes the decimals the median compares, in contribution
+// order, with a quote's benchmark in place of the quote. Callers that already
+// hold the decimals use it to avoid boxing them. It sorts observations in
+// place.
 func MedianOfDecimals(observations []decimal.Decimal, minContributions int) (StreamValue, error) {
+	return medianOfDecimals(observations, minContributions, true)
+}
+
+// MedianOfDecimalsV31 is MedianOfDecimals for the v31 median, which orders
+// decimals that compare equal by exponent.
+func MedianOfDecimalsV31(observations []decimal.Decimal, minContributions int) (StreamValue, error) {
+	return medianOfDecimals(observations, minContributions, false)
+}
+
+// medianOfDecimals computes the v30 median when v30 is set and the v31 median
+// otherwise.
+func medianOfDecimals(observations []decimal.Decimal, minContributions int, v30 bool) (StreamValue, error) {
 	if len(observations) == 0 && minContributions <= 0 {
 		return nil, fmt.Errorf("cannot take median of empty observations")
 	}
@@ -245,14 +269,17 @@ func MedianOfDecimals(observations []decimal.Decimal, minContributions int) (Str
 		// inside the honest value range, so refuse to produce one.
 		return nil, fmt.Errorf("not enough contributions to calculate median: got %d, need %d", len(observations), minContributions)
 	}
-	if sameExponent(observations) {
-		// With one exponent, equal values are identical, so the order of
-		// ties can't change the pick. With mixed exponents, 1.0 and 1.00
-		// tie and the pick depends on the order sort.Slice leaves ties in.
-		// Every node must share that order. slices.SortFunc orders ties the
-		// same way today, but nothing promises that.
+	switch {
+	case sameExponent(observations):
+		// With one exponent, decoded values that compare equal have the
+		// same bytes, so tie order can't change the pick, and v31's order is
+		// Cmp's.
 		slices.SortFunc(observations, func(a, b decimal.Decimal) int { return a.Cmp(b) })
-	} else {
+	case !v30:
+		sortByDecimalV31(observations, func(d decimal.Decimal) decimal.Decimal { return d })
+	default:
+		// With mixed exponents 1.0 and 1.00 tie, and the v30 pick rests on
+		// the tie order of sort.Slice, which every node must share.
 		sortByDecimal(observations, func(d decimal.Decimal) decimal.Decimal { return d })
 	}
 	// We use a "rank-k" median here, instead one could average in case of
@@ -262,7 +289,23 @@ func MedianOfDecimals(observations []decimal.Decimal, minContributions int) (Str
 	return ToDecimal(observations[len(observations)/2]), nil
 }
 
+// cmpDecimalByExponent compares a and b by value, then by exponent. Decimals
+// that tie under it have the same bytes, so any sort algorithm picks the same
+// median. That holds for a negative zero too, which the gob decoding keeps.
+// Zeros order by exponent, then a negative zero before an unsigned one,
+// because rescaling drops the sign of zero and big.Int.Cmp orders -0 below 0.
+// Test_cmpDecimalByExponent_NegativeZero pins that order.
+func cmpDecimalByExponent(a, b decimal.Decimal) int {
+	if c := a.Cmp(b); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.Exponent(), b.Exponent())
+}
+
 func sameExponent(ds []decimal.Decimal) bool {
+	if len(ds) < 2 {
+		return true
+	}
 	for _, d := range ds[1:] {
 		if d.Exponent() != ds[0].Exponent() {
 			return false
@@ -274,7 +317,7 @@ func sameExponent(ds []decimal.Decimal) bool {
 // The returned bucket may alias values. Callers must treat it as read-only.
 func mostCommonType(values []StreamValue) (LLOStreamValue_Type, []StreamValue) {
 	// Contributions nearly always share one type. The result is then that
-	// type and the non-nil values in order, which needs no bucket map.
+	// type and the values that are not nil in order, which needs no bucket map.
 	if typ, n, ok := soleType(values); ok {
 		if n == len(values) {
 			return typ, values
@@ -308,8 +351,8 @@ func mostCommonType(values []StreamValue) (LLOStreamValue_Type, []StreamValue) {
 	return mostCommonType, largestBucket
 }
 
-// soleType reports the type of the non-nil values and how many there are, if
-// there is at least one and they all share it.
+// soleType reports the type of the values that are not nil and how many there
+// are, if there is at least one and they all share it.
 func soleType(values []StreamValue) (typ LLOStreamValue_Type, n int, ok bool) {
 	for _, value := range values {
 		if value == nil {
@@ -325,7 +368,23 @@ func soleType(values []StreamValue) (typ LLOStreamValue_Type, n int, ok bool) {
 	return typ, n, n > 0
 }
 
+// QuoteAggregator is the v30 quote. Each field takes the decimal that
+// sort.Slice leaves at the median rank, so among values that compare equal
+// but differ in scale the pick depends on the sort before it.
 func QuoteAggregator(values []StreamValue, minContributions int) (StreamValue, error) {
+	return quoteAggregator(values, minContributions, true)
+}
+
+// QuoteAggregatorV31 is the v31 quote. It orders decimals that compare equal by
+// exponent, so the pick for each field depends on neither the sort algorithm
+// nor the sort before it.
+func QuoteAggregatorV31(values []StreamValue, minContributions int) (StreamValue, error) {
+	return quoteAggregator(values, minContributions, false)
+}
+
+// quoteAggregator computes the v30 quote when v30 is set and the v31 quote
+// otherwise.
+func quoteAggregator(values []StreamValue, minContributions int, v30 bool) (StreamValue, error) {
 	var observations []*Quote
 	for _, value := range values {
 		if v, ok := value.(*Quote); !ok {
@@ -336,7 +395,7 @@ func QuoteAggregator(values []StreamValue, minContributions int) (StreamValue, e
 		}
 		// Exclude Quotes that violate bid<=mid<=ask
 	}
-	if len(observations) < minContributions {
+	if len(observations) == 0 || len(observations) < minContributions {
 		// Below the contribution floor the rank medians below are not
 		// guaranteed to sit inside the honest value range.
 		return nil, fmt.Errorf("not enough valid contributions to aggregate quote: got %d, need %d", len(observations), minContributions)
@@ -345,6 +404,12 @@ func QuoteAggregator(values []StreamValue, minContributions int) (StreamValue, e
 	// This is guaranteed not to return values that violate bid<=mid<=ask due
 	// to the filter of observations above.
 	q := Quote{}
+	if !v30 {
+		q.Benchmark = rankMedian(observations, func(q *Quote) decimal.Decimal { return q.Benchmark })
+		q.Bid = rankMedian(observations, func(q *Quote) decimal.Decimal { return q.Bid })
+		q.Ask = rankMedian(observations, func(q *Quote) decimal.Decimal { return q.Ask })
+		return &q, nil
+	}
 	sortByDecimal(observations, func(q *Quote) decimal.Decimal { return q.Benchmark })
 	q.Benchmark = observations[len(observations)/2].Benchmark
 	sortByDecimal(observations, func(q *Quote) decimal.Decimal { return q.Bid })
@@ -410,15 +475,73 @@ func isNegativeZero(c *big.Int) bool {
 	return c.Sign() == 0 && c.Cmp(&zero) != 0
 }
 
-// scaledSort sorts xs by the rescaled coefficients in c, moving both.
+// sortByDecimalV31 sorts xs ascending by key under cmpDecimalByExponent.
+// Values that tie under it have the same bytes, so the sort algorithm cannot
+// change a rank median. Like sortByDecimal it rescales each value only once,
+// to the smallest exponent, and then compares coefficients and exponents.
+func sortByDecimalV31[T any](xs []T, key func(T) decimal.Decimal) {
+	if len(xs) < 2 {
+		return
+	}
+	byExponent := func(a, b T) int { return cmpDecimalByExponent(key(a), key(b)) }
+	first := key(xs[0]).Exponent()
+	minExp := first
+	uniform := true
+	for _, x := range xs[1:] {
+		e := key(x).Exponent()
+		minExp = min(minExp, e)
+		uniform = uniform && e == first
+	}
+	if uniform {
+		// With one exponent cmpDecimalByExponent is Cmp.
+		slices.SortFunc(xs, func(a, b T) int { return key(a).Cmp(key(b)) })
+		return
+	}
+	s := scaledSort[T]{xs: xs, c: make([]*big.Int, len(xs)), e: make([]int32, len(xs))}
+	for i, x := range xs {
+		d := key(x)
+		c := d.Coefficient() // a copy
+		if gap := int64(d.Exponent()) - int64(minExp); gap > 2*MaxDecimalExponent || isNegativeZero(c) {
+			// The same fallbacks as sortByDecimal. A rescaled negative zero
+			// loses its sign, which cmpDecimalByExponent orders by.
+			slices.SortFunc(xs, byExponent)
+			return
+		} else if gap > 0 {
+			c.Mul(c, powerOfTen(gap))
+		}
+		s.c[i] = c
+		s.e[i] = d.Exponent()
+	}
+	sort.Sort(s)
+}
+
+// scaledSort sorts xs by the rescaled coefficients in c, moving both. If e
+// holds the exponents, it breaks ties by exponent, as cmpDecimalByExponent
+// does.
 type scaledSort[T any] struct {
 	xs []T
 	c  []*big.Int
+	e  []int32
 }
 
-func (s scaledSort[T]) Len() int           { return len(s.xs) }
-func (s scaledSort[T]) Less(i, j int) bool { return s.c[i].Cmp(s.c[j]) < 0 }
+func (s scaledSort[T]) Len() int { return len(s.xs) }
+func (s scaledSort[T]) Less(i, j int) bool {
+	if c := s.c[i].Cmp(s.c[j]); c != 0 || s.e == nil {
+		return c < 0
+	}
+	return s.e[i] < s.e[j]
+}
 func (s scaledSort[T]) Swap(i, j int) {
 	s.xs[i], s.xs[j] = s.xs[j], s.xs[i]
 	s.c[i], s.c[j] = s.c[j], s.c[i]
+	if s.e != nil {
+		s.e[i], s.e[j] = s.e[j], s.e[i]
+	}
+}
+
+// rankMedian returns the "rank-k" median of field over quotes, ordered by
+// cmpDecimalByExponent. It sorts quotes in place.
+func rankMedian(quotes []*Quote, field func(*Quote) decimal.Decimal) decimal.Decimal {
+	sortByDecimalV31(quotes, field)
+	return field(quotes[len(quotes)/2])
 }
