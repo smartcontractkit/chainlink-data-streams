@@ -57,6 +57,13 @@ func FuzzSortByDecimalMatchesCmp(f *testing.F) {
 		got := slices.Clone(ds)
 		sortByDecimal(got, func(d decimal.Decimal) decimal.Decimal { return d })
 		requireExactDecimals(t, want, got)
+
+		if len(ds) == 0 {
+			return
+		}
+		m, err := MedianOfDecimals(slices.Clone(ds), 1)
+		require.NoError(t, err)
+		requireExactDecimals(t, want[len(want)/2:len(want)/2+1], []decimal.Decimal{m.(*Decimal).Decimal()})
 	})
 }
 

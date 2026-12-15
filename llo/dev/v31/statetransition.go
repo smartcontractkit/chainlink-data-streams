@@ -692,6 +692,9 @@ func (p *Plugin) aggregate(
 		nextCarry[sid][agg] = tsv
 	}
 
+	// Failed pairs without a carry have no entry in out. Avoid retrying
+	// them for every channel sharing the stream.
+	var failed map[llotypes.Stream]bool
 	for _, cd := range defs {
 		if cd.Tombstone || cd.ReportFormat == llotypes.ReportFormatHistoryBackfill {
 			// Not aggregated, so nothing is carried forward on their behalf. A
@@ -707,7 +710,7 @@ func (p *Plugin) aggregate(
 				// are recomputed each round by ProcessCalculatedStreams.
 				continue
 			}
-			if _, exists := out[sid][agg]; exists {
+			if _, exists := out[sid][agg]; exists || failed[strm] {
 				continue
 			}
 			m, exists := out[sid]
@@ -747,23 +750,16 @@ func (p *Plugin) aggregate(
 					result, aerr = aggF(fresh.values(sid), p.minContributions())
 				}
 			}
-			if aerr != nil {
-				// Aggregation failed: republish and keep the carried-forward
-				// value (if any) so a transient failure does not discard it.
-				// Without a carry the pair is simply absent from the precursor.
+			if aerr != nil || result == nil {
+				// Republish the carry without adding a history sample.
 				if prevTSV != nil {
 					m[agg] = prevTSV
 					keep(sid, agg, prevTSV)
-				}
-				continue
-			}
-			if result == nil {
-				// An aggregator may agree on no value at all, e.g. mode with an
-				// empty bucket. Leave the pair absent rather than writing a nil
-				// into the precursor, and keep any carried value.
-				if prevTSV != nil {
-					m[agg] = prevTSV
-					keep(sid, agg, prevTSV)
+				} else {
+					if failed == nil {
+						failed = make(map[llotypes.Stream]bool)
+					}
+					failed[strm] = true
 				}
 				continue
 			}
