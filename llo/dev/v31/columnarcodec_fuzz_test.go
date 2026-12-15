@@ -84,3 +84,15 @@ func withoutNegativeZero(sv protocol.StreamValues) protocol.StreamValues {
 	}
 	return out
 }
+
+func BenchmarkColumnarDecode(b *testing.B) {
+	raw, err := encodeColumnarBlobPayload(columnarSample(b), 3, 4)
+	require.NoError(b, err)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(raw)))
+	for b.Loop() {
+		if _, err := decodeColumnarBlobPayload(raw, maxDecompressedBlobPayloadBytes); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
