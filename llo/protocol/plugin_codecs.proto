@@ -225,6 +225,40 @@ message LLOBlobPayloadProto {
     uint64 observedTimestampNanoseconds = 3;
 }
 
+// LLOColumnarBlobPayloadProto carries the same values as LLOBlobPayloadProto
+// in columns: one packed field per property instead of one message per stream.
+// It decodes into a few slices instead of a map entry, a nested message and a
+// big integer per value, and its columns compress well. Streams are in
+// ascending ID order. Each stream adds one kind and one or more decimals: a
+// decimal one, a quote three (bid, benchmark, ask), a timestamped decimal one
+// plus a timestamp.
+//
+// Blobs are never digested, so this message needs no single encoding.
+message LLOColumnarBlobPayloadProto {
+    uint64 cycleStartSeqNr = 1;
+    uint64 observedTimestampNanoseconds = 2;
+    // The first stream ID, then the gap to each next one.
+    repeated uint32 streamIDGaps = 3;
+    // One value kind per stream, see llo/dev/v31 columnarKindDecimal.
+    bytes kinds = 4;
+    // One exponent per decimal.
+    repeated sint32 exponents = 5;
+    // One coefficient per decimal. Zero for a coefficient outside an int64,
+    // which the escaped fields carry instead.
+    repeated sint64 coefficients = 6;
+    // Decimal index of each escaped coefficient: the first index, then the gap
+    // to each next one.
+    repeated uint32 escapedIndexGaps = 7;
+    // Byte length of each escaped magnitude, negated for a negative
+    // coefficient.
+    repeated sint32 escapedLengths = 8;
+    // The escaped magnitudes, big endian, one after another.
+    bytes escapedMagnitudes = 9;
+    // One per timestamped stream, the wrapped difference to
+    // observedTimestampNanoseconds.
+    repeated sint64 timestampDeltas = 10;
+}
+
 // LLOPrecursorProto is the v31 ReportsPlusPrecursor: everything Reports needs,
 // since Reports gets no KeyValueStateReader. It mirrors LLOOutcomeProtoV1 (which
 // belongs to the v30 outcome and must not be changed for v31's benefit) and adds

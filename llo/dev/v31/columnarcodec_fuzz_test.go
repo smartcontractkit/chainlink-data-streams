@@ -2,7 +2,6 @@ package llo
 
 import (
 	"maps"
-	"runtime"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -34,7 +33,7 @@ func FuzzColumnarMatchesProto(f *testing.F) {
 		pb, pbErr := marshalStreamValues(sv, cycle, observedAt)
 		var colEntry, pbEntry blobPayloadEntry
 		if colErr == nil && col != nil {
-			colEntry, colErr = decodeColumnarBlobPayload(col[1:], maxDecompressedBlobPayloadBytes)
+			colEntry, colErr = decodeColumnarBlobPayload(col, maxDecompressedBlobPayloadBytes)
 		}
 		if pbErr == nil && pb != nil {
 			pbEntry, pbErr = decodeProtoBlobPayload(pb, maxDecompressedBlobPayloadBytes)
@@ -84,42 +83,4 @@ func withoutNegativeZero(sv protocol.StreamValues) protocol.StreamValues {
 		}
 	}
 	return out
-}
-
-// Whatever bytes a peer sends, the columnar decoder must not panic, must
-// allocate in proportion to the input, and must accept only the bytes the
-// encoder writes for what it decodes, so each set of values has one encoding.
-func FuzzColumnarDecodeCanonical(f *testing.F) {
-	for _, sv := range []protocol.StreamValues{
-		columnarSample(f),
-		{1: protocol.ToDecimal(decimal.New(1, 0))},
-	} {
-		b, err := encodeColumnarBlobPayload(sv, 3, 4)
-		require.NoError(f, err)
-		f.Add(b[1:])
-
-	}
-	f.Fuzz(func(t *testing.T, body []byte) {
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		entry, err := decodeColumnarBlobPayload(body, maxDecompressedBlobPayloadBytes)
-		runtime.ReadMemStats(&after)
-		// A stream costs at least three bytes and a decimal two, so this is
-		// about a hundred bytes per decoded value.
-		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 64*uint64(len(body))+16<<10 {
-			t.Fatalf("decoding %d bytes allocated %d", len(body), allocated)
-		}
-		if err != nil {
-			return
-		}
-
-		var again []byte
-		if len(entry.values) == 0 {
-			// The encoder writes no blob at all for no values.
-			return
-		}
-		again, err = encodeColumnarBlobPayload(entry.values, entry.cycleStartSeqNr, entry.observedTimestampNanos)
-		require.NoError(t, err)
-		require.Equal(t, body, again[1:], "accepted bytes the encoder does not write")
-	})
 }

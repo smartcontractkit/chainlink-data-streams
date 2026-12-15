@@ -1,18 +1,20 @@
 package llo
 
 import (
-	"context"
-	"encoding/binary"
 	"fmt"
 	"math"
 	"math/big"
 	"math/rand"
+	"runtime"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
@@ -56,11 +58,11 @@ func columnarSample(t testing.TB) protocol.StreamValues {
 // does.
 func decodeEitherCodec(payload []byte, budget int) (blobPayloadEntry, error) {
 	if len(payload) > 0 && payload[0] == payloadCodecColumnar {
-		layout, err := decompressColumnarBlobPayload(payload[1:], budget)
+		raw, err := decompressColumnarBlobPayload(payload[1:], budget)
 		if err != nil {
 			return blobPayloadEntry{}, err
 		}
-		return decodeColumnarBlobPayload(layout, budget)
+		return decodeColumnarBlobPayload(raw, budget)
 	}
 	return decodeProtoBlobPayload(payload, budget)
 }
@@ -74,32 +76,34 @@ func compressedColumnarBlob(sv protocol.StreamValues, cycleStartSeqNr, observedT
 	return compressColumnarBlobPayload(b)
 }
 
-// columnarLayout decompresses a columnar blob for decodeColumnarBlobPayload.
-func columnarLayout(t testing.TB, payload []byte) []byte {
+// columnarRaw decompresses a columnar blob for decodeColumnarBlobPayload.
+func columnarRaw(t testing.TB, payload []byte) []byte {
 	t.Helper()
 	require.NotEmpty(t, payload)
 	require.Equal(t, payloadCodecColumnar, payload[0])
-	layout, err := decompressColumnarBlobPayload(payload[1:], maxDecompressedBlobPayloadBytes)
+	raw, err := decompressColumnarBlobPayload(payload[1:], maxColumnarBlobPayloadBytes)
 	require.NoError(t, err)
-	return layout
+	return raw
 }
 
 func Test_compressColumnarBlobPayload(t *testing.T) {
-	layout, err := encodeColumnarBlobPayload(benchPriceValues(5000, 8, 1), 3, 4)
+	raw, err := encodeColumnarBlobPayload(benchPriceValues(5000, 8, 1), 3, 4)
 	require.NoError(t, err)
-	blob, err := compressColumnarBlobPayload(layout)
+	blob, err := compressColumnarBlobPayload(raw)
 	require.NoError(t, err)
 	require.Equal(t, payloadCodecColumnar, blob[0])
-	assert.Less(t, len(blob), len(layout))
+	assert.Less(t, len(blob), len(raw))
 
 	got, err := decompressColumnarBlobPayload(blob[1:], maxDecompressedBlobPayloadBytes)
 	require.NoError(t, err)
-	require.Equal(t, layout[1:], got)
+	require.Equal(t, raw, got)
 
-	_, err = decompressColumnarBlobPayload(blob[1:], len(layout)-2)
+	_, err = decompressColumnarBlobPayload(blob[1:], len(raw)-1)
 	require.ErrorContains(t, err, "too large")
-	// A blob never carries the layout uncompressed.
-	_, err = decompressColumnarBlobPayload(layout[1:], maxDecompressedBlobPayloadBytes)
+	// A blob never carries the payload uncompressed.
+	_, err = decompressColumnarBlobPayload(raw, maxDecompressedBlobPayloadBytes)
+	require.Error(t, err)
+	_, err = compressColumnarBlobPayload(nil)
 	require.Error(t, err)
 }
 
@@ -152,7 +156,7 @@ func Test_ColumnarBlobPayload_MatchesProto(t *testing.T) {
 
 	assert.Equal(t, want.cycleStartSeqNr, got.cycleStartSeqNr)
 	assert.Equal(t, want.observedTimestampNanos, got.observedTimestampNanos)
-	assert.Equal(t, len(columnarLayout(t, colPayload)), got.size, "charged the decompressed size")
+	assert.Equal(t, len(columnarRaw(t, colPayload)), got.size, "charged the decompressed size")
 	delete(sv, 600)
 	requireSameStreamValues(t, sv, want.values)
 	requireSameStreamValues(t, sv, got.values)
@@ -187,6 +191,7 @@ func Test_ColumnarBlobPayload_EncodeErrors(t *testing.T) {
 		"unsupported type":      {1: unsupportedStreamValue{}},
 		"exponent":              {1: protocol.ToDecimal(decimal.New(1, protocol.MaxDecimalExponent+1))},
 		"coefficient":           {1: protocol.ToDecimal(decimal.NewFromBigInt(tooBig, 0))},
+		"too many streams":      manyStreams(protocol.MaxObservationStreamValuesLength + 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := encodeColumnarBlobPayload(sv, 1, 0)
@@ -215,7 +220,7 @@ func Test_ColumnarBlobPayload_DecimalBounds(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			got, err := decodeColumnarBlobPayload(b[1:], maxDecompressedBlobPayloadBytes)
+			got, err := decodeColumnarBlobPayload(b, maxDecompressedBlobPayloadBytes)
 			require.NoError(t, err)
 			require.Equal(t, d.String(), got.values[1].(*protocol.Decimal).Decimal().String())
 		})
@@ -225,123 +230,214 @@ func Test_ColumnarBlobPayload_DecimalBounds(t *testing.T) {
 // unsupportedStreamValue is a stream value type neither blob codec knows.
 type unsupportedStreamValue struct{ protocol.StreamValue }
 
-// columnarBody builds a payload body field by field, for the error cases the
-// encoder will not produce.
-type columnarBody []byte
-
-func (b columnarBody) u(v uint64) columnarBody      { return binary.AppendUvarint(b, v) }
-func (b columnarBody) s(v int64) columnarBody       { return binary.AppendVarint(b, v) }
-func (b columnarBody) kinds(k ...byte) columnarBody { return appendKindRuns(b, k) }
-func (b columnarBody) raw(v ...byte) columnarBody {
-	return append(b, v...)
+// manyStreams has n streams of the same small decimal.
+func manyStreams(n int) protocol.StreamValues {
+	sv := make(protocol.StreamValues, n)
+	for i := range n {
+		sv[llotypes.StreamID(i+1)] = protocol.ToDecimal(decimal.New(1, 0)) //nolint:gosec // G115 bounded
+	}
+	return sv
 }
 
-// columnarHeader writes version 1, cycle 1, observedAt 0 and n.
-func columnarHeader(n uint64) columnarBody { return columnarBody(nil).u(1).u(1).u(0).u(n) }
+// marshalColumnar marshals a hand built payload, for the error cases the
+// encoder will not produce.
+func marshalColumnar(t testing.TB, pb *protocol.LLOColumnarBlobPayloadProto) []byte {
+	t.Helper()
+	raw, err := proto.Marshal(pb)
+	require.NoError(t, err)
+	return raw
+}
 
 func Test_decodeColumnarBlobPayload_Errors(t *testing.T) {
-	expHdr := func(exp int64, escaped bool) uint64 {
-		h := zigzag64(exp) << 1
-		if escaped {
-			h |= 1
+	// Streams 1 and 3: 1.23 and a coefficient one past int64, escaped.
+	valid := func() *protocol.LLOColumnarBlobPayloadProto {
+		return &protocol.LLOColumnarBlobPayloadProto{
+			CycleStartSeqNr:   1,
+			StreamIDGaps:      []uint32{1, 2},
+			Kinds:             []byte{columnarKindDecimal, columnarKindDecimal},
+			Exponents:         []int32{-2, 0},
+			Coefficients:      []int64{123, 0},
+			EscapedIndexGaps:  []uint32{1},
+			EscapedLengths:    []int32{8},
+			EscapedMagnitudes: []byte{0x80, 0, 0, 0, 0, 0, 0, 0},
 		}
-		return h
 	}
-	valid := columnarHeader(1).u(5).kinds(columnarKindDecimal).u(expHdr(-2, false)).s(123)
-	got, err := decodeColumnarBlobPayload(valid, maxDecompressedBlobPayloadBytes)
+	got, err := decodeColumnarBlobPayload(marshalColumnar(t, valid()), maxDecompressedBlobPayloadBytes)
 	require.NoError(t, err, "the base case decodes")
-	require.Equal(t, decimal.New(123, -2).String(), got.values[5].(*protocol.Decimal).Decimal().String())
+	require.Equal(t, "1.23", got.values[1].(*protocol.Decimal).Decimal().String())
+	require.Equal(t, "9223372036854775808", got.values[3].(*protocol.Decimal).Decimal().String())
 
-	cases := map[string]struct {
-		body   columnarBody
-		budget int
+	type pb = protocol.LLOColumnarBlobPayloadProto
+	for name, tc := range map[string]struct {
+		mutate func(*pb)
 		errMsg string
 	}{
-		"empty":            {columnarBody{}, 0, "truncated"},
-		"version":          {columnarBody(nil).u(2).u(1).u(0).u(0), 0, "unsupported version 2"},
-		"zero cycle":       {columnarBody(nil).u(1).u(0).u(0).u(0), 0, "no cycle start seqNr"},
-		"too many streams": {columnarHeader(protocol.MaxObservationStreamValuesLength + 1), 0, "too many stream values"},
-		"n past the bytes": {columnarHeader(3).u(1).raw(0), 0, "truncated"},
-		"repeated id":      {columnarHeader(2).u(5).u(0).kinds(0, 0).u(0).u(0).s(1).s(1), 0, "not strictly ascending"},
-		"id past uint32":   {columnarHeader(1).u(math.MaxUint32 + 1).kinds(0).u(0).s(1), 0, "stream ID out of range"},
-		"id sum overflows": {columnarHeader(2).u(math.MaxUint32).u(1).kinds(0, 0).u(0).u(0).s(1).s(1), 0, "stream ID out of range"},
-		"unknown kind":     {columnarHeader(1).u(5).kinds(3).u(0).s(1), 0, "unknown value kind 3"},
-		"exponent":         {columnarHeader(1).u(5).kinds(0).u(expHdr(protocol.MaxDecimalExponent+1, false)).s(1), 0, "decimal exponent out of range"},
-		"negative exponent": {
-			columnarHeader(1).u(5).kinds(0).u(expHdr(-protocol.MaxDecimalExponent-1, false)).s(1), 0, "decimal exponent out of range",
-		},
-		"escaped length zero": {columnarHeader(1).u(5).kinds(0).u(expHdr(0, true)).s(0), 0, "decimal coefficient out of range"},
-		"escaped too long": {
-			columnarHeader(1).u(5).kinds(0).u(expHdr(0, true)).s(maxColumnarMagnitudeBytes + 1).raw(make([]byte, maxColumnarMagnitudeBytes+1)...), 0, "decimal coefficient out of range",
-		},
-		"escaped truncated": {columnarHeader(1).u(5).kinds(0).u(expHdr(0, true)).s(8).raw(1, 2, 3), 0, "truncated"},
-		// The encoder escapes only coefficients outside an int64, without
-		// leading zero bytes.
-		"escaped int64":        {columnarHeader(1).u(5).kinds(0).u(expHdr(0, true)).s(1).raw(5), 0, "not in its shortest form"},
-		"escaped min int64":    {columnarHeader(1).u(5).kinds(0).u(expHdr(0, true)).s(-8).raw(0x80, 0, 0, 0, 0, 0, 0, 0), 0, "not in its shortest form"},
-		"escaped leading zero": {columnarHeader(1).u(5).kinds(0).u(expHdr(0, true)).s(9).raw(0, 0x80, 0, 0, 0, 0, 0, 0, 0), 0, "not in its shortest form"},
-		"quote short":          {columnarHeader(1).u(5).kinds(1).u(0).u(0).s(1).s(1), 0, "truncated"},
-		"timestamp missing":    {columnarHeader(1).u(5).kinds(2).u(0).s(1), 0, "truncated"},
-		"no kind runs":         {columnarHeader(1).u(5).u(0).u(0).s(1), 0, "0 kind runs for 1 streams"},
-		"too many kind runs":   {columnarHeader(1).u(5).u(2).raw(0).u(1).raw(0).u(1).u(0).s(1), 0, "2 kind runs for 1 streams"},
-		"run past streams":     {columnarHeader(1).u(5).u(1).raw(0).u(2).u(0).s(1), 0, "do not cover the streams"},
-		"runs short":           {columnarHeader(2).u(5).u(1).u(1).raw(0).u(1).u(0).u(0).s(1).s(1), 0, "do not cover the streams"},
-		"trailing bytes":       {valid.raw(0), 0, "1 trailing bytes"},
-		"over budget":          {valid, len(valid) - 1, "too large"},
-		"overlong varint":      {columnarBody{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}, 0, "truncated"},
-		"exponent truncated":   {columnarHeader(1).u(5).kinds(0).raw(0x80, 0x80), 0, "truncated"},
-		// Padded varints and a run split in two decode to the same values as
-		// the encoder's bytes, so they would give those values a second
-		// encoding.
-		"padded varint":   {columnarHeader(1).u(5).kinds(0).u(0).raw(0x80, 0x00), 0, "truncated"},
-		"padded id":       {columnarHeader(1).raw(0x85, 0x80, 0x00).kinds(0).u(0).s(1), 0, "truncated"},
-		"split kind runs": {columnarHeader(2).u(5).u(1).u(2).raw(0).u(1).raw(0).u(1).u(0).u(0).s(1).s(1), 0, "continues the one before it"},
-	}
-	for name, tc := range cases {
+		"zero cycle":           {func(p *pb) { p.CycleStartSeqNr = 0 }, "no cycle start seqNr"},
+		"too many streams":     {func(p *pb) { p.StreamIDGaps = slices.Repeat([]uint32{1}, protocol.MaxObservationStreamValuesLength+1) }, "too many stream values"},
+		"kinds short":          {func(p *pb) { p.Kinds = p.Kinds[:1] }, "1 kinds for 2 streams"},
+		"repeated id":          {func(p *pb) { p.StreamIDGaps[1] = 0 }, "not strictly ascending"},
+		"id sum overflows":     {func(p *pb) { p.StreamIDGaps = []uint32{math.MaxUint32, 1} }, "stream ID out of range"},
+		"unknown kind":         {func(p *pb) { p.Kinds[0] = 3 }, "unknown value kind 3"},
+		"quote short":          {func(p *pb) { p.Kinds[0] = columnarKindQuote }, "exponents and 2 coefficients for 4 decimals"},
+		"exponents short":      {func(p *pb) { p.Exponents = p.Exponents[:1] }, "1 exponents and 2 coefficients"},
+		"coefficients long":    {func(p *pb) { p.Coefficients = append(p.Coefficients, 1) }, "2 exponents and 3 coefficients"},
+		"timestamp missing":    {func(p *pb) { p.Kinds[0] = columnarKindTimestampedDecimal }, "0 timestamps for 1 timestamped streams"},
+		"timestamp extra":      {func(p *pb) { p.TimestampDeltas = []int64{1} }, "1 timestamps for 0 timestamped streams"},
+		"exponent":             {func(p *pb) { p.Exponents[0] = protocol.MaxDecimalExponent + 1 }, "decimal exponent out of range"},
+		"negative exponent":    {func(p *pb) { p.Exponents[0] = -protocol.MaxDecimalExponent - 1 }, "decimal exponent out of range"},
+		"escaped exponent":     {func(p *pb) { p.Exponents[1] = protocol.MaxDecimalExponent + 1 }, "decimal exponent out of range"},
+		"escape counts":        {func(p *pb) { p.EscapedLengths = nil }, "differ in count"},
+		"escape past decimals": {func(p *pb) { p.EscapedIndexGaps[0] = 2 }, "escaped index out of range"},
+		"escape over value":    {func(p *pb) { p.EscapedIndexGaps[0] = 0 }, "escaped index out of range"},
+		"escape repeated": {func(p *pb) {
+			p.EscapedIndexGaps = append(p.EscapedIndexGaps, 0)
+			p.EscapedLengths = append(p.EscapedLengths, 1)
+			p.EscapedMagnitudes = append(p.EscapedMagnitudes, 1)
+		}, "escaped indexes not strictly ascending"},
+		"escape length zero":   {func(p *pb) { p.EscapedLengths[0] = 0 }, "decimal coefficient out of range"},
+		"escape too long":      {func(p *pb) { p.EscapedLengths[0] = maxColumnarMagnitudeBytes + 1 }, "decimal coefficient out of range"},
+		"escape past bytes":    {func(p *pb) { p.EscapedLengths[0] = 9 }, "decimal coefficient out of range"},
+		"escape trailing":      {func(p *pb) { p.EscapedMagnitudes = append(p.EscapedMagnitudes, 1) }, "1 trailing escaped bytes"},
+		"escape min int32":     {func(p *pb) { p.EscapedLengths[0] = math.MinInt32 }, "decimal coefficient out of range"},
+		"coefficient too wide": {func(p *pb) { p.EscapedLengths[0] = 25; p.EscapedMagnitudes = make([]byte, 25) }, "decimal coefficient out of range"},
+	} {
 		t.Run(name, func(t *testing.T) {
-			budget := tc.budget
-			if budget == 0 {
-				budget = maxDecompressedBlobPayloadBytes
-			}
-			_, err := decodeColumnarBlobPayload(tc.body, budget)
+			p := valid()
+			tc.mutate(p)
+			_, err := decodeColumnarBlobPayload(marshalColumnar(t, p), maxDecompressedBlobPayloadBytes)
 			require.ErrorContains(t, err, tc.errMsg)
 		})
 	}
+
+	t.Run("column split in runs", func(t *testing.T) {
+		// One stream ID per occurrence of the packed field. protobuf-go
+		// would copy the whole column again for each one.
+		var raw []byte
+		raw = protowire.AppendTag(raw, 1, protowire.VarintType)
+		raw = protowire.AppendVarint(raw, 1)
+		for range 20_000 {
+			raw = protowire.AppendTag(raw, 3, protowire.BytesType)
+			raw = protowire.AppendBytes(raw, []byte{1})
+		}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := decodeColumnarBlobPayload(raw, maxColumnarBlobPayloadBytes)
+		runtime.ReadMemStats(&after)
+		require.ErrorContains(t, err, "field 3 occurs more than once")
+		assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<10))
+	})
+	t.Run("unknown field", func(t *testing.T) {
+		raw := marshalColumnar(t, valid())
+		raw = protowire.AppendTag(raw, 20, protowire.BytesType)
+		raw = protowire.AppendBytes(raw, []byte("later"))
+		raw = protowire.AppendTag(raw, 20, protowire.VarintType)
+		raw = protowire.AppendVarint(raw, 7)
+		_, err := decodeColumnarBlobPayload(raw, maxDecompressedBlobPayloadBytes)
+		require.NoError(t, err)
+	})
+	t.Run("not a proto", func(t *testing.T) {
+		_, err := decodeColumnarBlobPayload([]byte{0xff, 0xff}, maxDecompressedBlobPayloadBytes)
+		require.ErrorContains(t, err, "unmarshal columnar blob payload")
+	})
+	t.Run("over budget", func(t *testing.T) {
+		raw := marshalColumnar(t, valid())
+		_, err := decodeColumnarBlobPayload(raw, len(raw)-1)
+		require.ErrorContains(t, err, "too large")
+	})
+}
+
+// The widest payload the encoder can write fits maxColumnarBlobPayloadBytes,
+// which stays well below the generic blob decompression limit.
+func TestColumnarBlobPayload_WorstCaseFits(t *testing.T) {
+	widest := new(big.Int).Neg(new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), protocol.MaxDecimalCoefficientBits), big.NewInt(1)))
+	d := decimal.NewFromBigInt(widest, -protocol.MaxDecimalExponent)
+	n := protocol.MaxObservationStreamValuesLength
+	sv := make(protocol.StreamValues, n)
+	gap := math.MaxUint32 / n
+	for i := range n {
+		sv[llotypes.StreamID((i+1)*gap)] = &protocol.Quote{Bid: d, Benchmark: d, Ask: d} //nolint:gosec // G115 bounded
+	}
+	raw, err := encodeColumnarBlobPayload(sv, math.MaxUint64, math.MaxUint64)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(raw), maxColumnarBlobPayloadBytes)
+	require.Less(t, maxColumnarBlobPayloadBytes, maxDecompressedBlobPayloadBytes/8)
+
+	blob, err := compressColumnarBlobPayload(raw)
+	require.NoError(t, err)
+	got, err := decodeEitherCodec(blob, maxDecompressedBlobPayloadBytes)
+	require.NoError(t, err)
+	requireSameStreamValues(t, sv, got.values)
+}
+
+// A columnar blob that declares more than maxColumnarBlobPayloadBytes is
+// refused before the decoder allocates its destination, whatever the
+// observation's remaining budget.
+func Test_decompressColumnarBlobPayload_Limit(t *testing.T) {
+	bomb, err := withTestBlobEncoder(func(e *blobEncoder) ([]byte, error) {
+		enc, err := e.encoder()
+		if err != nil {
+			return nil, err
+		}
+		return enc.EncodeAll(make([]byte, maxColumnarBlobPayloadBytes+1), nil), nil
+	})
+	require.NoError(t, err)
+	require.Less(t, len(bomb), 1024, "a run of zeros compresses to almost nothing")
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err = decompressColumnarBlobPayload(bomb, maxDecompressedBlobPayloadBytes)
+	runtime.ReadMemStats(&after)
+	require.ErrorContains(t, err, "declared decompressed columnar blob payload too large")
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<10), "allocated before refusing")
 }
 
 // The columnar codec is only for blobs, so the precursor and KV records must
 // refuse it.
 func Test_decodeFramedPayload_RejectsColumnar(t *testing.T) {
-	payload, err := encodeColumnarBlobPayload(columnarSample(t), 1, 0)
+	payload, err := compressedColumnarBlob(columnarSample(t), 1, 0)
 	require.NoError(t, err)
 	_, err = decodeFramedPayload(payload, maxDecompressedBlobPayloadBytes, "precursor")
-	require.Error(t, err)
+	require.ErrorContains(t, err, "unknown precursor codec 2")
 }
 
+// Whatever bytes a peer sends, the decoder must not panic and must allocate in
+// proportion to the input. What it accepts must survive a round trip through
+// both blob codecs.
 func Fuzz_decodeColumnarBlobPayload(f *testing.F) {
 	for _, sv := range []protocol.StreamValues{
 		columnarSample(f),
 		{1: protocol.ToDecimal(decimal.New(1, 0))},
 	} {
-		payload, err := encodeColumnarBlobPayload(sv, 3, 4)
+		raw, err := encodeColumnarBlobPayload(sv, 3, 4)
 		require.NoError(f, err)
-		f.Add(payload[1:])
+		f.Add(raw)
 	}
 	f.Add([]byte{})
-	f.Fuzz(func(t *testing.T, body []byte) {
-		entry, err := decodeColumnarBlobPayload(body, maxDecompressedBlobPayloadBytes)
+	// protobuf-go builds a message type's codec on its first unmarshal, which
+	// would be charged to the first input.
+	_, _ = decodeColumnarBlobPayload(nil, maxColumnarBlobPayloadBytes)
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		entry, err := decodeColumnarBlobPayload(raw, maxColumnarBlobPayloadBytes)
+		runtime.ReadMemStats(&after)
+		// A decimal costs at least two input bytes and decodes to a value,
+		// a map entry and a big integer.
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 128*uint64(len(raw))+16<<10 {
+			t.Fatalf("decoding %d bytes allocated %d", len(raw), allocated)
+		}
 		if err != nil {
 			return
 		}
-		// Whatever decodes is within the proto path's bounds. It must
-		// re-encode in both codecs. The proto encoding must decode to the same
-		// values.
 		re, err := encodeColumnarBlobPayload(entry.values, entry.cycleStartSeqNr, entry.observedTimestampNanos)
 		require.NoError(t, err)
 		if len(entry.values) == 0 {
 			require.Nil(t, re)
 			return
 		}
+		again, err := decodeColumnarBlobPayload(re, maxColumnarBlobPayloadBytes)
+		require.NoError(t, err)
+		require.Equal(t, exactValues(entry.values), exactValues(again.values))
 		viaProto, err := marshalStreamValues(entry.values, entry.cycleStartSeqNr, entry.observedTimestampNanos)
 		require.NoError(t, err)
 		back, err := decodeProtoBlobPayload(viaProto, maxDecompressedBlobPayloadBytes)
@@ -394,8 +490,8 @@ func Benchmark_BlobPayloadCodecs(b *testing.B) {
 	}
 }
 
-// A pump set to columnar broadcasts columnar blobs, and the observation path
-// reads them back.
+// The pump broadcasts columnar blobs, and the observation path reads them
+// back.
 func Test_blobPump_WritesColumnar(t *testing.T) {
 	bc := newFakeBroadcaster()
 	p := newBlobPump(logger.Test(t), blobPumpParams{
@@ -404,7 +500,6 @@ func Test_blobPump_WritesColumnar(t *testing.T) {
 		configDigest:       ocrtypes.ConfigDigest{1},
 		observationTimeout: tests.WaitTimeout(t),
 		broadcastTimeout:   tests.WaitTimeout(t),
-		columnar:           true,
 	})
 	p.Start()
 	t.Cleanup(func() { assert.True(t, p.Close(), "pump did not stop cleanly") })
@@ -428,33 +523,4 @@ func Test_blobPump_WritesColumnar(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 2, decoded.CycleStartSeqNr)
 	requireSameStreamValues(t, protocol.StreamValues{100: protocol.ToDecimal(decimal.NewFromInt(7))}, decoded.StreamValues)
-}
-
-func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observation, bf ocr3_1types.BlobFetcher, memo *roundBlobPayloads) (Observation, error) {
-	return (&Plugin{allowColumnarBlobs: true}).fetchBlobsAndDecodeObservation(ctx, raw, bf, memo)
-}
-
-func TestColumnarAdmissionByConfig(t *testing.T) {
-	b := newFakeBroadcaster()
-	payload, err := compressedColumnarBlob(columnarSample(t), 1, 2)
-	require.NoError(t, err)
-	h, err := b.BroadcastBlob(t.Context(), payload, nil)
-	require.NoError(t, err)
-	hb, err := h.MarshalBinary()
-	require.NoError(t, err)
-	obs, err := encodeObservation(Observation{}, [][]byte{hb})
-	require.NoError(t, err)
-	for _, allow := range []bool{false, true} {
-		raw, err := (protocol.OffchainConfig{AllowColumnarBlobs: allow}).Encode()
-		require.NoError(t, err)
-		cfg, err := protocol.DecodeOffchainConfig(raw)
-		require.NoError(t, err)
-		p := &Plugin{allowColumnarBlobs: cfg.AllowColumnarBlobs, BlobPayloads: newBlobPayloadCache()}
-		_, err = p.fetchBlobsDecodeAndValidateObservation(t.Context(), 2, ao(0, obs), b)
-		if allow {
-			require.NoError(t, err)
-		} else {
-			require.ErrorContains(t, err, "columnar blobs disabled")
-		}
-	}
 }

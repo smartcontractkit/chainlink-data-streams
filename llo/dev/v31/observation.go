@@ -161,7 +161,7 @@ func (e *blobFetchError) Unwrap() error { return e.err }
 // memo, when non-nil, memoizes decoded blob payloads for the round so the same
 // handle is fetched and decompressed once instead of once per plugin phase. It
 // changes cost only: an observation decodes identically on a hit and on a miss.
-func (p *Plugin) fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observation, bf ocr3_1types.BlobFetcher, memo *roundBlobPayloads) (Observation, error) {
+func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observation, bf ocr3_1types.BlobFetcher, memo *roundBlobPayloads) (Observation, error) {
 	if len(raw) == 0 {
 		return Observation{}, nil
 	}
@@ -243,12 +243,9 @@ func (p *Plugin) fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtype
 			// alone, unlike the fetch failure above.
 			var err error
 			if len(payload) > 0 && payload[0] == payloadCodecColumnar {
-				if !p.allowColumnarBlobs {
-					return Observation{}, errors.New("columnar blobs disabled for this config")
-				}
-				var layout []byte
-				if layout, err = decompressColumnarBlobPayload(payload[1:], budget); err == nil {
-					entry, err = decodeColumnarBlobPayload(layout, budget)
+				var body []byte
+				if body, err = decompressColumnarBlobPayload(payload[1:], budget); err == nil {
+					entry, err = decodeColumnarBlobPayload(body, budget)
 				}
 			} else {
 				entry, err = decodeProtoBlobPayload(payload, budget)
@@ -257,8 +254,10 @@ func (p *Plugin) fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtype
 				return Observation{}, err
 			}
 			// Only a payload that decoded cleanly is memoized. A fetch failure is
-			// node-local and transient, and a decode failure is deterministic and
-			// recomputed for free, so neither is worth remembering.
+			// node-local and transient. A decode failure can depend on the
+			// budget this observation has left, so it is not a property of the
+			// blob alone. Repeating it costs at most the decompression limit of
+			// the blob's codec.
 			memoized = memo.put(h.key, entry)
 		}
 
@@ -464,25 +463,6 @@ func formatsFromWire(in []uint32) map[llotypes.ReportFormat]struct{} {
 		out[llotypes.ReportFormat(f)] = struct{}{}
 	}
 	return out
-}
-
-func streamValuesToProto(in protocol.StreamValues) (map[uint32]*protocol.LLOStreamValue, error) {
-	if len(in) == 0 {
-		return nil, nil
-	}
-	out := make(map[uint32]*protocol.LLOStreamValue, len(in))
-	for id, sv := range in {
-		if sv == nil {
-			// Unobserved stream; skip (matches v30 semantics of not setting a value).
-			continue
-		}
-		pb, err := protocol.StreamValueToProto(sv)
-		if err != nil {
-			return nil, fmt.Errorf("stream %d: %w", id, err)
-		}
-		out[id] = pb
-	}
-	return out, nil
 }
 
 // streamValueFromProtoAllowNil decodes a possibly-nil stream value proto,

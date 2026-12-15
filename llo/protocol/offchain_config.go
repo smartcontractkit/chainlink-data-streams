@@ -27,9 +27,7 @@ func SaturatingAdd(a, b uint64) uint64 {
 }
 
 type OffchainConfig struct {
-	// AllowColumnarBlobs admits columnar v31 blobs once every oracle can read them.
-	AllowColumnarBlobs bool
-	ProtocolVersion    uint32
+	ProtocolVersion uint32
 	// DefaultMinReportIntervalNanoseconds is the default minimum report interval in nanoseconds.
 	// It must be set to 0 for protocol version 0.
 	// It must be set to 1 or greater for protocol version 1+.
@@ -70,7 +68,6 @@ func DecodeOffchainConfig(b []byte) (o OffchainConfig, err error) {
 		return o, nil
 		// return o, fmt.Errorf("failed to decode offchain config: expected protobuf (got: 0x%x); %w", b, err)
 	}
-	o.AllowColumnarBlobs = pbuf.AllowColumnarBlobs
 	o.ProtocolVersion = pbuf.ProtocolVersion
 	o.DefaultMinReportIntervalNanoseconds = pbuf.DefaultMinReportIntervalNanoseconds
 	o.EnableObservationCompression = pbuf.EnableObservationCompression
@@ -86,7 +83,6 @@ func DecodeOffchainConfig(b []byte) (o OffchainConfig, err error) {
 
 func (c OffchainConfig) Encode() ([]byte, error) {
 	pbuf := &LLOOffchainConfigProto{
-		AllowColumnarBlobs:                  c.AllowColumnarBlobs,
 		ProtocolVersion:                     c.ProtocolVersion,
 		DefaultMinReportIntervalNanoseconds: c.DefaultMinReportIntervalNanoseconds,
 		EnableObservationCompression:        c.EnableObservationCompression,

@@ -49,7 +49,6 @@ var stateTransitionBenchCases = []stateTransitionBenchCase{
 
 func benchStateTransitionPlugin(c stateTransitionBenchCase) *Plugin {
 	return &Plugin{
-		allowColumnarBlobs:                  true,
 		ConfigDigest:                        ocrtypes.ConfigDigest{1, 2, 3},
 		Logger:                              logger.Nop(),
 		N:                                   c.n,
