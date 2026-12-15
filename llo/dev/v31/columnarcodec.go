@@ -241,7 +241,19 @@ type columnarReader struct {
 	err error
 }
 
+// uvarint handles the one-byte case, which covers most IDs and exponent
+// headers, in a function small enough to inline into the decode loops. The
+// fast path needs no error check. A failure empties the buffer, so every later
+// read takes the slow path.
 func (r *columnarReader) uvarint() uint64 {
+	if b := r.b; len(b) > 0 && b[0] < 0x80 {
+		r.b = b[1:]
+		return uint64(b[0])
+	}
+	return r.uvarintSlow()
+}
+
+func (r *columnarReader) uvarintSlow() uint64 {
 	if r.err != nil {
 		return 0
 	}
@@ -249,32 +261,27 @@ func (r *columnarReader) uvarint() uint64 {
 	// The encoder never ends a varint with a zero byte, which would only pad
 	// the value. Refusing one gives each value a single encoding.
 	if k <= 0 || (k > 1 && r.b[k-1] == 0) {
-		r.err = errColumnarTruncated
+		r.fail()
 		return 0
 	}
 	r.b = r.b[k:]
 	return v
 }
 
-func (r *columnarReader) varint() int64 {
-	if r.err != nil {
-		return 0
-	}
-	v, k := binary.Varint(r.b)
-	if k <= 0 || (k > 1 && r.b[k-1] == 0) {
-		r.err = errColumnarTruncated
-		return 0
-	}
-	r.b = r.b[k:]
-	return v
+func (r *columnarReader) fail() {
+	r.err = errColumnarTruncated
+	r.b = nil
 }
+
+// varint reads a zigzag varint, as binary.AppendVarint writes it.
+func (r *columnarReader) varint() int64 { return unzigzag64(r.uvarint()) }
 
 func (r *columnarReader) bytes(n int) []byte {
 	if r.err != nil {
 		return nil
 	}
 	if n < 0 || n > len(r.b) {
-		r.err = errColumnarTruncated
+		r.fail()
 		return nil
 	}
 	out := r.b[:n]
