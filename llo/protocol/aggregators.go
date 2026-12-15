@@ -111,7 +111,7 @@ func medianAggregator(values []StreamValue, minContributions int, countSkippedTi
 			// nothing promises that.
 			slices.SortFunc(observations, func(a, b decimal.Decimal) int { return a.Cmp(b) })
 		} else {
-			sort.Slice(observations, func(i, j int) bool { return observations[i].Cmp(observations[j]) < 0 })
+			sortByDecimal(observations, func(d decimal.Decimal) decimal.Decimal { return d })
 		}
 		// We use a "rank-k" median here, instead one could average in case of
 		// an even number of observations.
@@ -333,11 +333,80 @@ func QuoteAggregator(values []StreamValue, minContributions int) (StreamValue, e
 	// This is guaranteed not to return values that violate bid<=mid<=ask due
 	// to the filter of observations above.
 	q := Quote{}
-	sort.Slice(observations, func(i, j int) bool { return observations[i].Benchmark.Cmp(observations[j].Benchmark) < 0 })
+	sortByDecimal(observations, func(q *Quote) decimal.Decimal { return q.Benchmark })
 	q.Benchmark = observations[len(observations)/2].Benchmark
-	sort.Slice(observations, func(i, j int) bool { return observations[i].Bid.Cmp(observations[j].Bid) < 0 })
+	sortByDecimal(observations, func(q *Quote) decimal.Decimal { return q.Bid })
 	q.Bid = observations[len(observations)/2].Bid
-	sort.Slice(observations, func(i, j int) bool { return observations[i].Ask.Cmp(observations[j].Ask) < 0 })
+	sortByDecimal(observations, func(q *Quote) decimal.Decimal { return q.Ask })
 	q.Ask = observations[len(observations)/2].Ask
 	return &q, nil
+}
+
+// sortByDecimal sorts xs ascending by key, in exactly the order that
+// sort.Slice with decimal.Cmp would leave them. Every pair compares the same
+// way as with Cmp. sort.Slice's moves depend only on the outcomes of the
+// comparisons, so they are the same too. A rank median among equal values of different scale depends
+// on that order, so it must not change. Cmp rescales both sides on every
+// comparison by raising ten to their exponent gap. A faulty oracle can make
+// that gap as large as 2*MaxDecimalExponent. Here each value is rescaled only
+// once, to the smallest exponent.
+func sortByDecimal[T any](xs []T, key func(T) decimal.Decimal) {
+	if len(xs) < 2 {
+		return
+	}
+	first := key(xs[0]).Exponent()
+	minExp := first
+	uniform := true
+	for _, x := range xs[1:] {
+		e := key(x).Exponent()
+		minExp = min(minExp, e)
+		uniform = uniform && e == first
+	}
+	if uniform {
+		// Quotes often have a common scale. Cmp needs no coefficient copies here.
+		sort.Slice(xs, func(i, j int) bool { return key(xs[i]).Cmp(key(xs[j])) < 0 })
+		return
+	}
+	s := scaledSort[T]{xs: xs, c: make([]*big.Int, len(xs))}
+	for i, x := range xs {
+		d := key(x)
+		c := d.Coefficient() // a copy
+		if gap := int64(d.Exponent()) - int64(minExp); gap > 2*MaxDecimalExponent || isNegativeZero(c) {
+			// Fall back to sort.Slice for a gap wider than decode admits,
+			// which no table is worth building for. Also fall back for a
+			// negative zero, which a hand-made proto value can carry. Cmp
+			// keeps the sign against a zero of the same or a larger exponent
+			// but loses it when the negative zero itself is rescaled. A
+			// negative zero can then be less than one zero and equal to
+			// another. No single rescaling reproduces that.
+			sort.Slice(xs, func(i, j int) bool { return key(xs[i]).Cmp(key(xs[j])) < 0 })
+			return
+		} else if gap > 0 {
+			c.Mul(c, powerOfTen(gap))
+		}
+		s.c[i] = c
+	}
+	// sort.Sort runs the same pdqsort as sort.Slice, comparison for
+	// comparison, without moving elements through reflection.
+	sort.Sort(s)
+}
+
+// isNegativeZero reports whether c is a zero with the sign bit set, which
+// big.Int's gob decoding produces and no arithmetic does.
+func isNegativeZero(c *big.Int) bool {
+	var zero big.Int
+	return c.Sign() == 0 && c.Cmp(&zero) != 0
+}
+
+// scaledSort sorts xs by the rescaled coefficients in c, moving both.
+type scaledSort[T any] struct {
+	xs []T
+	c  []*big.Int
+}
+
+func (s scaledSort[T]) Len() int           { return len(s.xs) }
+func (s scaledSort[T]) Less(i, j int) bool { return s.c[i].Cmp(s.c[j]) < 0 }
+func (s scaledSort[T]) Swap(i, j int) {
+	s.xs[i], s.xs[j] = s.xs[j], s.xs[i]
+	s.c[i], s.c[j] = s.c[j], s.c[i]
 }
