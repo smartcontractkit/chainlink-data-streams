@@ -208,7 +208,7 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 	//	                              compile time fits the budget, so it cannot
 	//	                              consume the whole budget on its own.
 	//	MaxBlobPayloadBytes           enforced on the write side by
-	//	                              encodeBlobPayload.
+	//	                              blobEncoder.
 	info := ocr3_1types.ReportingPluginInfo1{
 		Name: "LLO-3.1",
 		Limits: ocr3_1types.ReportingPluginLimits{

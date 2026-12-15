@@ -241,41 +241,23 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 			// Framing/codec faults are deterministic across oracles (every one sees
 			// the same bytes), so they stay plain errors and drop this observation
 			// alone, unlike the fetch failure above.
-			raw, err := decodeBlobPayload(payload, budget)
+			var err error
+			if len(payload) > 0 && payload[0] == payloadCodecColumnar {
+				var body []byte
+				if body, err = decompressColumnarBlobPayload(payload[1:], budget); err == nil {
+					entry, err = decodeColumnarBlobPayload(body, budget)
+				}
+			} else {
+				entry, err = decodeProtoBlobPayload(payload, budget)
+			}
 			if err != nil {
 				return Observation{}, err
 			}
-			n, err := countBlobStreamValues(raw)
-			if err != nil {
-				return Observation{}, fmt.Errorf("unmarshal blob payload: %w", err)
-			}
-			if n > protocol.MaxObservationStreamValuesLength {
-				return Observation{}, fmt.Errorf("blob payload has too many stream values: %d (max %d)", n, protocol.MaxObservationStreamValuesLength)
-			}
-			chunk := &protocol.LLOBlobPayloadProto{}
-			if err := proto.Unmarshal(raw, chunk); err != nil {
-				return Observation{}, fmt.Errorf("unmarshal blob payload: %w", err)
-			}
-			if chunk.CycleStartSeqNr == 0 {
-				return Observation{}, errors.New("blob payload carries no cycle start seqNr")
-			}
-			values := make(protocol.StreamValues, len(chunk.StreamValues))
-			for id, pbSv := range chunk.StreamValues {
-				sv, err := streamValueFromProtoAllowNil(pbSv)
-				if err != nil {
-					return Observation{}, err
-				}
-				values[id] = sv
-			}
 			// Only a payload that decoded cleanly is memoized. A fetch failure is
-			// node-local and transient, and a decode failure is deterministic and
-			// recomputed for free, so neither is worth remembering.
-			entry = blobPayloadEntry{
-				values:                 values,
-				size:                   len(raw),
-				cycleStartSeqNr:        chunk.CycleStartSeqNr,
-				observedTimestampNanos: chunk.ObservedTimestampNanoseconds,
-			}
+			// node-local and transient. A decode failure can depend on the
+			// budget this observation has left, so it is not a property of the
+			// blob alone. Repeating it costs at most the decompression limit of
+			// the blob's codec.
 			memoized = memo.put(h.key, entry)
 		}
 
@@ -307,6 +289,43 @@ func fetchBlobsAndDecodeObservation(ctx context.Context, raw ocrtypes.Observatio
 	}
 
 	return obs, nil
+}
+
+// decodeProtoBlobPayload decodes a blob payload framed raw or zstd around an
+// LLOBlobPayloadProto.
+func decodeProtoBlobPayload(payload []byte, budget int) (blobPayloadEntry, error) {
+	raw, err := decodeBlobPayload(payload, budget)
+	if err != nil {
+		return blobPayloadEntry{}, err
+	}
+	n, err := countBlobStreamValues(raw)
+	if err != nil {
+		return blobPayloadEntry{}, fmt.Errorf("unmarshal blob payload: %w", err)
+	}
+	if n > protocol.MaxObservationStreamValuesLength {
+		return blobPayloadEntry{}, fmt.Errorf("blob payload has too many stream values: %d (max %d)", n, protocol.MaxObservationStreamValuesLength)
+	}
+	chunk := &protocol.LLOBlobPayloadProto{}
+	if err := proto.Unmarshal(raw, chunk); err != nil {
+		return blobPayloadEntry{}, fmt.Errorf("unmarshal blob payload: %w", err)
+	}
+	if chunk.CycleStartSeqNr == 0 {
+		return blobPayloadEntry{}, errors.New("blob payload carries no cycle start seqNr")
+	}
+	values := make(protocol.StreamValues, len(chunk.StreamValues))
+	for id, pbSv := range chunk.StreamValues {
+		sv, err := streamValueFromProtoAllowNil(pbSv)
+		if err != nil {
+			return blobPayloadEntry{}, err
+		}
+		values[id] = sv
+	}
+	return blobPayloadEntry{
+		values:                 values,
+		size:                   len(raw),
+		cycleStartSeqNr:        chunk.CycleStartSeqNr,
+		observedTimestampNanos: chunk.ObservedTimestampNanoseconds,
+	}, nil
 }
 
 var blobStreamValuesField = (&protocol.LLOBlobPayloadProto{}).ProtoReflect().Descriptor().Fields().ByName("streamValues").Number()
@@ -444,25 +463,6 @@ func formatsFromWire(in []uint32) map[llotypes.ReportFormat]struct{} {
 		out[llotypes.ReportFormat(f)] = struct{}{}
 	}
 	return out
-}
-
-func streamValuesToProto(in protocol.StreamValues) (map[uint32]*protocol.LLOStreamValue, error) {
-	if len(in) == 0 {
-		return nil, nil
-	}
-	out := make(map[uint32]*protocol.LLOStreamValue, len(in))
-	for id, sv := range in {
-		if sv == nil {
-			// Unobserved stream; skip (matches v30 semantics of not setting a value).
-			continue
-		}
-		pb, err := protocol.StreamValueToProto(sv)
-		if err != nil {
-			return nil, fmt.Errorf("stream %d: %w", id, err)
-		}
-		out[id] = pb
-	}
-	return out, nil
 }
 
 // streamValueFromProtoAllowNil decodes a possibly-nil stream value proto,
