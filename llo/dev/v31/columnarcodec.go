@@ -244,10 +244,12 @@ func decodeColumnarBlobPayloadAs(raw []byte, budget int, typed bool) (blobPayloa
 		}
 	}
 	// decs holds the escaped decimals, and every decimal unless typed is set.
-	decs := make([]decimal.Decimal, nDecimals)
+	// The columns of a blob without escapes need neither it nor escaped.
+	var decs []decimal.Decimal
 	var escaped []bool
 	nEscaped := len(pb.EscapedIndexGaps)
 	if nEscaped > 0 {
+		decs = make([]decimal.Decimal, nDecimals)
 		escaped = make([]bool, nDecimals)
 	}
 	// NewFromBigInt copies the coefficient, so all escapes can share this scratch space.
@@ -303,6 +305,9 @@ func decodeColumnarBlobPayloadAs(raw []byte, budget int, typed bool) (blobPayloa
 	// count separately in nEscaped, so only use that ratio for decimals.
 	if nQuotes+nTimestamps == n || (nQuotes+nTimestamps == 0 && 2*nEscaped >= n) {
 		typed = false
+	}
+	if decs == nil {
+		decs = make([]decimal.Decimal, nDecimals)
 	}
 	if !typed {
 		for i, c := range coefs {
