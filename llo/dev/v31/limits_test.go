@@ -113,12 +113,15 @@ func TestLimits_HotStateWorstCaseFitsPerKeyLimit(t *testing.T) {
 	// Exactly the cap: every observed stream aggregated two ways.
 	require.Equal(t, protocol.MaxPersistedAggregates, len(carry)*len(aggregators))
 
+	// Every channel is a backfill channel that reports.
 	validAfter := make(map[llotypes.ChannelID]uint64, protocol.MaxOutcomeChannelDefinitionsLength)
 	reportable := make([]llotypes.ChannelID, 0, protocol.MaxOutcomeChannelDefinitionsLength)
+	reportedBackfill := make(map[llotypes.ChannelID]uint64, protocol.MaxOutcomeChannelDefinitionsLength)
 	for i := range protocol.MaxOutcomeChannelDefinitionsLength {
 		cid := llotypes.ChannelID(math.MaxUint32 - protocol.MaxOutcomeChannelDefinitionsLength + 1 + i)
 		validAfter[cid] = maxTimestamp
 		reportable = append(reportable, cid)
+		reportedBackfill[cid] = maxTimestamp
 	}
 
 	// A full window of maximal agreed timestamps.
@@ -131,7 +134,7 @@ func TestLimits_HotStateWorstCaseFitsPerKeyLimit(t *testing.T) {
 	// is what proves admission keeps it under on its own: compression is
 	// headroom, not what makes it fit.
 	kv := newMemKV()
-	require.NoError(t, writeHotState(kv, maxTimestamp, validAfter, reportable, carry, window, logger.Test(t)))
+	require.NoError(t, writeHotState(kv, maxTimestamp, validAfter, reportable, reportedBackfill, carry, window, logger.Test(t)))
 
 	record, err := kv.Read(keyHotState)
 	require.NoError(t, err)
@@ -160,7 +163,7 @@ func TestLimits_HotStateTruncatesAboveCap(t *testing.T) {
 	}
 
 	kv := newMemKV()
-	require.NoError(t, writeHotState(kv, 1, nil, nil, carry, nil, logger.Test(t)))
+	require.NoError(t, writeHotState(kv, 1, nil, nil, nil, carry, nil, logger.Test(t)))
 
 	state := &kvState{
 		channelDefinitions:    llotypes.ChannelDefinitions{},

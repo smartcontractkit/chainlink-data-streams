@@ -65,7 +65,7 @@ func Test_ChannelCache_StaleSeqNrForcesReload(t *testing.T) {
 	kv := newMemKV()
 	defs := llotypes.ChannelDefinitions{1: jsonChannel()}
 	require.NoError(t, writeChannelState(kv, 5, defs))
-	require.NoError(t, writeHotState(kv, 0, nil, nil, nil, nil, logger.Test(t)))
+	require.NoError(t, writeHotState(kv, 0, nil, nil, nil, nil, nil, logger.Test(t)))
 
 	cache := protocol.NewChannelCache()
 	s, err := loadKVState(kv, cache, logger.Test(t))
@@ -152,7 +152,7 @@ func Test_KVRecords_DeterministicAndRoundTrip(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		kv := newMemKV()
 		require.NoError(t, writeChannelState(kv, 9, defs))
-		require.NoError(t, writeHotState(kv, 1_234, validAfter, reportable, carry, nil, logger.Test(t)))
+		require.NoError(t, writeHotState(kv, 1_234, validAfter, reportable, nil, carry, nil, logger.Test(t)))
 		if i == 0 {
 			channelBytes, hotBytes = kv.m[string(keyChannelState)], kv.m[string(keyHotState)]
 			continue
@@ -163,7 +163,7 @@ func Test_KVRecords_DeterministicAndRoundTrip(t *testing.T) {
 
 	kv := newMemKV()
 	require.NoError(t, writeChannelState(kv, 9, defs))
-	require.NoError(t, writeHotState(kv, 1_234, validAfter, reportable, carry, nil, logger.Test(t)))
+	require.NoError(t, writeHotState(kv, 1_234, validAfter, reportable, nil, carry, nil, logger.Test(t)))
 	require.Equal(t, uint64(9), binary.BigEndian.Uint64(kv.m[string(keyChannelSeqNr)]))
 
 	s, err := loadKVState(kv, nil, logger.Test(t))
@@ -504,7 +504,7 @@ func Test_EncodeHotState_MatchesMessageSort(t *testing.T) {
 		for i := range window {
 			window[i] = rng.Uint64()
 		}
-		got, err := encodeHotState(12_345, validAfter, reportable, carry, window, logger.Nop())
+		got, err := encodeHotState(12_345, validAfter, reportable, nil, carry, window, logger.Nop())
 		require.NoError(t, err)
 		if round == 0 {
 			var pb protocol.LLOHotStateProto
