@@ -72,13 +72,22 @@ const observationWireVersion byte = 1
 // can force per round; see also maxObservationDecompressedBytes.
 const maxObservationBlobHandles = 4
 
-// maxObservationUpdateChannelDefinitionsBytes bounds the encoded size of the
-// channel definitions one observation votes to add or change. Stream values
-// travel in a blob, so these votes are the only part of the observation that
-// can approach ocr3_1types.MaxMaxObservationBytes: five definitions at the
-// admission caps encode to more than it. The remainder covers the other fields,
-// whose worst case TestLimits_ObservationWorstCaseFitsDeclared measures.
-const maxObservationUpdateChannelDefinitionsBytes = 384 << 10
+// Reserve space for the attested retirement report and other fields.
+// TestLimits_ObservationWorstCaseFitsDeclared checks the combined size.
+const maxObservationUpdateChannelDefinitionsBytes = 320 << 10
+
+// The byte limit alone allows thousands of small votes, which cost more to
+// check per byte than large ones. At 1,024 the costliest observation of small
+// or invalid votes takes about a third of the instructions of one the byte
+// limit fills with wide definitions; past about 2,400 it would take more.
+const (
+	maxObservationChannelUpdates  = 1024
+	maxObservationChannelRemovals = 256
+)
+
+// maxHeldRevotes bounds how many votes an oracle builds in a round when each
+// one's changes are all held back. Each costs a verification of the vote.
+const maxHeldRevotes = 4
 
 // maxObservationDecompressedBytes bounds the TOTAL decompressed blob bytes a
 // single observation may cause, across all of its handles. Without it, the
@@ -398,11 +407,11 @@ func countBlobStreamValues(raw []byte) (int, error) {
 func observationFromProto(main *protocol.LLOObservationProto) (Observation, error) {
 	// Bound the channel votes before copying them, and before fetchBlobsAndDecodeObservation
 	// fetches any blob, so an oversized observation costs no fetch.
-	if len(main.RemoveChannelIDs) > protocol.MaxObservationRemoveChannelIDsLength {
-		return Observation{}, fmt.Errorf("observation removes too many channels: %d (max %d)", len(main.RemoveChannelIDs), protocol.MaxObservationRemoveChannelIDsLength)
+	if len(main.RemoveChannelIDs) > maxObservationChannelRemovals {
+		return Observation{}, fmt.Errorf("observation removes too many channels: %d (max %d)", len(main.RemoveChannelIDs), maxObservationChannelRemovals)
 	}
-	if len(main.UpdateChannelDefinitions) > protocol.MaxObservationUpdateChannelDefinitionsLength {
-		return Observation{}, fmt.Errorf("observation updates too many channels: %d (max %d)", len(main.UpdateChannelDefinitions), protocol.MaxObservationUpdateChannelDefinitionsLength)
+	if len(main.UpdateChannelDefinitions) > maxObservationChannelUpdates {
+		return Observation{}, fmt.Errorf("observation updates too many channels: %d (max %d)", len(main.UpdateChannelDefinitions), maxObservationChannelUpdates)
 	}
 	obs := Observation{
 		AttestedPredecessorRetirement:   main.AttestedPredecessorRetirement,

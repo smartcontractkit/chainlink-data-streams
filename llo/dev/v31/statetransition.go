@@ -581,9 +581,10 @@ func bundleableFamilies(support map[llotypes.ReportFormat]int, f int) []llotypes
 	return families
 }
 
-// applyChannelVotes applies remove/add votes with a >F threshold, in ascending
-// channelID order, respecting MaxOutcomeChannelDefinitionsLength and the
-// whole-set budgets of protocol.ChannelDefinitionsBudget.
+// applyChannelVotes applies remove/add votes with a >F threshold, respecting
+// MaxOutcomeChannelDefinitionsLength and the whole-set budgets of
+// protocol.ChannelDefinitionsBudget: all updates at once if the result fits,
+// otherwise one at a time in ascending channelID order.
 //
 // Each update passed admission on at least one honest oracle, but against that
 // oracle's own desired set. Updates from oracles whose desired sets differ
@@ -621,11 +622,11 @@ func applyChannelVotes(
 	updateVotesByHash map[[32]byte]int,
 	f int,
 ) {
+	var removals []llotypes.ChannelID
 	for channelID, voteCount := range removeVotesByID {
-		if voteCount <= f {
-			continue
+		if voteCount > f {
+			removals = append(removals, channelID)
 		}
-		delete(defs, channelID)
 	}
 
 	type hashWithID struct {
@@ -650,31 +651,124 @@ func applyChannelVotes(
 			passing[hwid.def.ChannelID]++
 		}
 	}
-	var budget *protocol.ChannelDefinitionsBudget
+	var changes []protocol.ChannelChange
 	for _, hwid := range ordered {
 		if updateVotesByHash[hwid.hash] <= f || passing[hwid.def.ChannelID] > 1 {
 			continue
 		}
-		if budget == nil {
-			budget = protocol.NewChannelDefinitionsBudget(codecs, defs, cache)
+		change := protocol.ChannelChange{ChannelID: hwid.def.ChannelID, Next: hwid.def.ChannelDefinition}
+		changes = append(changes, change)
+	}
+	if len(removals) == 0 && len(changes) == 0 {
+		return
+	}
+	committed := maps.Clone(defs)
+	for {
+		applyChannelChanges(codecs, cache, defs, removals, changes)
+		dropped := splitBackfillChanges(committed, defs)
+		if len(dropped) == 0 {
+			return
 		}
-		defWithID := hwid.def
-		prev, exists := defs[defWithID.ChannelID]
-		if !exists && len(defs) >= protocol.MaxOutcomeChannelDefinitionsLength {
+		removals = slices.DeleteFunc(removals, func(id llotypes.ChannelID) bool { _, ok := dropped[id]; return ok })
+		changes = slices.DeleteFunc(changes, func(c protocol.ChannelChange) bool { _, ok := dropped[c.ChannelID]; return ok })
+		clear(defs)
+		maps.Copy(defs, committed)
+	}
+}
+
+// applyChannelChanges applies the removals, then the changes that fit the
+// limits and budgets, to defs.
+func applyChannelChanges(codecs map[llotypes.ReportFormat]protocol.ReportCodec, cache *protocol.ChannelAnalysisCache, defs llotypes.ChannelDefinitions, removals []llotypes.ChannelID, changes []protocol.ChannelChange) {
+	for _, id := range removals {
+		delete(defs, id)
+	}
+	additions := 0
+	for i, c := range changes {
+		if prev, exists := defs[c.ChannelID]; exists {
+			changes[i].Prev = &prev
+		} else {
+			changes[i].Prev = nil
+			additions++
+		}
+	}
+	if len(changes) == 0 {
+		return
+	}
+	budget := protocol.NewChannelDefinitionsBudget(codecs, defs, cache)
+	// Changes that each passed verification as one vote are applied together
+	// when the result fits. One at a time, a swap such as two channels moving
+	// to a new stream at the stream ID limit can't pass in any order, and
+	// the same votes would be skipped every round.
+	if len(defs)+additions <= protocol.MaxOutcomeChannelDefinitionsLength && budget.ReplaceAll(changes) {
+		for _, c := range changes {
+			defs[c.ChannelID] = c.Next
+		}
+		return
+	}
+	for _, c := range changes {
+		if c.Prev == nil && len(defs) >= protocol.MaxOutcomeChannelDefinitionsLength {
 			// Skip additions beyond the cap; a replacement of an existing channel is still fine.
 			continue
 		}
-		var replaced *llotypes.ChannelDefinition
-		if exists {
-			replaced = &prev
-		}
-		if !budget.Replace(defWithID.ChannelID, replaced, defWithID.ChannelDefinition) {
+		if !budget.Replace(c.ChannelID, c.Prev, c.Next) {
 			// Skip changes that grow the set past a whole-set budget; they are
 			// voted on again in later rounds.
 			continue
 		}
-		defs[defWithID.ChannelID] = defWithID.ChannelDefinition
+		defs[c.ChannelID] = c.Next
 	}
+}
+
+// splitBackfillChanges returns the channels whose change, applied without the
+// rest of its group, leaves a live backfill that no longer matches its target.
+// Votes pass channel by channel and the cap and budgets skip changes one at a
+// time, so a backfill's change can pass while the target change it needs is
+// contested, split between versions or skipped, and a target's change can
+// pass without the backfill changes it needs. Oracles reading two revisions
+// of the source can also each pass one side of a pair. No single source holds
+// a live backfill that doesn't match its target, since admission refuses it.
+// Leaving out the backfill's change, or else its target's, keeps the pair as
+// it was; the rest of the group is voted on again in later rounds.
+func splitBackfillChanges(committed, defs llotypes.ChannelDefinitions) map[llotypes.ChannelID]struct{} {
+	changed := func(id llotypes.ChannelID) bool {
+		prev, was := committed[id]
+		next, is := defs[id]
+		return was != is || (was && !prev.Equals(next))
+	}
+	dropped := map[llotypes.ChannelID]struct{}{}
+	for id, cd := range defs {
+		if cd.Tombstone || cd.ReportFormat != llotypes.ReportFormatHistoryBackfill {
+			continue
+		}
+		opts, err := protocol.ParseHistoryBackfillOpts(cd.Opts)
+		if err != nil {
+			continue
+		}
+		target := opts.TargetChannelID
+		if matchesTarget(cd, target, defs) {
+			continue
+		}
+		switch {
+		case changed(id):
+			dropped[id] = struct{}{}
+		case changed(target) && matchesTarget(cd, target, committed):
+			dropped[target] = struct{}{}
+		}
+	}
+	return dropped
+}
+
+// matchesTarget reports whether target in defs is one admission accepts for
+// backfill. The target's kind counts as well as its streams: a backfill of a
+// backfill matches its streams but can't be encoded.
+func matchesTarget(backfill llotypes.ChannelDefinition, target llotypes.ChannelID, defs llotypes.ChannelDefinitions) bool {
+	t, ok := defs[target]
+	if !ok {
+		return false
+	}
+	single := llotypes.ChannelDefinitions{target: t}
+	return protocol.ValidateHistoryBackfillAgainstDefinitions(backfill, single, 0) == nil &&
+		protocol.ValidateHistoryBackfillTarget(backfill, single) == nil
 }
 
 // aggregate computes stream aggregates for all non-tombstone, non-backfill
