@@ -75,6 +75,9 @@ type Plugin struct {
 	// through a read-only view, so peers cannot evict them. May be nil, in
 	// which case nothing is memoized.
 	ChannelAnalysisCache *protocol.ChannelAnalysisCache
+	// voteVerdicts memoizes ValidateObservation's verdict on each distinct
+	// channel vote. May be nil, in which case every vote is verified.
+	voteVerdicts *voteVerdicts
 
 	// ExpressionPins keeps the expressions this instance evaluates in the
 	// shared analysis cache, so expressions analyzed for admission and peer
@@ -810,8 +813,17 @@ func (p *Plugin) ValidateObservation(ctx context.Context, seqNr uint64, _ ocrtyp
 	if err != nil {
 		return fmt.Errorf("failed to load KV state for channel definition validation: %w", err)
 	}
-	if err := p.channelVoteVerdict(state.channelDefinitions, observation.RemoveChannelIDs, observation.UpdateChannelDefinitions); err != nil {
-		return fmt.Errorf("UpdateChannelDefinitions is invalid: %w", err)
+	key, err := voteVerdictKeyFor(state.channelStateSeqNr, observation.RemoveChannelIDs, observation.UpdateChannelDefinitions)
+	if err != nil {
+		return err
+	}
+	verdict, ok := p.voteVerdicts.get(key)
+	if !ok {
+		verdict = p.channelVoteVerdict(state.channelDefinitions, observation.RemoveChannelIDs, observation.UpdateChannelDefinitions)
+		p.voteVerdicts.put(key, verdict)
+	}
+	if verdict != nil {
+		return fmt.Errorf("UpdateChannelDefinitions is invalid: %w", verdict)
 	}
 	return nil
 }
