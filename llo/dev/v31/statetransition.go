@@ -293,6 +293,7 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 	support := supportVotesForEffectiveFormats(countSupportByFormat(codecSupport), effective)
 	out.ReportableChannelIDs = out.reportableChannels(p.DefaultMinReportIntervalNanoseconds, p.F, support, prev.opts, unreportable)
 	out.SigningFamilies = bundleableFamilies(support, p.F)
+	out.fitReportSlots(unreportable)
 	unreportable.log(p.Logger, "StateTransition", seqNr)
 	unreportable.count(p.DonID)
 
