@@ -146,6 +146,9 @@ message LLORetirementReportProto {
     repeated uint32 channelIDGaps = 2;
     repeated sint64 validAfterDeltas = 3;
     repeated uint32 historyBackfillIndexGaps = 4;
+    // The target channel of each history backfill, in the order of
+    // historyBackfillIndexGaps.
+    repeated uint32 historyBackfillTargets = 5;
 }
 
 message LLOStreamDefinition {
@@ -241,6 +244,18 @@ message LLOHotStateProto {
     // definitions in between. Records written before this field have none. For
     // those the next round selects the row again.
     repeated LLOChannelIDAndValidAfterNanosecondsProto reportedBackfillNanoseconds = 6;
+    // The channels whose watermark is a history backfill's, the last row it
+    // emitted, sorted ascending, and in historyBackfillTargets at the same
+    // position the channel each backfilled. Every other watermark is a live
+    // channel's, the end of the last window it reported. A watermark belongs
+    // to the channel as it was when the watermark was created: a channel
+    // defined otherwise since starts again, and a tombstone keeps it.
+    repeated uint32 historyBackfillChannelIDs = 7;
+    // Set by every writer of historyBackfillChannelIDs. A record without it
+    // predates the field: there each watermark is taken to belong to the
+    // channel's definition.
+    bool watermarkKinds = 8;
+    repeated uint32 historyBackfillTargets = 9;
 }
 
 // LLOBlobPayloadProto is the stream values blob a v31 observation references.
@@ -335,6 +350,8 @@ message LLOPrecursorProto {
     // with a watermark that were history backfills when the instance retired.
     // Only a retired precursor sets it, for the retirement report.
     repeated uint32 retiredHistoryBackfillChannelIDs = 10;
+    // The target channel of each, in the same order.
+    repeated uint32 retiredHistoryBackfillTargets = 11;
 }
 
 // LLOAggregatorColumnsProto holds one aggregator's precursor values. columns

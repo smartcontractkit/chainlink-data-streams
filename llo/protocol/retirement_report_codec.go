@@ -70,8 +70,9 @@ func (CompactRetirementReportCodec) Encode(report RetirementReport) ([]byte, err
 		// watermark exactly.
 		pb.ValidAfterDeltas[i] = int64(va - prev) //nolint:gosec // G115 wraps on purpose
 		prevID, prev = id, va
-		if _, ok := report.HistoryBackfill[id]; ok {
+		if target, ok := report.HistoryBackfill[id]; ok {
 			pb.HistoryBackfillIndexGaps = append(pb.HistoryBackfillIndexGaps, uint32(i-prevPos)) //nolint:gosec // G115 bounded by the channel count
+			pb.HistoryBackfillTargets = append(pb.HistoryBackfillTargets, target)
 			prevPos = i
 		}
 	}
@@ -117,7 +118,7 @@ func decodeCompactRetirementReport(b []byte) (RetirementReport, error) {
 	report := RetirementReport{
 		ProtocolVersion:       pb.ProtocolVersion,
 		ValidAfterNanoseconds: make(map[llotypes.ChannelID]uint64, count),
-		HistoryBackfill:       make(map[llotypes.ChannelID]struct{}, len(pb.HistoryBackfillIndexGaps)),
+		HistoryBackfill:       make(map[llotypes.ChannelID]llotypes.ChannelID, len(pb.HistoryBackfillIndexGaps)),
 	}
 	ids := make([]llotypes.ChannelID, count)
 	id, prev := uint64(0), uint64(0)
@@ -133,6 +134,9 @@ func decodeCompactRetirementReport(b []byte) (RetirementReport, error) {
 		prev += uint64(pb.ValidAfterDeltas[i]) //nolint:gosec // G115 wraps on purpose
 		report.ValidAfterNanoseconds[ids[i]] = prev
 	}
+	if len(pb.HistoryBackfillTargets) != len(pb.HistoryBackfillIndexGaps) {
+		return RetirementReport{}, fmt.Errorf("retirement report has %d history backfills and %d targets", len(pb.HistoryBackfillIndexGaps), len(pb.HistoryBackfillTargets))
+	}
 	pos := uint64(0)
 	for i, gap := range pb.HistoryBackfillIndexGaps {
 		if i > 0 && gap == 0 {
@@ -142,7 +146,7 @@ func decodeCompactRetirementReport(b []byte) (RetirementReport, error) {
 		if pos >= uint64(count) {
 			return RetirementReport{}, errors.New("retirement report history backfill position out of range")
 		}
-		report.HistoryBackfill[ids[pos]] = struct{}{}
+		report.HistoryBackfill[ids[pos]] = pb.HistoryBackfillTargets[i]
 	}
 	return report, nil
 }

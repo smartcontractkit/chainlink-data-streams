@@ -72,7 +72,7 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 		if err := writeChannelState(kvRW, seqNr, nil); err != nil {
 			return nil, err
 		}
-		if err := writeHotState(kvRW, 0, nil, nil, nil, nil, nil, p.Logger); err != nil {
+		if err := writeHotState(kvRW, 0, nil, nil, nil, nil, nil, nil, p.Logger); err != nil {
 			return nil, err
 		}
 		return p.encodePrecursor(precursor{LifeCycleStage: stage})
@@ -156,7 +156,11 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 		applyChannelVotes(p.ReportCodecs, p.ChannelAnalysisCache.ReadOnly(), pending, tally.removeChannelVotesByID, tally.updateChannelDefinitionsByHash, tally.updateChannelVotesByHash, p.F)
 	}
 
-	// validAfter.
+	// validAfter. Each watermark belongs to the channel as it was defined
+	// when the watermark was created, live or a backfill of one target (see
+	// LLOHotStateProto.historyBackfillChannelIDs), and moves as that channel
+	// moves.
+	out.backfillWatermarks = map[llotypes.ChannelID]llotypes.ChannelID{}
 	if promotedValidAfter != nil {
 		// Promotion round: seed validAfter solely from the predecessor's
 		// retirement report (gapless handover). Do NOT carry forward this
@@ -165,83 +169,135 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 		// they fall through to the new-channel loop below (validAfter = obsTs).
 		// This mirrors v30, which replaces ValidAfterNanoseconds wholesale with
 		// the report's map and skips carry-forward during promotion.
+		//
+		// A watermark keeps the channel the predecessor had, also for a channel
+		// this instance adds in this round, which takes effect in the next one.
+		// A report that doesn't say which channels were backfills (v3.0's)
+		// leaves it to the channel as this instance defines it now. v3.0 runs
+		// both kinds, and a live channel's watermark is a round time, which can
+		// also be the time of a backfill row: a channel defined here as a
+		// backfill can't tell whether its watermark is one of its rows, so it
+		// starts from its first row, which may repeat some. The other way
+		// round, a v3.0 backfill's row time read as a live watermark, can't be
+		// detected either: a channel must keep its kind across the upgrade from
+		// v3.0. A channel this instance doesn't define yet, or only as a
+		// tombstone, starts as a new one.
+		targets := validPredecessorRetirementReport.HistoryBackfill
 		for id, va := range promotedValidAfter {
-			// A watermark of the other kind of channel would make a backfill
-			// skip rows, or a live channel claim validity from an old row, so
-			// such a channel starts as a new one does. A report that does not
-			// say which channels were backfills is taken as it is.
-			if kinds := validPredecessorRetirementReport.HistoryBackfill; kinds != nil {
-				if cd, ok := effective[id]; ok {
-					_, wasBackfill := kinds[id]
-					if wasBackfill != (cd.ReportFormat == llotypes.ReportFormatHistoryBackfill) {
-						p.Logger.Warnw("Not carrying over a predecessor watermark: the channel was the other kind of channel", "channelID", id, "historyBackfill", wasBackfill)
-						continue
-					}
+			target, backfill := targets[id]
+			if targets == nil {
+				cd, ok := effective[id]
+				if !ok || cd.Tombstone {
+					continue
+				}
+				if target, backfill = backfillTarget(cd, prev.opts, id); backfill {
+					continue
 				}
 			}
 			out.ValidAfterNanoseconds[id] = p.boundPromotedValidAfter(seqNr, id, va, out.ObservationTimestampNanoseconds)
+			if backfill {
+				out.backfillWatermarks[id] = target
+			}
 		}
 	} else {
 		for channelID, prevValidAfter := range prev.validAfterNanoseconds {
-			if _, done := out.ValidAfterNanoseconds[channelID]; done {
+			if _, inEffect := effective[channelID]; !inEffect {
+				// Inherited at promotion for a channel this instance hasn't
+				// added yet: it waits for the channel unchanged, as v3.0 does
+				// while a successor ramps up. A removed channel's watermark
+				// went when the removal was agreed, below.
+				out.ValidAfterNanoseconds[channelID] = prevValidAfter
+				if target, ok := prev.backfillWatermarks[channelID]; ok {
+					out.backfillWatermarks[channelID] = target
+				}
 				continue
 			}
-			cd, stillInEffect := effective[channelID]
-			if !stillInEffect {
-				// A removal agreed in the previous round takes effect now: drop
-				// the watermark along with the channel.
+			target, backfill := prev.backfillWatermarks[channelID]
+			if prev.backfillWatermarks == nil {
+				target, backfill = backfillTarget(effective[channelID], prev.opts, channelID)
+			}
+			if !backfill {
+				if prevReportable(prev, channelID) {
+					// Previous round reported; advance to the previous observation timestamp.
+					out.ValidAfterNanoseconds[channelID] = prev.observationTimestampNs
+				} else {
+					out.ValidAfterNanoseconds[channelID] = prevValidAfter
+				}
 				continue
 			}
+			out.backfillWatermarks[channelID] = target
 			// A backfill that reported moves to the row it reported, whatever
 			// the channel is now: a vote agreed in the reporting round takes
-			// effect in this one. Moving a tombstone without a report format to
-			// the round's timestamp instead would skip every row after the
-			// reported one if the backfill came back.
+			// effect in this one.
 			if tsNanos, recorded := prev.reportedBackfill[channelID]; recorded && prevReportable(prev, channelID) {
 				out.ValidAfterNanoseconds[channelID] = tsNanos
 				continue
 			}
-			if cd.ReportFormat == llotypes.ReportFormatHistoryBackfill {
-				if prev.lifeCycleStage != protocol.LifeCycleStageProduction {
-					// The previous round was staging, so it emitted no backfill
-					// report (see isReportable) and the watermark must not move.
-					// Advancing it here would silently consume backfill
-					// observations that were never emitted.
-					out.ValidAfterNanoseconds[channelID] = prevValidAfter
-					continue
-				}
-				// Backfill: prevReportable and selection conditions must be met, or stays put.
-				out.ValidAfterNanoseconds[channelID] = prevValidAfter
-				if prevReportable(prev, channelID) {
-					// The record predates the reported rows and carries none, so
-					// select the row again, from this round's definitions.
-					if tsNanos, _, _, _, found := selectBackfillCandidate(effective, prev.validAfterNanoseconds, prev.observationTimestampNs, channelID, prev.opts); found {
-						out.ValidAfterNanoseconds[channelID] = tsNanos
-					}
-				}
+			out.ValidAfterNanoseconds[channelID] = prevValidAfter
+			if prev.lifeCycleStage != protocol.LifeCycleStageProduction {
+				// The previous round was staging, so it emitted no backfill
+				// report (see isReportable) and the watermark must not move.
+				// Advancing it here would silently consume backfill
+				// observations that were never emitted.
 				continue
 			}
 			if prevReportable(prev, channelID) {
-				// Previous round reported; advance to the previous observation timestamp.
-				out.ValidAfterNanoseconds[channelID] = prev.observationTimestampNs
-			} else {
-				out.ValidAfterNanoseconds[channelID] = prevValidAfter
+				// The record predates the reported rows and carries none, so
+				// select the row again, from this round's definitions.
+				if tsNanos, _, _, _, found := selectBackfillCandidate(effective, prev.validAfterNanoseconds, prev.observationTimestampNs, channelID, prev.opts); found {
+					out.ValidAfterNanoseconds[channelID] = tsNanos
+				}
 			}
+		}
+	}
+	// A channel defined otherwise than when its watermark was created would
+	// read it wrongly: a live report would claim validity from an old row, and
+	// a backfill would skip the rows of its new target before the watermark.
+	// It starts again as a new channel instead, below; a backfill then emits
+	// its rows from the first, which may repeat some. A tombstone keeps the
+	// watermark, whatever format it names or if it names none: it doesn't
+	// report, and the channel may come back as it was.
+	for channelID := range out.ValidAfterNanoseconds {
+		cd, ok := effective[channelID]
+		if !ok || cd.Tombstone {
+			continue
+		}
+		target, backfill := backfillTarget(cd, prev.opts, channelID)
+		was, wasBackfill := out.backfillWatermarks[channelID]
+		if backfill != wasBackfill || target != was {
+			p.Logger.Infow("Channel redefined; starting it as a new channel", "channelID", channelID, "historyBackfill", backfill, "targetChannelID", target)
+			delete(out.ValidAfterNanoseconds, channelID)
+			delete(out.backfillWatermarks, channelID)
 		}
 	}
 	// A channel added in a previous round becomes effective now and gets its
 	// first watermark, which keeps it unreportable for this round.
 	for channelID, cd := range effective {
 		if _, ok := out.ValidAfterNanoseconds[channelID]; !ok {
-			if cd.ReportFormat == llotypes.ReportFormatHistoryBackfill {
+			if target, backfill := backfillTarget(cd, prev.opts, channelID); backfill {
 				// New backfill channel: watermark starts at 0 (before any observation).
 				out.ValidAfterNanoseconds[channelID] = 0
+				out.backfillWatermarks[channelID] = target
 			} else {
 				// New channel; becomes reportable in later rounds.
 				out.ValidAfterNanoseconds[channelID] = out.ObservationTimestampNanoseconds
 			}
 		}
 	}
+
+	// A removal agreed this round drops the channel's watermark with it, so a
+	// later channel of that ID starts as new. Honest oracles vote to remove
+	// only a tombstone in effect, and a removal needs f+1 votes, so the
+	// channel doesn't report this round either way.
+	if pending != nil {
+		for channelID := range effective {
+			if _, kept := pending[channelID]; !kept {
+				delete(out.ValidAfterNanoseconds, channelID)
+				delete(out.backfillWatermarks, channelID)
+			}
+		}
+	}
+	capInheritedWatermarks(out.ValidAfterNanoseconds, out.backfillWatermarks, effective)
 
 	// Stream history: derive the depth each (stream, aggregator) pair needs from
 	// the (replicated) channel definitions and their expressions, then set it on
@@ -340,7 +396,7 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 	// After telemetry, which reports every aggregate.
 	out.StreamAggregates = out.reportedAggregates(prev.opts)
 	if out.LifeCycleStage == protocol.LifeCycleStageRetired {
-		out.RetiredHistoryBackfill = historyBackfillsWithWatermarks(effective, out.ValidAfterNanoseconds)
+		out.RetiredHistoryBackfill = out.backfillWatermarks
 	}
 	return p.encodePrecursor(out)
 }
@@ -355,36 +411,53 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 // The round that retires runs the full transition, which settles any channel
 // change agreed before it. Every later round reads the same watermarks.
 func (p *Plugin) retiredStateTransition(r ocr3_1types.KeyValueStateReader) (ocr3_1types.ReportsPlusPrecursor, error) {
-	validAfter, err := readValidAfter(r)
+	validAfter, backfills, err := readValidAfter(r)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load KV state: %w", err)
 	}
-	// The definitions are frozen once retired, so after the first retired
-	// round the channel cache holds them.
-	cold, err := loadColdKVState(r, p.ChannelCache)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load KV state: %w", err)
+	if backfills == nil {
+		// The record predates watermark kinds. The definitions are frozen once
+		// retired, so after the first retired round the channel cache holds
+		// them.
+		cold, err := loadColdKVState(r, p.ChannelCache)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load KV state: %w", err)
+		}
+		backfills = historyBackfillsWithWatermarks(cold.channelDefinitions, cold.opts, validAfter)
 	}
 	return p.encodePrecursor(precursor{
 		LifeCycleStage:         protocol.LifeCycleStageRetired,
 		ValidAfterNanoseconds:  validAfter,
-		RetiredHistoryBackfill: historyBackfillsWithWatermarks(cold.channelDefinitions, validAfter),
+		RetiredHistoryBackfill: backfills,
 	})
 }
 
 // historyBackfillsWithWatermarks returns the channels of defs with a
-// watermark whose definition is a history backfill, nil if none is.
-func historyBackfillsWithWatermarks(defs llotypes.ChannelDefinitions, validAfter map[llotypes.ChannelID]uint64) map[llotypes.ChannelID]struct{} {
-	var backfills map[llotypes.ChannelID]struct{}
+// watermark whose definition is a history backfill, with their targets.
+func historyBackfillsWithWatermarks(defs llotypes.ChannelDefinitions, opts *protocol.OptsCache, validAfter map[llotypes.ChannelID]uint64) map[llotypes.ChannelID]llotypes.ChannelID {
+	backfills := map[llotypes.ChannelID]llotypes.ChannelID{}
 	for id, cd := range defs {
-		if _, ok := validAfter[id]; ok && cd.ReportFormat == llotypes.ReportFormatHistoryBackfill {
-			if backfills == nil {
-				backfills = map[llotypes.ChannelID]struct{}{}
+		if _, ok := validAfter[id]; ok {
+			if target, backfill := backfillTarget(cd, opts, id); backfill {
+				backfills[id] = target
 			}
-			backfills[id] = struct{}{}
 		}
 	}
 	return backfills
+}
+
+// backfillTarget returns the channel cd backfills, and false if cd isn't a
+// history backfill. Opts that don't parse give target 0: such a channel can't
+// report, and if it is fixed it starts again.
+func backfillTarget(cd llotypes.ChannelDefinition, opts *protocol.OptsCache, id llotypes.ChannelID) (llotypes.ChannelID, bool) {
+	if cd.ReportFormat != llotypes.ReportFormatHistoryBackfill {
+		return 0, false
+	}
+	o, err := protocol.GetHistoryBackfillOpts(opts, cd, id)
+	if err != nil {
+		return 0, true
+	}
+	return o.TargetChannelID, true
 }
 
 // encodePrecursor encodes the round's precursor and records its sizes.
@@ -1084,7 +1157,7 @@ func (p *Plugin) flushKV(
 
 	// Reportability is persisted so the next round can advance validAfter
 	// faithfully (see prevReportable).
-	return writeHotState(kvRW, out.ObservationTimestampNanoseconds, out.ValidAfterNanoseconds, out.ReportableChannelIDs, reportedBackfill, carryForward, recentAgreedTimestamps, p.Logger)
+	return writeHotState(kvRW, out.ObservationTimestampNanoseconds, out.ValidAfterNanoseconds, out.backfillWatermarks, out.ReportableChannelIDs, reportedBackfill, carryForward, recentAgreedTimestamps, p.Logger)
 }
 
 // channelDefinitionsChanged reports whether the channel set or any individual
@@ -1320,4 +1393,29 @@ func sortChannelIDs(cids []llotypes.ChannelID) {
 // concurrently.
 func cloneChannelDefinitions(in llotypes.ChannelDefinitions) llotypes.ChannelDefinitions {
 	return protocol.CloneChannelDefinitions(in)
+}
+
+// capInheritedWatermarks bounds the watermarks kept for channels not in
+// effect, inherited at promotion, so that this instance's retirement report
+// stays within what a successor decodes. Along a chain of handovers each
+// instance would otherwise hand over its own channels plus every one it
+// inherited. The highest IDs go first, so every oracle drops the same ones.
+func capInheritedWatermarks(validAfter map[llotypes.ChannelID]uint64, backfills map[llotypes.ChannelID]llotypes.ChannelID, effective llotypes.ChannelDefinitions) {
+	excess := len(validAfter) - protocol.MaxRetirementReportChannels
+	if excess <= 0 {
+		return
+	}
+	// A channel removed this round is in effect without a watermark, so
+	// there can be more channels in effect than watermarks.
+	inherited := make([]llotypes.ChannelID, 0, max(len(validAfter)-len(effective), 0))
+	for id := range validAfter {
+		if _, ok := effective[id]; !ok {
+			inherited = append(inherited, id)
+		}
+	}
+	slices.Sort(inherited)
+	for _, id := range inherited[max(len(inherited)-excess, 0):] {
+		delete(validAfter, id)
+		delete(backfills, id)
+	}
 }

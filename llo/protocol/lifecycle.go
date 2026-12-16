@@ -28,11 +28,11 @@ type RetirementReport struct {
 	// Carries validity time stamps between protocol instances to ensure there
 	// are no gaps
 	ValidAfterNanoseconds map[llotypes.ChannelID]uint64
-	// HistoryBackfill holds the channels of ValidAfterNanoseconds that were
+	// HistoryBackfill maps the channels of ValidAfterNanoseconds that were
 	// history backfills, whose watermark is the last row emitted rather than
-	// the end of a reported window. It is nil when the report does not say:
-	// JSON reports, which v30 writes, predate it.
-	HistoryBackfill map[llotypes.ChannelID]struct{} `json:"-"`
+	// the end of a reported window, to the channel each backfilled. It is nil
+	// when the report does not say: JSON reports, which v30 writes, predate it.
+	HistoryBackfill map[llotypes.ChannelID]llotypes.ChannelID `json:"-"`
 }
 
 // SameContents reports whether r and o hand over the same watermarks and

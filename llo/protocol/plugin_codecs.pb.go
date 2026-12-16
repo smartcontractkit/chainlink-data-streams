@@ -696,8 +696,11 @@ type LLORetirementReportProto struct {
 	ChannelIDGaps            []uint32               `protobuf:"varint,2,rep,packed,name=channelIDGaps,proto3" json:"channelIDGaps,omitempty"`
 	ValidAfterDeltas         []int64                `protobuf:"zigzag64,3,rep,packed,name=validAfterDeltas,proto3" json:"validAfterDeltas,omitempty"`
 	HistoryBackfillIndexGaps []uint32               `protobuf:"varint,4,rep,packed,name=historyBackfillIndexGaps,proto3" json:"historyBackfillIndexGaps,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// The target channel of each history backfill, in the order of
+	// historyBackfillIndexGaps.
+	HistoryBackfillTargets []uint32 `protobuf:"varint,5,rep,packed,name=historyBackfillTargets,proto3" json:"historyBackfillTargets,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *LLORetirementReportProto) Reset() {
@@ -754,6 +757,13 @@ func (x *LLORetirementReportProto) GetValidAfterDeltas() []int64 {
 func (x *LLORetirementReportProto) GetHistoryBackfillIndexGaps() []uint32 {
 	if x != nil {
 		return x.HistoryBackfillIndexGaps
+	}
+	return nil
+}
+
+func (x *LLORetirementReportProto) GetHistoryBackfillTargets() []uint32 {
+	if x != nil {
+		return x.HistoryBackfillTargets
 	}
 	return nil
 }
@@ -1313,8 +1323,20 @@ type LLOHotStateProto struct {
 	// definitions in between. Records written before this field have none. For
 	// those the next round selects the row again.
 	ReportedBackfillNanoseconds []*LLOChannelIDAndValidAfterNanosecondsProto `protobuf:"bytes,6,rep,name=reportedBackfillNanoseconds,proto3" json:"reportedBackfillNanoseconds,omitempty"`
-	unknownFields               protoimpl.UnknownFields
-	sizeCache                   protoimpl.SizeCache
+	// The channels whose watermark is a history backfill's, the last row it
+	// emitted, sorted ascending, and in historyBackfillTargets at the same
+	// position the channel each backfilled. Every other watermark is a live
+	// channel's, the end of the last window it reported. A watermark belongs
+	// to the channel as it was when the watermark was created: a channel
+	// defined otherwise since starts again, and a tombstone keeps it.
+	HistoryBackfillChannelIDs []uint32 `protobuf:"varint,7,rep,packed,name=historyBackfillChannelIDs,proto3" json:"historyBackfillChannelIDs,omitempty"`
+	// Set by every writer of historyBackfillChannelIDs. A record without it
+	// predates the field: there each watermark is taken to belong to the
+	// channel's definition.
+	WatermarkKinds         bool     `protobuf:"varint,8,opt,name=watermarkKinds,proto3" json:"watermarkKinds,omitempty"`
+	HistoryBackfillTargets []uint32 `protobuf:"varint,9,rep,packed,name=historyBackfillTargets,proto3" json:"historyBackfillTargets,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *LLOHotStateProto) Reset() {
@@ -1385,6 +1407,27 @@ func (x *LLOHotStateProto) GetRecentAgreedTimestampsNanoseconds() []uint64 {
 func (x *LLOHotStateProto) GetReportedBackfillNanoseconds() []*LLOChannelIDAndValidAfterNanosecondsProto {
 	if x != nil {
 		return x.ReportedBackfillNanoseconds
+	}
+	return nil
+}
+
+func (x *LLOHotStateProto) GetHistoryBackfillChannelIDs() []uint32 {
+	if x != nil {
+		return x.HistoryBackfillChannelIDs
+	}
+	return nil
+}
+
+func (x *LLOHotStateProto) GetWatermarkKinds() bool {
+	if x != nil {
+		return x.WatermarkKinds
+	}
+	return false
+}
+
+func (x *LLOHotStateProto) GetHistoryBackfillTargets() []uint32 {
+	if x != nil {
+		return x.HistoryBackfillTargets
 	}
 	return nil
 }
@@ -1639,8 +1682,10 @@ type LLOPrecursorProto struct {
 	// with a watermark that were history backfills when the instance retired.
 	// Only a retired precursor sets it, for the retirement report.
 	RetiredHistoryBackfillChannelIDs []uint32 `protobuf:"varint,10,rep,packed,name=retiredHistoryBackfillChannelIDs,proto3" json:"retiredHistoryBackfillChannelIDs,omitempty"`
-	unknownFields                    protoimpl.UnknownFields
-	sizeCache                        protoimpl.SizeCache
+	// The target channel of each, in the same order.
+	RetiredHistoryBackfillTargets []uint32 `protobuf:"varint,11,rep,packed,name=retiredHistoryBackfillTargets,proto3" json:"retiredHistoryBackfillTargets,omitempty"`
+	unknownFields                 protoimpl.UnknownFields
+	sizeCache                     protoimpl.SizeCache
 }
 
 func (x *LLOPrecursorProto) Reset() {
@@ -1739,6 +1784,13 @@ func (x *LLOPrecursorProto) GetSigningFamilies() []uint32 {
 func (x *LLOPrecursorProto) GetRetiredHistoryBackfillChannelIDs() []uint32 {
 	if x != nil {
 		return x.RetiredHistoryBackfillChannelIDs
+	}
+	return nil
+}
+
+func (x *LLOPrecursorProto) GetRetiredHistoryBackfillTargets() []uint32 {
+	if x != nil {
+		return x.RetiredHistoryBackfillTargets
 	}
 	return nil
 }
@@ -1956,12 +2008,13 @@ const file_plugin_codecs_proto_rawDesc = "" +
 	"\ttombstone\x18\x04 \x01(\bR\ttombstone\x12\x16\n" +
 	"\x06source\x18\x05 \x01(\rR\x06source\x126\n" +
 	"\x16disableNilStreamValues\x18\x06 \x01(\bR\x16disableNilStreamValues\x12$\n" +
-	"\rsigningScheme\x18\a \x01(\tR\rsigningScheme\"\xd2\x01\n" +
+	"\rsigningScheme\x18\a \x01(\tR\rsigningScheme\"\x8a\x02\n" +
 	"\x18LLORetirementReportProto\x12(\n" +
 	"\x0fprotocolVersion\x18\x01 \x01(\rR\x0fprotocolVersion\x12$\n" +
 	"\rchannelIDGaps\x18\x02 \x03(\rR\rchannelIDGaps\x12*\n" +
 	"\x10validAfterDeltas\x18\x03 \x03(\x12R\x10validAfterDeltas\x12:\n" +
-	"\x18historyBackfillIndexGaps\x18\x04 \x03(\rR\x18historyBackfillIndexGaps\"Q\n" +
+	"\x18historyBackfillIndexGaps\x18\x04 \x03(\rR\x18historyBackfillIndexGaps\x126\n" +
+	"\x16historyBackfillTargets\x18\x05 \x03(\rR\x16historyBackfillTargets\"Q\n" +
 	"\x13LLOStreamDefinition\x12\x1a\n" +
 	"\bstreamID\x18\x01 \x01(\rR\bstreamID\x12\x1e\n" +
 	"\n" +
@@ -1998,14 +2051,17 @@ const file_plugin_codecs_proto_rawDesc = "" +
 	"aggregator\x18\x03 \x01(\rR\n" +
 	"aggregator\"j\n" +
 	"\x14LLOChannelStateProto\x12R\n" +
-	"\x12channelDefinitions\x18\x01 \x03(\v2\".v1.LLOChannelIDAndDefinitionProtoR\x12channelDefinitions\"\xf8\x03\n" +
+	"\x12channelDefinitions\x18\x01 \x03(\v2\".v1.LLOChannelIDAndDefinitionProtoR\x12channelDefinitions\"\x96\x05\n" +
 	"\x10LLOHotStateProto\x12H\n" +
 	"\x1fobservationTimestampNanoseconds\x18\x01 \x01(\x04R\x1fobservationTimestampNanoseconds\x12c\n" +
 	"\x15validAfterNanoseconds\x18\x02 \x03(\v2-.v1.LLOChannelIDAndValidAfterNanosecondsProtoR\x15validAfterNanoseconds\x122\n" +
 	"\x14reportableChannelIDs\x18\x03 \x03(\rR\x14reportableChannelIDs\x12B\n" +
 	"\x10streamAggregates\x18\x04 \x03(\v2\x16.v1.LLOStreamAggregateR\x10streamAggregates\x12L\n" +
 	"!recentAgreedTimestampsNanoseconds\x18\x05 \x03(\x04R!recentAgreedTimestampsNanoseconds\x12o\n" +
-	"\x1breportedBackfillNanoseconds\x18\x06 \x03(\v2-.v1.LLOChannelIDAndValidAfterNanosecondsProtoR\x1breportedBackfillNanoseconds\"\xa7\x02\n" +
+	"\x1breportedBackfillNanoseconds\x18\x06 \x03(\v2-.v1.LLOChannelIDAndValidAfterNanosecondsProtoR\x1breportedBackfillNanoseconds\x12<\n" +
+	"\x19historyBackfillChannelIDs\x18\a \x03(\rR\x19historyBackfillChannelIDs\x12&\n" +
+	"\x0ewatermarkKinds\x18\b \x01(\bR\x0ewatermarkKinds\x126\n" +
+	"\x16historyBackfillTargets\x18\t \x03(\rR\x16historyBackfillTargets\"\xa7\x02\n" +
 	"\x13LLOBlobPayloadProto\x12(\n" +
 	"\x0fcycleStartSeqNr\x18\x01 \x01(\x04R\x0fcycleStartSeqNr\x12M\n" +
 	"\fstreamValues\x18\x02 \x03(\v2).v1.LLOBlobPayloadProto.StreamValuesEntryR\fstreamValues\x12B\n" +
@@ -2024,7 +2080,7 @@ const file_plugin_codecs_proto_rawDesc = "" +
 	"\x0eescapedLengths\x18\b \x03(\x11R\x0eescapedLengths\x12,\n" +
 	"\x11escapedMagnitudes\x18\t \x01(\fR\x11escapedMagnitudes\x12(\n" +
 	"\x0ftimestampDeltas\x18\n" +
-	" \x03(\x12R\x0ftimestampDeltas\"\xde\x04\n" +
+	" \x03(\x12R\x0ftimestampDeltas\"\xa4\x05\n" +
 	"\x11LLOPrecursorProto\x12&\n" +
 	"\x0elifeCycleStage\x18\x01 \x01(\tR\x0elifeCycleStage\x12H\n" +
 	"\x1fobservationTimestampNanoseconds\x18\x02 \x01(\x04R\x1fobservationTimestampNanoseconds\x12U\n" +
@@ -2036,7 +2092,8 @@ const file_plugin_codecs_proto_rawDesc = "" +
 	"\x10validAfterDeltas\x18\b \x03(\x12R\x10validAfterDeltas\x12(\n" +
 	"\x0fsigningFamilies\x18\t \x03(\rR\x0fsigningFamilies\x12J\n" +
 	" retiredHistoryBackfillChannelIDs\x18\n" +
-	" \x03(\rR retiredHistoryBackfillChannelIDs\"v\n" +
+	" \x03(\rR retiredHistoryBackfillChannelIDs\x12D\n" +
+	"\x1dretiredHistoryBackfillTargets\x18\v \x03(\rR\x1dretiredHistoryBackfillTargets\"v\n" +
 	"\x19LLOAggregatorColumnsProto\x12\x1e\n" +
 	"\n" +
 	"aggregator\x18\x01 \x01(\rR\n" +

@@ -2526,6 +2526,7 @@ func Test_StateTransition_BackfillValidAfterRequiresPreviousReport(t *testing.T)
 			require.NoError(t, writeChannelState(kv, 1, tc.defs))
 			require.NoError(t, writeHotState(kv, tenSec,
 				map[llotypes.ChannelID]uint64{targetCID: tenSec, backfillCID: 0},
+				map[llotypes.ChannelID]llotypes.ChannelID{backfillCID: targetCID},
 				nil,
 				nil,
 				nil, nil, logger.Test(t)))
@@ -2613,6 +2614,7 @@ func Test_StateTransition_BackfillRowsReplaced(t *testing.T) {
 			require.NoError(t, writeChannelState(kv, 1, llotypes.ChannelDefinitions{targetCID: targetCD, backfillCID: backfillRows(1, 2, 3)}))
 			require.NoError(t, writeHotState(kv, tenSec,
 				map[llotypes.ChannelID]uint64{targetCID: tenSec, backfillCID: 0},
+				map[llotypes.ChannelID]llotypes.ChannelID{backfillCID: targetCID},
 				nil, nil, nil, nil, logger.Test(t)))
 
 			votes := tc.votes
@@ -2685,6 +2687,60 @@ func Test_StateTransition_BackfillAdvancesFromRecordWithoutReportedRows(t *testi
 
 	// The round reports row 5 and records it.
 	require.Equal(t, map[llotypes.ChannelID]uint64{backfillCID: 5 * uint64(time.Second)}, readHotStateForTest(t, kv).reportedBackfill)
+}
+
+// A watermark belongs to the channel as it was when the watermark was
+// created. A channel redefined as another kind, or as a backfill of another
+// target, starts again; a tombstone keeps the watermark.
+func Test_StateTransition_RedefinedChannelStartsAgain(t *testing.T) {
+	const (
+		targetCID  = llotypes.ChannelID(10)
+		otherCID   = llotypes.ChannelID(11)
+		channelCID = llotypes.ChannelID(20)
+		tenSec     = uint64(10_000_000_000)
+		fourSec    = uint64(4_000_000_000)
+		roundTs    = tenSec + uint64(time.Second)
+	)
+	live := llotypes.ChannelDefinition{ReportFormat: llotypes.ReportFormatJSON, Streams: []llotypes.Stream{{StreamID: 100, Aggregator: llotypes.AggregatorMedian}}}
+	backfillOf := func(target llotypes.ChannelID) llotypes.ChannelDefinition {
+		cd := backfillRows(4, 5, 6)
+		cd.Opts = []byte(strings.Replace(string(cd.Opts), `"targetChannelId":10`, fmt.Sprintf(`"targetChannelId":%d`, target), 1))
+		return cd
+	}
+	backfill := map[llotypes.ChannelID]llotypes.ChannelID{channelCID: targetCID}
+	for _, tc := range []struct {
+		name       string
+		watermark  uint64
+		backfills  map[llotypes.ChannelID]llotypes.ChannelID
+		now        llotypes.ChannelDefinition
+		validAfter uint64
+	}{
+		{"same backfill keeps its row", fourSec, backfill, backfillOf(targetCID), fourSec},
+		{"retargeted backfill starts at its first row", fourSec, backfill, backfillOf(otherCID), 0},
+		{"backfill turned live starts now", fourSec, backfill, live, roundTs},
+		{"live turned backfill starts at its first row", tenSec, nil, backfillOf(targetCID), 0},
+		{"tombstone without a format keeps the row", fourSec, backfill, llotypes.ChannelDefinition{Tombstone: true}, fourSec},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := testPlugin(t)
+			kv := newMemKV()
+			require.NoError(t, writeLifecycle(kv, protocol.LifeCycleStageProduction))
+			require.NoError(t, writeChannelState(kv, 1, llotypes.ChannelDefinitions{targetCID: live, otherCID: live, channelCID: tc.now}))
+			require.NoError(t, writeHotState(kv, tenSec,
+				map[llotypes.ChannelID]uint64{targetCID: tenSec, otherCID: tenSec, channelCID: tc.watermark},
+				tc.backfills, nil, nil, nil, nil, logger.Test(t)))
+
+			aos := make([]ocrtypes.AttributedObservation, 4)
+			for i := range aos {
+				aos[i] = ao(i, mustEncodeObs(t, Observation{ObservationTimestampNanoseconds: roundTs}))
+			}
+			precursorBytes, err := p.StateTransition(tests.Context(t), 2, ocrtypes.AttributedQuery{}, aos, kv, testBlobs)
+			require.NoError(t, err)
+			out, err := decodePrecursor(precursorBytes)
+			require.NoError(t, err)
+			require.Equal(t, tc.validAfter, out.ValidAfterNanoseconds[channelCID])
+		})
+	}
 }
 
 // readHotStateForTest decodes the r/agg record written by the last round.
