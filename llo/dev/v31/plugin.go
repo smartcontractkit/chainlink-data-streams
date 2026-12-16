@@ -407,6 +407,13 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 	if len(held) > 0 {
 		p.Logger.Debugw("Holding back channel updates that would fail verification without channels outside this vote", "channelIDs", sortedChannelIDSet(held))
 	}
+	if len(updates) == 0 {
+		// The same inputs give the same empty vote every round, so the
+		// desired set will not be reached unless it changes.
+		if pending := protocol.ChangedChannelIDs(state.channelDefinitions, admissible); len(pending) > 0 {
+			p.Logger.Errorw("ChannelDefinitionCache.Definitions has channel changes no vote can carry, such as changes that must be voted together but do not fit in one observation; add them under new channel IDs instead", "channelIDs", sortedChannelIDSet(pending))
+		}
+	}
 	obs.UpdateChannelDefinitions = updates
 }
 
@@ -424,17 +431,25 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 // channel back lets the rest of the batch through. A later round votes it in
 // together with its target.
 //
-// When the check finds a problem it cannot attribute to one of the updates,
-// such as a committed channel the updates break, every update is held back.
+// A committed backfill that fails once the vote applies is attributed to the
+// update of its target. channelUpdateVotes votes such a target together with
+// its backfills, but one of them can still be held back, for instance when it
+// now targets a channel the vote does not carry. When the check finds a
+// problem it cannot attribute to one of the updates, every update is held
+// back.
 func verifiableChannelUpdates(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed llotypes.ChannelDefinitions, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache) (llotypes.ChannelDefinitions, map[llotypes.ChannelID]struct{}) {
 	held := map[llotypes.ChannelID]struct{}{}
 	for len(updates) > 0 {
 		failing, err := checkChannelVote(codecs, committed, removals, updates, cache)
 		if err != nil {
-			for id := range updates {
-				held[id] = struct{}{}
+			breaking := targetsOfBroken(committed, updates, err)
+			if len(breaking) == 0 {
+				for id := range updates {
+					held[id] = struct{}{}
+				}
+				return llotypes.ChannelDefinitions{}, held
 			}
-			return llotypes.ChannelDefinitions{}, held
+			maps.Copy(failing, breaking)
 		}
 		if len(failing) == 0 {
 			return updates, held
@@ -493,12 +508,46 @@ func checkChannelVote(codecs map[llotypes.ReportFormat]protocol.ReportCodec, com
 	}
 	if len(broken) > 0 {
 		sortChannelIDs(broken)
-		return failing, fmt.Errorf("committed channels %v fail verification once the vote applies", broken)
+		return failing, brokenChannelsError{broken}
 	}
 	if setErr != nil && beforeSetErr == nil {
 		return failing, setErr
 	}
 	return failing, nil
+}
+
+// brokenChannelsError is checkChannelVote's finding that committed channels
+// fail verification only once the vote applies.
+type brokenChannelsError struct{ channelIDs []llotypes.ChannelID }
+
+func (e brokenChannelsError) Error() string {
+	return fmt.Sprintf("committed channels %v fail verification once the vote applies", e.channelIDs)
+}
+
+// targetsOfBroken returns the updated targets of the committed backfills err
+// names, or nil unless err is a brokenChannelsError whose every channel is
+// such a backfill.
+func targetsOfBroken(committed, updates llotypes.ChannelDefinitions, err error) map[llotypes.ChannelID]struct{} {
+	var broken brokenChannelsError
+	if !errors.As(err, &broken) {
+		return nil
+	}
+	targets := make(map[llotypes.ChannelID]struct{}, len(broken.channelIDs))
+	for _, id := range broken.channelIDs {
+		cd := committed[id]
+		if cd.ReportFormat != llotypes.ReportFormatHistoryBackfill {
+			return nil
+		}
+		opts, err := protocol.ParseHistoryBackfillOpts(cd.Opts)
+		if err != nil {
+			return nil
+		}
+		if _, updated := updates[opts.TargetChannelID]; !updated {
+			return nil
+		}
+		targets[opts.TargetChannelID] = struct{}{}
+	}
+	return targets
 }
 
 // channelVoteVerdict returns ValidateObservation's verdict on a vote. It is
@@ -570,29 +619,135 @@ func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.Repo
 }
 
 // channelUpdateVotes returns the channels in expected that are new or changed
-// against committed, in channel ID order, up to
-// MaxObservationUpdateChannelDefinitionsLength channels and
-// maxObservationUpdateChannelDefinitionsBytes encoded bytes. Admission bounds
-// a single definition well below the byte budget, so the first change always
-// fits, and the rest are voted on in later rounds.
+// against committed, up to MaxObservationUpdateChannelDefinitionsLength
+// channels and maxObservationUpdateChannelDefinitionsBytes encoded bytes. The
+// rest are voted on in later rounds.
+//
+// The only check between channels is a history backfill's against its
+// target, so a change can need another one in the same vote in two ways. A
+// target whose change breaks a committed backfill, such as a change of its
+// streams, needs that backfill's new definition. A backfill that fails
+// against its target as committed needs the target's new definition. A
+// change goes in with every change it needs, directly or through others, or
+// waits for a later round if they don't all fit; the changes after it still
+// go in. By then some of what it needed may be committed, and it goes in with
+// less.
+//
+// Channels other than history backfills go first, in channel ID order, then
+// the backfills. A backfill whose target is not committed fails every peer's
+// check without the target, so if backfills went first they could fill the
+// vote with changes verifiableChannelUpdates holds back, and the vote would
+// carry nothing and repeat every round.
 func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions) llotypes.ChannelDefinitions {
-	updates := make(llotypes.ChannelDefinitions)
 	expectedChannelIDs := maps.Keys(expected)
 	sortChannelIDs(expectedChannelIDs)
-	size := 0
+	changed := make(map[llotypes.ChannelID]struct{})
 	for _, channelID := range expectedChannelIDs {
-		prev, exists := committed[channelID]
-		channelDefinition := expected[channelID]
-		if exists && prev.Equals(channelDefinition) {
+		if prev, exists := committed[channelID]; !exists || !prev.Equals(expected[channelID]) {
+			changed[channelID] = struct{}{}
+		}
+	}
+	// changedTargetOf returns the target of backfill cd if the target changes.
+	// Opts that don't parse fail admission before this, so such a backfill
+	// goes in alone and verification decides.
+	changedTargetOf := func(cd llotypes.ChannelDefinition, self llotypes.ChannelID) (llotypes.ChannelID, bool) {
+		if cd.Tombstone || cd.ReportFormat != llotypes.ReportFormatHistoryBackfill {
+			return 0, false
+		}
+		opts, err := protocol.ParseHistoryBackfillOpts(cd.Opts)
+		if err != nil || opts.TargetChannelID == self {
+			return 0, false
+		}
+		_, ok := changed[opts.TargetChannelID]
+		return opts.TargetChannelID, ok
+	}
+	passes := func(backfill llotypes.ChannelDefinition, target llotypes.ChannelID, defs llotypes.ChannelDefinitions) bool {
+		cd, ok := defs[target]
+		return ok && protocol.ValidateHistoryBackfillAgainstDefinitions(backfill, llotypes.ChannelDefinitions{target: cd}, 0) == nil
+	}
+	needs := make(map[llotypes.ChannelID][]llotypes.ChannelID)
+	for _, channelID := range expectedChannelIDs {
+		if _, ok := changed[channelID]; !ok {
 			continue
 		}
-		size += proto.Size(protocol.ChannelDefinitionToProto(channelDefinition))
-		if size > maxObservationUpdateChannelDefinitionsBytes {
-			break
+		if prev, exists := committed[channelID]; exists {
+			if target, ok := changedTargetOf(prev, channelID); ok && !passes(prev, target, expected) {
+				needs[target] = append(needs[target], channelID)
+			}
 		}
-		updates[channelID] = channelDefinition
-		if len(updates) >= protocol.MaxObservationUpdateChannelDefinitionsLength {
-			break
+		cd := expected[channelID]
+		if target, ok := changedTargetOf(cd, channelID); ok && !passes(cd, target, committed) {
+			needs[channelID] = append(needs[channelID], target)
+		}
+	}
+
+	updates := make(llotypes.ChannelDefinitions)
+	size := 0
+	sizes := make(map[llotypes.ChannelID]int)
+	sizeOf := func(channelID llotypes.ChannelID) int {
+		n, ok := sizes[channelID]
+		if !ok {
+			n = proto.Size(protocol.ChannelDefinitionToProto(expected[channelID]))
+			sizes[channelID] = n
+		}
+		return n
+	}
+	// unfit holds the changes that did not fit with what they need. The vote
+	// only grows, so they don't fit later in this call either, and neither
+	// does a change that needs one of them. Without this every change of a
+	// group too large for any vote would walk the whole group again.
+	unfit := make(map[llotypes.ChannelID]struct{})
+	// seen[id] == pass marks the channels the current group already holds.
+	seen := make(map[llotypes.ChannelID]int)
+	pass := 0
+	// add votes channelID with everything it needs that the vote does not
+	// carry yet, if all of it fits.
+	add := func(channelID llotypes.ChannelID) {
+		pass++
+		group := []llotypes.ChannelID{channelID}
+		seen[channelID] = pass
+		groupSize := sizeOf(channelID)
+		fits := func() bool {
+			return len(updates)+len(group) <= protocol.MaxObservationUpdateChannelDefinitionsLength &&
+				size+groupSize <= maxObservationUpdateChannelDefinitionsBytes
+		}
+		for i := 0; i < len(group) && fits(); i++ {
+			for _, needed := range needs[group[i]] {
+				if _, voted := updates[needed]; voted || seen[needed] == pass {
+					continue
+				}
+				if _, ok := unfit[needed]; ok {
+					unfit[channelID] = struct{}{}
+					return
+				}
+				seen[needed] = pass
+				group = append(group, needed)
+				groupSize += sizeOf(needed)
+			}
+		}
+		if !fits() {
+			unfit[channelID] = struct{}{}
+			return
+		}
+		for _, id := range group {
+			updates[id] = expected[id]
+		}
+		size += groupSize
+	}
+	for _, backfills := range []bool{false, true} {
+		for _, channelID := range expectedChannelIDs {
+			if len(updates) >= protocol.MaxObservationUpdateChannelDefinitionsLength {
+				return updates
+			}
+			if _, ok := changed[channelID]; !ok {
+				continue
+			}
+			if _, voted := updates[channelID]; voted {
+				continue
+			}
+			if (expected[channelID].ReportFormat == llotypes.ReportFormatHistoryBackfill) == backfills {
+				add(channelID)
+			}
 		}
 	}
 	return updates

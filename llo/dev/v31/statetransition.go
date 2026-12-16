@@ -581,9 +581,10 @@ func bundleableFamilies(support map[llotypes.ReportFormat]int, f int) []llotypes
 	return families
 }
 
-// applyChannelVotes applies remove/add votes with a >F threshold, in ascending
-// channelID order, respecting MaxOutcomeChannelDefinitionsLength and the
-// whole-set budgets of protocol.ChannelDefinitionsBudget.
+// applyChannelVotes applies remove/add votes with a >F threshold, respecting
+// MaxOutcomeChannelDefinitionsLength and the whole-set budgets of
+// protocol.ChannelDefinitionsBudget: all updates at once if the result fits,
+// otherwise one at a time in ascending channelID order.
 //
 // Each update passed admission on at least one honest oracle, but against that
 // oracle's own desired set. Updates from oracles whose desired sets differ
@@ -650,30 +651,45 @@ func applyChannelVotes(
 			passing[hwid.def.ChannelID]++
 		}
 	}
-	var budget *protocol.ChannelDefinitionsBudget
+	var changes []protocol.ChannelChange
+	additions := 0
 	for _, hwid := range ordered {
 		if updateVotesByHash[hwid.hash] <= f || passing[hwid.def.ChannelID] > 1 {
 			continue
 		}
-		if budget == nil {
-			budget = protocol.NewChannelDefinitionsBudget(codecs, defs, cache)
+		change := protocol.ChannelChange{ChannelID: hwid.def.ChannelID, Next: hwid.def.ChannelDefinition}
+		if prev, exists := defs[hwid.def.ChannelID]; exists {
+			change.Prev = &prev
+		} else {
+			additions++
 		}
-		defWithID := hwid.def
-		prev, exists := defs[defWithID.ChannelID]
-		if !exists && len(defs) >= protocol.MaxOutcomeChannelDefinitionsLength {
+		changes = append(changes, change)
+	}
+	if len(changes) == 0 {
+		return
+	}
+	budget := protocol.NewChannelDefinitionsBudget(codecs, defs, cache)
+	// Changes that each passed verification as one vote are applied together
+	// when the result fits. One at a time, a swap such as two channels moving
+	// to a new stream at the stream ID limit can't pass in any order, and
+	// the same votes would be skipped every round.
+	if len(defs)+additions <= protocol.MaxOutcomeChannelDefinitionsLength && budget.ReplaceAll(changes) {
+		for _, c := range changes {
+			defs[c.ChannelID] = c.Next
+		}
+		return
+	}
+	for _, c := range changes {
+		if c.Prev == nil && len(defs) >= protocol.MaxOutcomeChannelDefinitionsLength {
 			// Skip additions beyond the cap; a replacement of an existing channel is still fine.
 			continue
 		}
-		var replaced *llotypes.ChannelDefinition
-		if exists {
-			replaced = &prev
-		}
-		if !budget.Replace(defWithID.ChannelID, replaced, defWithID.ChannelDefinition) {
+		if !budget.Replace(c.ChannelID, c.Prev, c.Next) {
 			// Skip changes that grow the set past a whole-set budget; they are
 			// voted on again in later rounds.
 			continue
 		}
-		defs[defWithID.ChannelID] = defWithID.ChannelDefinition
+		defs[c.ChannelID] = c.Next
 	}
 }
 
