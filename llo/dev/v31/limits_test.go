@@ -1,6 +1,7 @@
 package llo
 
 import (
+	"encoding/binary"
 	"fmt"
 	"maps"
 	"math"
@@ -525,7 +526,7 @@ func TestLimits_PrecursorWorstCaseFitsDeclared(t *testing.T) {
 	// Every channel reportable, under the largest IDs.
 	reportable := slices.Sorted(maps.Keys(defs))
 
-	raw, err := marshalPrecursor(precursor{
+	channelState, raw, err := marshalPrecursor(precursor{
 		LifeCycleStage:                  llotypes.LifeCycleStage(strings.Repeat("x", 32)),
 		ObservationTimestampNanoseconds: math.MaxUint64,
 		ChannelDefinitions:              defs,
@@ -535,14 +536,17 @@ func TestLimits_PrecursorWorstCaseFitsDeclared(t *testing.T) {
 		ReportableChannelIDs:            reportable,
 	})
 	require.NoError(t, err)
-	// Admission must keep the raw precursor under the limit on its own:
-	// compression is headroom, not what makes it fit.
-	require.LessOrEqual(t, len(raw), maxDecompressedPrecursorBytes,
-		"worst-case raw precursor (%d bytes) exceeds the decompression bound", len(raw))
-	framed, err := framePrecursor(raw)
+	// Admission must keep the precursor under the limit before its frame
+	// compresses it: that compression is headroom, not what makes it fit. The
+	// channel state travels as the KV store holds it, within the KV record
+	// limit.
+	require.LessOrEqual(t, len(channelState), maxKVRecordBytes)
+	require.LessOrEqual(t, len(channelState)+len(raw), maxDecompressedPrecursorBytes-binary.MaxVarintLen64-1,
+		"worst-case precursor (%d bytes of channel state, %d raw) exceeds the declared limit", len(channelState), len(raw))
+	framed, err := framePrecursor(channelState, raw)
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(framed), ocr3_1types.MaxMaxReportsPlusPrecursorBytes,
 		"worst-case framed precursor (%d bytes) exceeds the declared limit", len(framed))
-	t.Logf("worst-case precursor: %d bytes raw, %d framed (%.2fx), of the %d limit",
-		len(raw), len(framed), float64(len(raw))/float64(len(framed)), ocr3_1types.MaxMaxReportsPlusPrecursorBytes)
+	t.Logf("worst-case precursor: %d bytes of channel state and %d raw, %d framed, of the %d limit",
+		len(channelState), len(raw), len(framed), ocr3_1types.MaxMaxReportsPlusPrecursorBytes)
 }

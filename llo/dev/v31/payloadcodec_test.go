@@ -2,6 +2,8 @@ package llo
 
 import (
 	"bytes"
+	"encoding/binary"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +15,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	protocol "github.com/smartcontractkit/chainlink-data-streams/llo/protocol"
+
+	"github.com/smartcontractkit/libocr/offchainreporting2plus/ocr3_1types"
 )
 
 func Test_BlobPayload_RoundTrip(t *testing.T) {
@@ -213,7 +217,7 @@ func Test_encodePrecursor_DeterministicAcrossGoroutines(t *testing.T) {
 	// must produce the same bytes, including encodes that share the encoder.
 	want, err := encodePrecursor(goldenPrecursor())
 	require.NoError(t, err)
-	require.Equal(t, payloadCodecZstd, want[0])
+	require.Equal(t, payloadCodecZstd, precursorFrame(t, want)[0])
 
 	var wg sync.WaitGroup
 	got := make([][]byte, 16)
@@ -231,25 +235,50 @@ func Test_encodePrecursor_DeterministicAcrossGoroutines(t *testing.T) {
 }
 
 func Test_decodePrecursor_Framing(t *testing.T) {
-	raw, err := marshalPrecursor(goldenPrecursor())
+	channelState, raw, err := marshalPrecursor(goldenPrecursor())
 	require.NoError(t, err)
+	prefix := append(binary.AppendUvarint([]byte{precursorFormat}, uint64(len(channelState))), channelState...)
 
 	t.Run("unframed proto is rejected", func(t *testing.T) {
-		_, err := decodePrecursor(raw)
+		_, err := decodePrecursor(append(slices.Clip(prefix), raw...))
 		require.ErrorContains(t, err, "unknown precursor codec")
 	})
 	t.Run("raw codec decodes", func(t *testing.T) {
-		require.Equal(t, normalizePrecursor(t, goldenPrecursor()), decodeResolvedPrecursor(t, append([]byte{payloadCodecRaw}, raw...)))
+		b := append(append(slices.Clip(prefix), payloadCodecRaw), raw...)
+		require.Equal(t, normalizePrecursor(t, goldenPrecursor()), decodeResolvedPrecursor(t, b))
+	})
+	t.Run("channel state past the end is rejected", func(t *testing.T) {
+		_, err := decodePrecursor([]byte{precursorFormat, 5, 1, 2})
+		require.ErrorContains(t, err, "truncated")
+	})
+	t.Run("empty input is rejected", func(t *testing.T) {
+		_, err := decodePrecursor(nil)
+		require.ErrorContains(t, err, "empty precursor")
+		_, err = decodePrecursor([]byte{precursorFormat})
+		require.ErrorContains(t, err, "truncated")
+	})
+	t.Run("another format is rejected", func(t *testing.T) {
+		// The layout before precursorFormat started with its frame's codec.
+		for _, first := range []byte{payloadCodecRaw, payloadCodecZstd, precursorFormat + 1} {
+			b := append([]byte{first}, prefix[1:]...)
+			b = append(append(b, payloadCodecRaw), raw...)
+			_, err := decodePrecursor(b)
+			require.ErrorContains(t, err, "precursor format")
+		}
 	})
 	t.Run("declared size above the bound is rejected", func(t *testing.T) {
 		c, err := getPayloadCompressor()
 		require.NoError(t, err)
-		bomb := c.encoder.EncodeAll(make([]byte, maxDecompressedPrecursorBytes+1), []byte{payloadCodecZstd})
+		bomb := c.encoder.EncodeAll(make([]byte, maxDecompressedPrecursorBytes+1), []byte{precursorFormat, 0, payloadCodecZstd})
 		_, err = decodePrecursor(bomb)
 		require.ErrorContains(t, err, "declared decompressed precursor too large")
 	})
 	t.Run("raw above the bound is not encoded", func(t *testing.T) {
-		_, err := framePrecursor(make([]byte, maxDecompressedPrecursorBytes+1))
+		_, err := framePrecursor(nil, make([]byte, maxDecompressedPrecursorBytes+1))
 		require.ErrorContains(t, err, "precursor too large")
+	})
+	t.Run("channel state above the bound is not encoded", func(t *testing.T) {
+		_, err := framePrecursor(make([]byte, ocr3_1types.MaxMaxReportsPlusPrecursorBytes), nil)
+		require.ErrorContains(t, err, "precursor channel state too large")
 	})
 }

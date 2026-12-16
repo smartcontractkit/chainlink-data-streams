@@ -266,27 +266,45 @@ message LLOColumnarBlobPayloadProto {
 // from, so that consumers can tell whether their decoded-opts cache already
 // matches these definitions.
 //
-// channelState is that record as stored under c/defs, an encoded
-// LLOChannelStateProto. It is carried as bytes so a consumer whose cache holds
-// the generation for channelStateSeqNr skips decoding it, and one that does not
-// decodes it exactly as the KeyValueState read does.
+// The record itself travels ahead of this message, as the KV store holds it
+// under c/defs (see framePrecursor in llo/dev/v31). It is already compressed,
+// so the frame that compresses this message leaves it out. A consumer whose
+// cache holds the generation for channelStateSeqNr skips decoding it, and one
+// that does not decodes it exactly as the KeyValueState read does.
 //
 // reportableChannelIDs is the reportability decision StateTransition made for
 // the round, so Reports emits exactly the channels whose watermark advances.
-// streamAggregates carries only the values those channels report.
 //
-// NOTE: must serialize deterministically, hence use of repeated tuple instead of
-// maps. validAfterNanoseconds and reportableChannelIDs MUST be sorted ascending
-// by channelID; streamAggregates MUST be sorted ascending by (streamID,
-// aggregator).
+// The aggregates travel as columns. streamAggregateColumns holds one entry per
+// aggregator, in ascending order, with that aggregator's values in the
+// columnar blob layout. streamAggregates holds only the values the columns
+// cannot carry exactly, such as a negative zero, sorted ascending by
+// (streamID, aggregator). A (stream, aggregator) pair appears once.
+//
+// The watermarks are two columns of equal length. validAfterChannelIDGaps holds
+// the first channel ID, then the gap to each next one. validAfterDeltas holds
+// each watermark's difference from the one before, the first from
+// observationTimestampNanoseconds, wrapping modulo 2^64.
+//
+// NOTE: must serialize deterministically, hence the use of sorted repeated
+// fields instead of maps. reportableChannelIDs MUST be sorted ascending.
 message LLOPrecursorProto {
     string lifeCycleStage = 1;
     uint64 observationTimestampNanoseconds = 2;
-    bytes channelState = 3;
-    repeated LLOChannelIDAndValidAfterNanosecondsProto validAfterNanoseconds = 4;
-    repeated LLOStreamAggregate streamAggregates = 5;
-    uint64 channelStateSeqNr = 6;
-    repeated uint32 reportableChannelIDs = 7;
+    repeated LLOAggregatorColumnsProto streamAggregateColumns = 3;
+    repeated LLOStreamAggregate streamAggregates = 4;
+    uint64 channelStateSeqNr = 5;
+    repeated uint32 reportableChannelIDs = 6;
+    repeated uint32 validAfterChannelIDGaps = 7;
+    repeated sint64 validAfterDeltas = 8;
+}
+
+// LLOAggregatorColumnsProto holds one aggregator's precursor values. columns
+// leaves cycleStartSeqNr and observedTimestampNanoseconds unset, and its
+// timestamp deltas count from the precursor's observationTimestampNanoseconds.
+message LLOAggregatorColumnsProto {
+    uint32 aggregator = 1;
+    LLOColumnarBlobPayloadProto columns = 2;
 }
 
 // LLOCodecSupportProto is the v31 KeyValueState record (c/codecs) holding the

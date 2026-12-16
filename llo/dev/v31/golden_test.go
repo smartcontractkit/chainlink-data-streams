@@ -1,6 +1,7 @@
 package llo
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -45,7 +46,7 @@ func goldenBytes(t *testing.T, name string, got []byte) {
 // exercises every field, both stream value types, and out-of-order map keys so
 // that the sorting the encoder does is part of what is frozen.
 func goldenPrecursor() precursor {
-	return precursor{
+	p := precursor{
 		LifeCycleStage:                  llotypes.LifeCycleStage("production"),
 		ObservationTimestampNanoseconds: 1_700_000_000_000_000_000,
 		ChannelStateSeqNr:               42,
@@ -75,6 +76,15 @@ func goldenPrecursor() precursor {
 		},
 		ReportableChannelIDs: []llotypes.ChannelID{1, 3},
 	}
+	// A negative zero, which travels outside the columns.
+	p.StreamAggregates[400] = map[llotypes.Aggregator]protocol.StreamValue{llotypes.AggregatorMedian: protocol.ToDecimal(negativeZero(-8))}
+	// Enough similar prices that zstd shrinks the precursor.
+	for i := range 64 {
+		p.StreamAggregates[llotypes.StreamID(1000+i)] = map[llotypes.Aggregator]protocol.StreamValue{
+			llotypes.AggregatorMedian: protocol.ToDecimal(decimal.New(250_000_000_000+int64(i%4), -8)),
+		}
+	}
+	return p
 }
 
 func Test_Golden_Precursor(t *testing.T) {
@@ -92,7 +102,7 @@ func Test_Golden_Precursor(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b, err := encodePrecursor(tc.p)
 			require.NoError(t, err)
-			require.Equal(t, tc.codec, b[0])
+			require.Equal(t, tc.codec, precursorFrame(t, b)[0])
 			goldenBytes(t, tc.name, b)
 
 			// The golden bytes must also decode back to the same projection, so
@@ -105,12 +115,23 @@ func Test_Golden_Precursor(t *testing.T) {
 	}
 }
 
+// precursorFrame returns the framed part of an encoded precursor, after its
+// format and channel state.
+func precursorFrame(t *testing.T, b []byte) []byte {
+	t.Helper()
+	require.EqualValues(t, precursorFormat, b[0])
+	b = b[1:]
+	n, k := binary.Uvarint(b)
+	require.Positive(t, k)
+	return b[k+int(n):] //nolint:gosec // G115 test input
+}
+
 // normalizePrecursor fills in the empty maps decodePrecursor always returns, so
 // that a nil-map input compares equal to its decoded form.
 func normalizePrecursor(t *testing.T, p precursor) precursor {
 	t.Helper()
 	if p.ChannelState == nil && len(p.ChannelDefinitions) > 0 {
-		b, err := encodeChannelState(p.ChannelDefinitions)
+		b, err := encodeChannelStateRecord(p.ChannelDefinitions)
 		require.NoError(t, err)
 		p.ChannelState = b
 	}

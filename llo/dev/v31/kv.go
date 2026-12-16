@@ -216,7 +216,11 @@ func loadColdKVState(r ocr3_1types.KeyValueStateReader, cache *protocol.ChannelC
 	}
 
 	gen, err := cache.Load(s.channelStateSeqNr, func() ([]byte, error) {
-		return readKVRecord(r, keyChannelState, "channel state")
+		b, err := r.Read(keyChannelState)
+		if err != nil {
+			return nil, fmt.Errorf("read channel state: %w", err)
+		}
+		return b, nil
 	}, decodeChannelState)
 	if err != nil {
 		return nil, err
@@ -303,20 +307,24 @@ func writeCodecSupport(w ocr3_1types.KeyValueStateReadWriter, support map[common
 // decode can allocate. A peer cannot inject records, and every oracle reads
 // the same bytes.
 func readChannelState(r ocr3_1types.KeyValueStateReader) (llotypes.ChannelDefinitions, error) {
-	b, err := readKVRecord(r, keyChannelState, "channel state")
+	b, err := r.Read(keyChannelState)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read channel state: %w", err)
 	}
 	return decodeChannelState(b)
 }
 
-// decodeChannelState decodes an encoded c/defs record. The KeyValueState read
-// and Reports both decode through it, so a record decodes the same wherever it
-// comes from.
-func decodeChannelState(b []byte) (llotypes.ChannelDefinitions, error) {
+// decodeChannelState decodes a c/defs record as the KV store holds it, framed.
+// The KeyValueState read and Reports both decode through it, so a record
+// decodes the same wherever it comes from.
+func decodeChannelState(framed []byte) (llotypes.ChannelDefinitions, error) {
 	defs := llotypes.ChannelDefinitions{}
-	if b == nil {
+	if len(framed) == 0 {
 		return defs, nil
+	}
+	b, err := decodeKVRecord(framed, "channel state")
+	if err != nil {
+		return nil, err
 	}
 	pb := &protocol.LLOChannelStateProto{}
 	if err := proto.Unmarshal(b, pb); err != nil {
@@ -418,14 +426,24 @@ func writeLifecycle(w ocr3_1types.KeyValueStateReadWriter, stage llotypes.LifeCy
 // sequence number of this write. Call it only when the definitions actually
 // changed, so that readers can keep serving their in-memory copy.
 func writeChannelState(w ocr3_1types.KeyValueStateReadWriter, seqNr uint64, defs llotypes.ChannelDefinitions) error {
-	b, err := encodeChannelState(defs)
+	b, err := encodeChannelStateRecord(defs)
 	if err != nil {
 		return err
 	}
-	if err := writeKVRecord(w, keyChannelState, b, "channel state"); err != nil {
+	if err := w.Write(keyChannelState, b); err != nil {
 		return err
 	}
 	return w.Write(keyChannelSeqNr, beU64(seqNr))
+}
+
+// encodeChannelStateRecord encodes the definitions as the KV store holds the
+// c/defs record, framed. Precursors carry the same bytes.
+func encodeChannelStateRecord(defs llotypes.ChannelDefinitions) ([]byte, error) {
+	b, err := encodeChannelState(defs)
+	if err != nil {
+		return nil, err
+	}
+	return encodeKVRecord(b, "channel state")
 }
 
 // encodeChannelState encodes the definitions as a c/defs record.
