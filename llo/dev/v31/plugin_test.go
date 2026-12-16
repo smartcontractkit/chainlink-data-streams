@@ -1723,12 +1723,12 @@ func Test_Observation_SupportedReportFormats_RoundTrip(t *testing.T) {
 func Test_DecodeObservation_ChannelVoteBounds(t *testing.T) {
 	ctx := tests.Context(t)
 
-	removals := make([]uint32, protocol.MaxObservationRemoveChannelIDsLength+1)
+	removals := make([]uint32, maxObservationChannelRemovals+1)
 	for i := range removals {
 		removals[i] = uint32(i)
 	}
-	updates := make(map[uint32]*protocol.LLOChannelDefinitionProto, protocol.MaxObservationUpdateChannelDefinitionsLength+1)
-	for i := range protocol.MaxObservationUpdateChannelDefinitionsLength + 1 {
+	updates := make(map[uint32]*protocol.LLOChannelDefinitionProto, maxObservationChannelUpdates+1)
+	for i := range maxObservationChannelUpdates + 1 {
 		updates[uint32(i)] = &protocol.LLOChannelDefinitionProto{}
 	}
 

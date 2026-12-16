@@ -23,7 +23,7 @@ import (
 // held back; if they filled the vote, nothing would be left to send and the
 // same vote would repeat every round.
 func Test_Onboarding_BackfillTargets(t *testing.T) {
-	const batch = protocol.MaxObservationUpdateChannelDefinitionsLength
+	const batch = maxObservationChannelUpdates
 	t.Run("a backfill ends the first batch, its target starts the next", func(t *testing.T) {
 		desired := make(llotypes.ChannelDefinitions, batch+1)
 		for i := 1; i < batch; i++ {
@@ -93,7 +93,7 @@ func backfillOf(target llotypes.ChannelID) llotypes.ChannelDefinition {
 // its committed backfills is voted together with their new definitions, even
 // when the vote is full of other changes.
 func Test_Onboarding_TargetWithBackfills(t *testing.T) {
-	const batch = protocol.MaxObservationUpdateChannelDefinitionsLength
+	const batch = maxObservationChannelUpdates
 	const target, backfill = llotypes.ChannelID(1), llotypes.ChannelID(2)
 	committed := llotypes.ChannelDefinitions{target: channelOnStream(100), backfill: backfillOnStream(target, 100)}
 	desired := llotypes.ChannelDefinitions{target: channelOnStream(999999), backfill: backfillOnStream(target, 999999)}
@@ -132,7 +132,7 @@ func Test_Onboarding_Converges(t *testing.T) {
 				for gid := range group {
 					size += proto.Size(protocol.ChannelDefinitionToProto(desired[gid]))
 				}
-				require.True(t, len(group) > protocol.MaxObservationUpdateChannelDefinitionsLength || size > maxObservationUpdateChannelDefinitionsBytes,
+				require.True(t, len(group) > maxObservationChannelUpdates || size > maxObservationUpdateChannelDefinitionsBytes,
 					"channel %d is stuck but goes in with %v", id, group)
 			}
 		})
@@ -144,7 +144,7 @@ func Test_Onboarding_Converges(t *testing.T) {
 // and adds to them. Some desired sets carry more changes than a vote's count
 // or byte limit.
 func randomOnboarding(r *rand.Rand) (committed, desired llotypes.ChannelDefinitions) {
-	const batch = protocol.MaxObservationUpdateChannelDefinitionsLength
+	const batch = maxObservationChannelUpdates
 	committed, desired = llotypes.ChannelDefinitions{}, llotypes.ChannelDefinitions{}
 	next := llotypes.ChannelID(1)
 	newID := func() llotypes.ChannelID {

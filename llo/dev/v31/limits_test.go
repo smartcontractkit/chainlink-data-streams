@@ -509,15 +509,19 @@ func worstCaseDefinitions(channels, streamsEach, optsEach int) llotypes.ChannelD
 // the votes are capped by bytes, and this test measures the cap together with
 // every other field at its maximum.
 //
-// Votes reach the byte budget in two shapes: definitions at the admission caps,
-// of which only a few fit, and as many definitions as the count allows, each
-// sized so together they fill the budget.
+// The votes can fill the byte budget with a few definitions at the admission
+// caps, with a few smaller ones, or with as many small ones as the count
+// allows. The last adds the most per-entry framing.
 func TestLimits_ObservationWorstCaseFitsDeclared(t *testing.T) {
 	t.Run("largest definitions", func(t *testing.T) {
-		testObservationWorstCaseFits(t, worstCaseDefinitions(protocol.MaxObservationUpdateChannelDefinitionsLength, protocol.MaxStreamsPerChannel, protocol.MaxChannelOptsBytes))
+		testObservationWorstCaseFits(t, worstCaseDefinitions(5, protocol.MaxStreamsPerChannel, protocol.MaxChannelOptsBytes))
 	})
 	t.Run("budget shared", func(t *testing.T) {
-		const n = protocol.MaxObservationUpdateChannelDefinitionsLength
+		const n = 5
+		testObservationWorstCaseFits(t, worstCaseDefinitions(n, budgetFillingStreams(n), 0))
+	})
+	t.Run("most definitions", func(t *testing.T) {
+		const n = maxObservationChannelUpdates
 		testObservationWorstCaseFits(t, worstCaseDefinitions(n, budgetFillingStreams(n), 0))
 	})
 }
@@ -572,8 +576,8 @@ func testObservationWorstCaseFits(t *testing.T, defs llotypes.ChannelDefinitions
 	require.LessOrEqual(t, len(attestedBytes), protocol.MaxAttestedRetirementReportBytes,
 		"worst-case attested retirement report (%d bytes) exceeds the declared limit", len(attestedBytes))
 
-	removals := make(map[llotypes.ChannelID]struct{}, protocol.MaxObservationRemoveChannelIDsLength)
-	for i := range protocol.MaxObservationRemoveChannelIDsLength {
+	removals := make(map[llotypes.ChannelID]struct{}, maxObservationChannelRemovals)
+	for i := range maxObservationChannelRemovals {
 		removals[llotypes.ChannelID(i)] = struct{}{}
 	}
 	formats := make(map[llotypes.ReportFormat]struct{}, protocol.MaxObservationSupportedReportFormatsLength)

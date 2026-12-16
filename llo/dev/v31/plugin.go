@@ -390,7 +390,7 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 		}
 	}
 
-	removeChannelDefinitions := protocol.SubtractChannelDefinitions(removable, expectedChannelDefs, protocol.MaxObservationRemoveChannelIDsLength)
+	removeChannelDefinitions := protocol.SubtractChannelDefinitions(removable, expectedChannelDefs, maxObservationChannelRemovals)
 	for channelID := range removeChannelDefinitions {
 		obs.RemoveChannelIDs[channelID] = struct{}{}
 	}
@@ -622,9 +622,9 @@ func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.Repo
 }
 
 // channelUpdateVotes returns the channels in expected that are new or changed
-// against committed, up to MaxObservationUpdateChannelDefinitionsLength
-// channels and maxObservationUpdateChannelDefinitionsBytes encoded bytes. The
-// rest are voted on in later rounds.
+// against committed, up to maxObservationChannelUpdates channels and
+// maxObservationUpdateChannelDefinitionsBytes encoded bytes. The rest are voted
+// on in later rounds.
 //
 // The only check between channels is a history backfill's against its
 // target, so a change can need another one in the same vote in two ways. A
@@ -711,7 +711,7 @@ func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions) llotype
 		seen[channelID] = pass
 		groupSize := sizeOf(channelID)
 		fits := func() bool {
-			return len(updates)+len(group) <= protocol.MaxObservationUpdateChannelDefinitionsLength &&
+			return len(updates)+len(group) <= maxObservationChannelUpdates &&
 				size+groupSize <= maxObservationUpdateChannelDefinitionsBytes
 		}
 		for i := 0; i < len(group) && fits(); i++ {
@@ -739,7 +739,7 @@ func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions) llotype
 	}
 	for _, backfills := range []bool{false, true} {
 		for _, channelID := range expectedChannelIDs {
-			if len(updates) >= protocol.MaxObservationUpdateChannelDefinitionsLength {
+			if len(updates) >= maxObservationChannelUpdates {
 				return updates
 			}
 			if _, ok := changed[channelID]; !ok {

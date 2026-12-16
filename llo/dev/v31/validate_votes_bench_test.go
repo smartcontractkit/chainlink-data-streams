@@ -22,7 +22,7 @@ func BenchmarkValidateObservation_ChannelVotes(b *testing.B) {
 	for _, channels := range []int{500, protocol.MaxOutcomeChannelDefinitionsLength} {
 		c := stateTransitionBenchCase{n: 4, f: 1, channels: channels, streams: 3 * channels, payloadStreamsPerChannel: 3}
 		committed := benchChannelDefinitions(c)
-		for _, votes := range []int{0, 1, protocol.MaxObservationUpdateChannelDefinitionsLength} {
+		for _, votes := range []int{0, 1, 5, maxObservationChannelUpdates} {
 			updates := make(llotypes.ChannelDefinitions, votes)
 			for i := range votes {
 				id := llotypes.ChannelID(i + 1) //nolint:gosec // G115 small constant

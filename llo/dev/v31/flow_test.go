@@ -644,7 +644,7 @@ func Test_ValidateObservation_Errors(t *testing.T) {
 
 	// Too many channel-definition updates -> error.
 	defs := llotypes.ChannelDefinitions{}
-	for i := uint32(1); i <= 6; i++ {
+	for i := uint32(1); i <= maxObservationChannelUpdates+1; i++ {
 		defs[llotypes.ChannelID(i)] = jsonChannel()
 	}
 	o2 := Observation{ObservationTimestampNanoseconds: 1, UpdateChannelDefinitions: defs}
@@ -1336,4 +1336,43 @@ func Test_ValidateObservation_DoesNotEvictChannelAnalysisCache(t *testing.T) {
 
 	require.NoError(t, protocol.VerifyChannelDefinitionsWithCache(p.ReportCodecs, committed, p.ChannelAnalysisCache))
 	require.Equal(t, int64(1+2*updates), codec.verifies.Load(), "committed definition must still be cached")
+}
+
+// Test_Onboarding_VotesInBatches onboards more channels than one observation
+// may vote for, through voteOnChannels, ValidateObservation and
+// StateTransition. Every round must commit a full batch, so onboarding takes
+// ceil(channels / batch) rounds.
+func Test_Onboarding_VotesInBatches(t *testing.T) {
+	ctx := tests.Context(t)
+	const channels = 2*maxObservationChannelUpdates + 88
+	desired := make(llotypes.ChannelDefinitions, channels)
+	for i := range channels {
+		cd := jsonChannel()
+		cd.Streams = []llotypes.Stream{{StreamID: llotypes.StreamID(1000 + i), Aggregator: llotypes.AggregatorMedian}} //nolint:gosec // G115 small constant
+		desired[llotypes.ChannelID(i+1)] = cd                                                                          //nolint:gosec // G115 small constant
+	}
+	p := testPlugin(t)
+	p.ChannelDefinitionCache = &mockChannelDefinitionCache{defs: desired}
+	p.ShouldRetireCache = &mockShouldRetireCache{}
+	kv := newMemKV()
+	_, err := p.StateTransition(ctx, 1, ocrtypes.AttributedQuery{}, emptyRound(), kv, testBlobs)
+	require.NoError(t, err)
+
+	rounds := 0
+	for seqNr := uint64(2); len(kvChannelDefs(t, kv)) < channels; seqNr++ {
+		require.Less(t, rounds, channels, "onboarding does not converge")
+		state, err := loadColdKVState(kv, p.ChannelCache)
+		require.NoError(t, err)
+		obs := Observation{ObservationTimestampNanoseconds: 1000 * seqNr}
+		p.voteOnChannels(&obs, state)
+		require.LessOrEqual(t, len(obs.UpdateChannelDefinitions), maxObservationChannelUpdates)
+		encoded := mustEncodeObs(t, obs)
+		require.NoError(t, p.ValidateObservation(ctx, seqNr, ocrtypes.AttributedQuery{}, ao(0, encoded), kv, testBlobs))
+		aos := []ocrtypes.AttributedObservation{ao(0, encoded), ao(1, encoded), ao(2, encoded), ao(3, encoded)}
+		_, err = p.StateTransition(ctx, seqNr, ocrtypes.AttributedQuery{}, aos, kv, testBlobs)
+		require.NoError(t, err)
+		rounds++
+	}
+	require.Equal(t, (channels+maxObservationChannelUpdates-1)/maxObservationChannelUpdates, rounds)
+	require.Equal(t, desired, kvChannelDefs(t, kv))
 }

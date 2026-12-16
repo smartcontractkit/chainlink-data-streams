@@ -76,6 +76,13 @@ const maxObservationBlobHandles = 4
 // TestLimits_ObservationWorstCaseFitsDeclared checks the combined size.
 const maxObservationUpdateChannelDefinitionsBytes = 320 << 10
 
+// The byte limit alone allows many tiny votes. Cap the number of
+// channel IDs we have to decode and hash per observation.
+const (
+	maxObservationChannelUpdates  = 256
+	maxObservationChannelRemovals = 256
+)
+
 // maxObservationDecompressedBytes bounds the TOTAL decompressed blob bytes a
 // single observation may cause, across all of its handles. Without it, the
 // per-blob cap alone would let one peer force
@@ -394,11 +401,11 @@ func countBlobStreamValues(raw []byte) (int, error) {
 func observationFromProto(main *protocol.LLOObservationProto) (Observation, error) {
 	// Bound the channel votes before copying them, and before fetchBlobsAndDecodeObservation
 	// fetches any blob, so an oversized observation costs no fetch.
-	if len(main.RemoveChannelIDs) > protocol.MaxObservationRemoveChannelIDsLength {
-		return Observation{}, fmt.Errorf("observation removes too many channels: %d (max %d)", len(main.RemoveChannelIDs), protocol.MaxObservationRemoveChannelIDsLength)
+	if len(main.RemoveChannelIDs) > maxObservationChannelRemovals {
+		return Observation{}, fmt.Errorf("observation removes too many channels: %d (max %d)", len(main.RemoveChannelIDs), maxObservationChannelRemovals)
 	}
-	if len(main.UpdateChannelDefinitions) > protocol.MaxObservationUpdateChannelDefinitionsLength {
-		return Observation{}, fmt.Errorf("observation updates too many channels: %d (max %d)", len(main.UpdateChannelDefinitions), protocol.MaxObservationUpdateChannelDefinitionsLength)
+	if len(main.UpdateChannelDefinitions) > maxObservationChannelUpdates {
+		return Observation{}, fmt.Errorf("observation updates too many channels: %d (max %d)", len(main.UpdateChannelDefinitions), maxObservationChannelUpdates)
 	}
 	obs := Observation{
 		AttestedPredecessorRetirement:   main.AttestedPredecessorRetirement,
