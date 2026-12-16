@@ -70,12 +70,12 @@ func Test_CompactRetirementReportCodec(t *testing.T) {
 			3:              uint64(100 * time.Millisecond),
 			math.MaxUint32: math.MaxUint64,
 		},
-		HistoryBackfill: map[llotypes.ChannelID]struct{}{2: {}, math.MaxUint32: {}},
+		HistoryBackfill: map[llotypes.ChannelID]llotypes.ChannelID{2: 1, math.MaxUint32: 3},
 	}
 
 	encoded, err := codec.Encode(rr)
 	require.NoError(t, err)
-	assert.Equal(t, "0108011208010101fcffffff0f1a1380d0acf30e80a8d6b907fff3d3cd158184af5f22020102", hex.EncodeToString(encoded))
+	assert.Equal(t, "0108011208010101fcffffff0f1a1380d0acf30e80a8d6b907fff3d3cd158184af5f220201022a020103", hex.EncodeToString(encoded))
 	for _, c := range []RetirementReportCodec{codec, StandardRetirementReportCodec{}} {
 		decoded, err := c.Decode(encoded)
 		require.NoError(t, err)
@@ -104,7 +104,7 @@ func Test_CompactRetirementReportCodec(t *testing.T) {
 	})
 
 	t.Run("backfill without a watermark", func(t *testing.T) {
-		_, err := codec.Encode(RetirementReport{ValidAfterNanoseconds: map[llotypes.ChannelID]uint64{1: 1}, HistoryBackfill: map[llotypes.ChannelID]struct{}{2: {}}})
+		_, err := codec.Encode(RetirementReport{ValidAfterNanoseconds: map[llotypes.ChannelID]uint64{1: 1}, HistoryBackfill: map[llotypes.ChannelID]llotypes.ChannelID{2: 1}})
 		require.Error(t, err)
 	})
 

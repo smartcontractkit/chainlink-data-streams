@@ -134,7 +134,7 @@ func TestLimits_HotStateWorstCaseFitsPerKeyLimit(t *testing.T) {
 	// is what proves admission keeps it under on its own: compression is
 	// headroom, not what makes it fit.
 	kv := newMemKV()
-	require.NoError(t, writeHotState(kv, maxTimestamp, validAfter, reportable, reportedBackfill, carry, window, logger.Test(t)))
+	require.NoError(t, writeHotState(kv, maxTimestamp, validAfter, nil, reportable, reportedBackfill, carry, window, logger.Test(t)))
 
 	record, err := kv.Read(keyHotState)
 	require.NoError(t, err)
@@ -163,7 +163,7 @@ func TestLimits_HotStateTruncatesAboveCap(t *testing.T) {
 	}
 
 	kv := newMemKV()
-	require.NoError(t, writeHotState(kv, 1, nil, nil, nil, carry, nil, logger.Test(t)))
+	require.NoError(t, writeHotState(kv, 1, nil, nil, nil, nil, carry, nil, logger.Test(t)))
 
 	state := &kvState{
 		channelDefinitions:    llotypes.ChannelDefinitions{},
