@@ -290,6 +290,20 @@ func Test_ReportCodecPremiumLegacy_Verify(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "baseUSDFee must be non-negative")
 	})
+	t.Run("BaseUSDFee out of bounds", func(t *testing.T) {
+		for fee, want := range map[string]string{
+			"1e41":     "baseUSDFee exponent must be within ±40; got: 41",
+			"1e-41":    "baseUSDFee exponent must be within ±40; got: -41",
+			"1e400000": "baseUSDFee exponent must be within ±40; got: 400000",
+			"6277101735386680763835789423207666416102355444464034512896": "baseUSDFee coefficient must be at most 192 bits; got: 193",
+		} {
+			cd := llotypes.ChannelDefinition{
+				ReportFormat: llotypes.ReportFormatEVMPremiumLegacy,
+				Opts:         []byte(`{"baseUSDFee":"` + fee + `"}`),
+			}
+			require.EqualError(t, c.Verify(cd), want, fee)
+		}
+	})
 	t.Run("zero feedID", func(t *testing.T) {
 		cd := llotypes.ChannelDefinition{
 			ReportFormat: llotypes.ReportFormatEVMABIEncodeUnpacked,
