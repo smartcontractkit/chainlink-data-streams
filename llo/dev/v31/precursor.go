@@ -35,6 +35,11 @@ type precursor struct {
 	ChannelState          []byte
 	ValidAfterNanoseconds map[llotypes.ChannelID]uint64
 	StreamAggregates      protocol.StreamAggregates
+	// reported, when not nil, is encoded in place of StreamAggregates.
+	// StateTransition sets it to the reportable channels' aggregates (see
+	// reportedAggregates), already in the order the encoder writes. Decoding
+	// fills StreamAggregates.
+	reported []streamAggregate
 	// ChannelStateSeqNr is the c/seqnr of the channel-definitions record that
 	// ChannelDefinitions came from. It lets Reports tell whether the decoded-opts
 	// cache already matches these definitions without walking every channel.
@@ -134,7 +139,11 @@ func marshalPrecursor(p precursor) (channelState, raw []byte, err error) {
 	}
 
 	pb.ValidAfterChannelIDGaps, pb.ValidAfterDeltas = watermarkColumns(p.ValidAfterNanoseconds, p.ObservationTimestampNanoseconds)
-	if pb.StreamAggregateColumns, pb.StreamAggregates, err = encodeAggregates(p.StreamAggregates, p.ObservationTimestampNanoseconds); err != nil {
+	aggregates := p.reported
+	if aggregates == nil {
+		aggregates = flattenAggregates(p.StreamAggregates)
+	}
+	if pb.StreamAggregateColumns, pb.StreamAggregates, err = encodeAggregates(aggregates, p.ObservationTimestampNanoseconds); err != nil {
 		return nil, nil, err
 	}
 
@@ -302,63 +311,81 @@ func decodeWatermarkColumns(gaps []uint32, deltas []int64, base uint64) (map[llo
 	return validAfter, nil
 }
 
-// encodeAggregates splits the aggregates into columns, one entry per
-// aggregator in ascending order, and the protos of the values the columns
-// cannot carry exactly (see fitsColumns), sorted by stream and aggregator.
-// Column timestamps count from base.
-func encodeAggregates(aggregates protocol.StreamAggregates, base uint64) ([]*protocol.LLOAggregatorColumnsProto, []*protocol.LLOStreamAggregate, error) {
-	if len(aggregates) == 0 {
-		return nil, nil, nil
-	}
-	sids := make([]llotypes.StreamID, 0, len(aggregates))
-	for sid := range aggregates {
-		sids = append(sids, sid)
-	}
-	slices.Sort(sids)
+// streamAggregate is one value of protocol.StreamAggregates.
+type streamAggregate struct {
+	aggregator llotypes.Aggregator
+	streamID   llotypes.StreamID
+	value      protocol.StreamValue
+}
 
-	// Nearly every stream has one aggregator and a channel set uses a few, so
-	// a short sorted slice beats a map.
-	type column struct {
-		agg  llotypes.Aggregator
-		ids  []llotypes.StreamID
-		vals []protocol.StreamValue
+// compareStreamAggregates orders by aggregator, then stream: the order of the
+// columns.
+func compareStreamAggregates(a, b streamAggregate) int {
+	if c := cmp.Compare(a.aggregator, b.aggregator); c != 0 {
+		return c
 	}
-	var columns []column
-	var rest []*protocol.LLOStreamAggregate
-	aggs := make([]llotypes.Aggregator, 0, 4)
-	for _, sid := range sids {
-		byAgg := aggregates[sid]
-		aggs = aggs[:0]
-		for agg := range byAgg {
-			aggs = append(aggs, agg)
+	return cmp.Compare(a.streamID, b.streamID)
+}
+
+// flattenAggregates lists the aggregates in column order.
+func flattenAggregates(aggregates protocol.StreamAggregates) []streamAggregate {
+	n := 0
+	for _, byAgg := range aggregates {
+		n += len(byAgg)
+	}
+	flat := make([]streamAggregate, 0, n)
+	for sid, byAgg := range aggregates {
+		for agg, v := range byAgg {
+			flat = append(flat, streamAggregate{agg, sid, v})
 		}
-		slices.Sort(aggs)
-		for _, agg := range aggs {
-			v := byAgg[agg]
-			if !fitsColumns(v) {
-				pbSv, err := protocol.StreamValueToProto(v)
+	}
+	slices.SortFunc(flat, compareStreamAggregates)
+	return flat
+}
+
+// encodeAggregates splits the aggregates, sorted by aggregator and stream
+// without repeats, into columns, one entry per aggregator in ascending order,
+// and the protos of the values the columns cannot carry exactly (see
+// fitsColumns), sorted by stream and aggregator. Column timestamps count from
+// base.
+func encodeAggregates(aggregates []streamAggregate, base uint64) ([]*protocol.LLOAggregatorColumnsProto, []*protocol.LLOStreamAggregate, error) {
+	var out []*protocol.LLOAggregatorColumnsProto
+	var rest []*protocol.LLOStreamAggregate
+	ids := make([]llotypes.StreamID, 0, len(aggregates))
+	vals := make([]protocol.StreamValue, 0, len(aggregates))
+	for start := 0; start < len(aggregates); {
+		agg := aggregates[start].aggregator
+		ids, vals = ids[:0], vals[:0]
+		end := start
+		for ; end < len(aggregates) && aggregates[end].aggregator == agg; end++ {
+			a := aggregates[end]
+			if !fitsColumns(a.value) {
+				pbSv, err := protocol.StreamValueToProto(a.value)
 				if err != nil {
-					return nil, nil, fmt.Errorf("stream %d aggregator %v: %w", sid, agg, err)
+					return nil, nil, fmt.Errorf("stream %d aggregator %v: %w", a.streamID, agg, err)
 				}
-				rest = append(rest, &protocol.LLOStreamAggregate{StreamID: sid, StreamValue: pbSv, Aggregator: uint32(agg)})
+				rest = append(rest, &protocol.LLOStreamAggregate{StreamID: a.streamID, StreamValue: pbSv, Aggregator: uint32(agg)})
 				continue
 			}
-			i, found := slices.BinarySearchFunc(columns, agg, func(c column, a llotypes.Aggregator) int { return cmp.Compare(c.agg, a) })
-			if !found {
-				columns = slices.Insert(columns, i, column{agg: agg})
-			}
-			columns[i].ids = append(columns[i].ids, sid)
-			columns[i].vals = append(columns[i].vals, v)
+			ids = append(ids, a.streamID)
+			vals = append(vals, a.value)
 		}
-	}
-	out := make([]*protocol.LLOAggregatorColumnsProto, len(columns))
-	for i, c := range columns {
-		cols, err := buildColumns(c.ids, c.vals, base)
+		start = end
+		if len(ids) == 0 {
+			continue
+		}
+		cols, err := buildColumns(ids, vals, base)
 		if err != nil {
-			return nil, nil, fmt.Errorf("aggregator %v: %w", c.agg, err)
+			return nil, nil, fmt.Errorf("aggregator %v: %w", agg, err)
 		}
-		out[i] = &protocol.LLOAggregatorColumnsProto{Aggregator: uint32(c.agg), Columns: cols}
+		out = append(out, &protocol.LLOAggregatorColumnsProto{Aggregator: uint32(agg), Columns: cols})
 	}
+	slices.SortFunc(rest, func(x, y *protocol.LLOStreamAggregate) int {
+		if c := cmp.Compare(x.StreamID, y.StreamID); c != 0 {
+			return c
+		}
+		return cmp.Compare(x.Aggregator, y.Aggregator)
+	})
 	return out, rest, nil
 }
 
@@ -514,10 +541,11 @@ func (o *precursor) definitions(cache *protocol.ChannelCache) (*protocol.Channel
 }
 
 // reportedAggregates returns the aggregates the reportable channels report,
-// which is all Reports reads from StreamAggregates. Backfill reports carry
-// their values in the backfill opts.
-func (o precursor) reportedAggregates(optsCache *protocol.OptsCache) protocol.StreamAggregates {
-	reported := protocol.StreamAggregates{}
+// which is all Reports reads from StreamAggregates, in the order
+// encodeAggregates takes them. Backfill reports carry their values in the
+// backfill opts.
+func (o precursor) reportedAggregates(optsCache *protocol.OptsCache) []streamAggregate {
+	reported := make([]streamAggregate, 0, len(o.ReportableChannelIDs))
 	for _, cid := range o.ReportableChannelIDs {
 		cd := o.ChannelDefinitions[cid]
 		if cd.ReportFormat == llotypes.ReportFormatHistoryBackfill {
@@ -530,11 +558,10 @@ func (o precursor) reportedAggregates(optsCache *protocol.OptsCache) protocol.St
 			continue
 		}
 		for _, strm := range streams {
-			if reported[strm.StreamID] == nil {
-				reported[strm.StreamID] = map[llotypes.Aggregator]protocol.StreamValue{}
-			}
-			reported[strm.StreamID][strm.Aggregator] = o.StreamAggregates[strm.StreamID][strm.Aggregator]
+			reported = append(reported, streamAggregate{strm.Aggregator, strm.StreamID, o.StreamAggregates[strm.StreamID][strm.Aggregator]})
 		}
 	}
-	return reported
+	slices.SortFunc(reported, compareStreamAggregates)
+	// Channels that share a stream report the same value.
+	return slices.CompactFunc(reported, func(a, b streamAggregate) bool { return compareStreamAggregates(a, b) == 0 })
 }

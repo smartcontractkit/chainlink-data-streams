@@ -394,7 +394,7 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 	p.captureAttributedObservationTelemetry(out, seqNr, tally.attributed)
 
 	// After telemetry, which reports every aggregate.
-	out.StreamAggregates = out.reportedAggregates(prev.opts)
+	out.reported = out.reportedAggregates(prev.opts)
 	if out.LifeCycleStage == protocol.LifeCycleStageRetired {
 		out.RetiredHistoryBackfill = out.backfillWatermarks
 	}
