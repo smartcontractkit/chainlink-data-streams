@@ -419,9 +419,30 @@ func worstCaseDefinitions(channels, streamsEach, optsEach int) llotypes.ChannelD
 // the only part that admission alone does not keep under the libocr limit, so
 // the votes are capped by bytes, and this test measures the cap together with
 // every other field at its maximum.
+//
+// Votes reach the byte budget in two shapes: definitions at the admission caps,
+// of which only a few fit, and as many definitions as the count allows, each
+// sized so together they fill the budget.
 func TestLimits_ObservationWorstCaseFitsDeclared(t *testing.T) {
-	const channels = protocol.MaxObservationUpdateChannelDefinitionsLength
-	defs := worstCaseDefinitions(channels, protocol.MaxStreamsPerChannel, protocol.MaxChannelOptsBytes)
+	t.Run("largest definitions", func(t *testing.T) {
+		testObservationWorstCaseFits(t, worstCaseDefinitions(protocol.MaxObservationUpdateChannelDefinitionsLength, protocol.MaxStreamsPerChannel, protocol.MaxChannelOptsBytes))
+	})
+	t.Run("budget shared", func(t *testing.T) {
+		const n = protocol.MaxObservationUpdateChannelDefinitionsLength
+		testObservationWorstCaseFits(t, worstCaseDefinitions(n, budgetFillingStreams(n), 0))
+	})
+}
+
+// budgetFillingStreams is how many streams each of n definitions needs for the
+// n of them to fill maxObservationUpdateChannelDefinitionsBytes.
+func budgetFillingStreams(n int) int {
+	one := proto.Size(protocol.ChannelDefinitionToProto(worstCaseDefinitions(1, 1, 0)[math.MaxUint32]))
+	two := proto.Size(protocol.ChannelDefinitionToProto(worstCaseDefinitions(1, 2, 0)[math.MaxUint32]))
+	return (maxObservationUpdateChannelDefinitionsBytes/n - one) / (two - one)
+}
+
+func testObservationWorstCaseFits(t *testing.T, defs llotypes.ChannelDefinitions) {
+	channels := len(defs)
 	admitting := make(map[llotypes.ChannelID]struct{}, channels)
 	for id := range defs {
 		admitting[id] = struct{}{}
@@ -487,8 +508,12 @@ func TestLimits_ObservationWorstCaseFitsDeclared(t *testing.T) {
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(encoded), ocr3_1types.MaxMaxObservationBytes,
 		"worst-case observation (%d bytes) exceeds the declared limit", len(encoded))
-	t.Logf("worst-case observation: %d bytes of the %d limit, voting %d of %d definitions",
-		len(encoded), ocr3_1types.MaxMaxObservationBytes, len(updates), channels)
+	votes := 0
+	for _, cd := range updates {
+		votes += proto.Size(protocol.ChannelDefinitionToProto(cd))
+	}
+	t.Logf("worst-case observation: %d bytes of the %d limit, voting %d of %d definitions in %d bytes",
+		len(encoded), ocr3_1types.MaxMaxObservationBytes, len(updates), channels, votes)
 }
 
 // TestLimits_PrecursorWorstCaseFitsDeclared builds the largest precursor the
