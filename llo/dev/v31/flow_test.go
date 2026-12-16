@@ -660,7 +660,7 @@ func Test_ValidateObservation_Errors(t *testing.T) {
 func Test_StateTransition_Retirement(t *testing.T) {
 	ctx := tests.Context(t)
 	p := testPlugin(t)
-	p.RetirementReportCodec = protocol.StandardRetirementReportCodec{}
+	p.RetirementReportCodec = protocol.CompactRetirementReportCodec{}
 	kv := newMemKV()
 
 	_, err := p.StateTransition(ctx, 1, ocrtypes.AttributedQuery{}, []ocrtypes.AttributedObservation{ao(0, nil), ao(1, nil), ao(2, nil)}, kv, testBlobs)
@@ -693,7 +693,7 @@ func Test_StateTransition_Retirement(t *testing.T) {
 func Test_StateTransition_RetiredRoundsAreFrozen(t *testing.T) {
 	ctx := tests.Context(t)
 	p := testPlugin(t)
-	p.RetirementReportCodec = protocol.StandardRetirementReportCodec{}
+	p.RetirementReportCodec = protocol.CompactRetirementReportCodec{}
 	kv := newMemKV()
 
 	_, err := p.StateTransition(ctx, 1, ocrtypes.AttributedQuery{}, []ocrtypes.AttributedObservation{ao(0, nil), ao(1, nil), ao(2, nil)}, kv, testBlobs)
@@ -716,7 +716,7 @@ func Test_StateTransition_RetiredRoundsAreFrozen(t *testing.T) {
 
 	frozen := maps.Clone(kv.m)
 	restarted := testPlugin(t)
-	restarted.RetirementReportCodec = protocol.StandardRetirementReportCodec{}
+	restarted.RetirementReportCodec = protocol.CompactRetirementReportCodec{}
 
 	for seqNr, plugin := range map[uint64]*Plugin{4: p, 5: restarted} {
 		// A retired oracle observes nothing, and accepts any observation.

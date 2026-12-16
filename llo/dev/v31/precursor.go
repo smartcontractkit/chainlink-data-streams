@@ -48,6 +48,11 @@ type precursor struct {
 	// report on its own and only carries them, so that its precursors match
 	// those of oracles that bundle.
 	SigningFamilies []llotypes.ReportFormat
+	// RetiredHistoryBackfill holds the channels with a watermark that were
+	// history backfills when the instance retired. Only a retired precursor
+	// sets it: the retirement report hands it over, and Reports has no other
+	// way to know the channels' kinds once retired.
+	RetiredHistoryBackfill map[llotypes.ChannelID]struct{}
 }
 
 // encodePrecursor marshals and frames the precursor. libocr digests these
@@ -147,6 +152,11 @@ func marshalPrecursor(p precursor) (channelState, raw []byte, err error) {
 	}
 	slices.Sort(pb.SigningFamilies)
 
+	for id := range p.RetiredHistoryBackfill {
+		pb.RetiredHistoryBackfillChannelIDs = append(pb.RetiredHistoryBackfillChannelIDs, id)
+	}
+	slices.Sort(pb.RetiredHistoryBackfillChannelIDs)
+
 	if raw, err = deterministicMarshal.Marshal(pb); err != nil {
 		return nil, nil, fmt.Errorf("marshal precursor: %w", err)
 	}
@@ -220,6 +230,18 @@ func decodePrecursor(b ocr3_1types.ReportsPlusPrecursor) (precursor, error) {
 			return precursor{}, fmt.Errorf("signing families not strictly ascending at index %d", i)
 		}
 		p.SigningFamilies = append(p.SigningFamilies, llotypes.ReportFormat(family))
+	}
+	for i, id := range pb.RetiredHistoryBackfillChannelIDs {
+		if i > 0 && id <= pb.RetiredHistoryBackfillChannelIDs[i-1] {
+			return precursor{}, fmt.Errorf("retired history backfill channel IDs not strictly ascending at index %d", i)
+		}
+		if _, ok := p.ValidAfterNanoseconds[id]; !ok {
+			return precursor{}, fmt.Errorf("retired history backfill channel %d has no watermark", id)
+		}
+		if p.RetiredHistoryBackfill == nil {
+			p.RetiredHistoryBackfill = make(map[llotypes.ChannelID]struct{}, len(pb.RetiredHistoryBackfillChannelIDs))
+		}
+		p.RetiredHistoryBackfill[id] = struct{}{}
 	}
 	return p, nil
 }

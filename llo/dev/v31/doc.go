@@ -317,8 +317,9 @@
 // A live DON migrates from the OCR3.0 plugin (llo/v30) to this one without a
 // reporting gap by running the two as separate protocol instances and handing
 // over through the retirement machinery in llo/protocol and llo/retirement.
-// Nothing in that machinery is OCR-version specific: the retirement report is
-// the same JSON (protocol.StandardRetirementReportCodec), and OCR3.1 reuses
+// Nothing in that machinery is OCR-version specific: both versions decode
+// retirement reports with protocol.DecodeRetirementReport, which reads v30's
+// JSON and the compact form v31 writes, and OCR3.1 reuses
 // ocr3types.OnchainKeyring verbatim, so a v3.1 successor verifies a v3.0
 // predecessor's attested report with the same signature scheme, and vice versa.
 // llo/dev/v31/handover_test.go drives both plugins through the handover in both

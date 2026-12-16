@@ -166,6 +166,19 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 		// This mirrors v30, which replaces ValidAfterNanoseconds wholesale with
 		// the report's map and skips carry-forward during promotion.
 		for id, va := range promotedValidAfter {
+			// A watermark of the other kind of channel would make a backfill
+			// skip rows, or a live channel claim validity from an old row, so
+			// such a channel starts as a new one does. A report that does not
+			// say which channels were backfills is taken as it is.
+			if kinds := validPredecessorRetirementReport.HistoryBackfill; kinds != nil {
+				if cd, ok := effective[id]; ok {
+					_, wasBackfill := kinds[id]
+					if wasBackfill != (cd.ReportFormat == llotypes.ReportFormatHistoryBackfill) {
+						p.Logger.Warnw("Not carrying over a predecessor watermark: the channel was the other kind of channel", "channelID", id, "historyBackfill", wasBackfill)
+						continue
+					}
+				}
+			}
 			out.ValidAfterNanoseconds[id] = p.boundPromotedValidAfter(seqNr, id, va, out.ObservationTimestampNanoseconds)
 		}
 	} else {
@@ -326,6 +339,9 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 
 	// After telemetry, which reports every aggregate.
 	out.StreamAggregates = out.reportedAggregates(prev.opts)
+	if out.LifeCycleStage == protocol.LifeCycleStageRetired {
+		out.RetiredHistoryBackfill = historyBackfillsWithWatermarks(effective, out.ValidAfterNanoseconds)
+	}
 	return p.encodePrecursor(out)
 }
 
@@ -343,10 +359,32 @@ func (p *Plugin) retiredStateTransition(r ocr3_1types.KeyValueStateReader) (ocr3
 	if err != nil {
 		return nil, fmt.Errorf("failed to load KV state: %w", err)
 	}
+	// The definitions are frozen once retired, so after the first retired
+	// round the channel cache holds them.
+	cold, err := loadColdKVState(r, p.ChannelCache)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load KV state: %w", err)
+	}
 	return p.encodePrecursor(precursor{
-		LifeCycleStage:        protocol.LifeCycleStageRetired,
-		ValidAfterNanoseconds: validAfter,
+		LifeCycleStage:         protocol.LifeCycleStageRetired,
+		ValidAfterNanoseconds:  validAfter,
+		RetiredHistoryBackfill: historyBackfillsWithWatermarks(cold.channelDefinitions, validAfter),
 	})
+}
+
+// historyBackfillsWithWatermarks returns the channels of defs with a
+// watermark whose definition is a history backfill, nil if none is.
+func historyBackfillsWithWatermarks(defs llotypes.ChannelDefinitions, validAfter map[llotypes.ChannelID]uint64) map[llotypes.ChannelID]struct{} {
+	var backfills map[llotypes.ChannelID]struct{}
+	for id, cd := range defs {
+		if _, ok := validAfter[id]; ok && cd.ReportFormat == llotypes.ReportFormatHistoryBackfill {
+			if backfills == nil {
+				backfills = map[llotypes.ChannelID]struct{}{}
+			}
+			backfills[id] = struct{}{}
+		}
+	}
+	return backfills
 }
 
 // encodePrecursor encodes the round's precursor and records its sizes.
@@ -1234,7 +1272,7 @@ func (p *Plugin) resolvePredecessorRetirement(
 			chosen = &retirementReport
 			continue
 		}
-		if chosen.ProtocolVersion != retirementReport.ProtocolVersion || !maps.Equal(chosen.ValidAfterNanoseconds, retirementReport.ValidAfterNanoseconds) {
+		if !chosen.SameContents(retirementReport) {
 			p.Logger.Errorw("Refusing promotion: valid attested predecessor retirements disagree", "seqNr", seqNr, "predecessorConfigDigest", *p.PredecessorConfigDigest)
 			return nil
 		}
