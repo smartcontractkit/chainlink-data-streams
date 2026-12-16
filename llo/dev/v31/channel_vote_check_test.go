@@ -393,3 +393,17 @@ func Test_CheckChannelVote(t *testing.T) {
 		require.ErrorContains(t, p.channelVoteVerdict(llotypes.ChannelDefinitions{}, nil, llotypes.ChannelDefinitions{1: channel(300), 5: backfillOf(6)}), "target channel 6 not found")
 	})
 }
+
+// The source drops a tombstoned target while its backfill is still live. The
+// tombstone stays, and the rest of the vote still goes in.
+func Test_Onboarding_KeepsTargetOfLiveBackfill(t *testing.T) {
+	const target, backfill, other = llotypes.ChannelID(1), llotypes.ChannelID(2), llotypes.ChannelID(3)
+	tombstoned := handoverChannel()
+	tombstoned.Tombstone = true
+	o := newOnboarding(t)
+	require.Empty(t, o.run(t, llotypes.ChannelDefinitions{target: handoverChannel(), backfill: backfillOf(target)}))
+	require.Empty(t, o.run(t, llotypes.ChannelDefinitions{target: tombstoned, backfill: backfillOf(target)}))
+
+	o.run(t, llotypes.ChannelDefinitions{backfill: backfillOf(target), other: channelOnStream(200)})
+	require.Equal(t, llotypes.ChannelDefinitions{target: tombstoned, backfill: backfillOf(target), other: channelOnStream(200)}, kvChannelDefs(t, o.kv))
+}

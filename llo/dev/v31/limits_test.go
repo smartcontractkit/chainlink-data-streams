@@ -669,3 +669,45 @@ func TestLimits_PrecursorWorstCaseFitsDeclared(t *testing.T) {
 	t.Logf("worst-case precursor: %d bytes of channel state and %d raw, %d framed, of the %d limit",
 		len(channelState), len(raw), len(framed), ocr3_1types.MaxMaxReportsPlusPrecursorBytes)
 }
+
+// TestLimits_ChannelVotesReachASwapPastTheVoteCap fills the vote with
+// independent changes ahead of one half of a swap at the stream ID limit. The
+// vote's prefix fails the budget only because the other half is left out, and
+// that must not hold back the independent changes as well.
+func TestLimits_ChannelVotesReachASwapPastTheVoteCap(t *testing.T) {
+	const f = 1
+	median := func(id llotypes.StreamID) llotypes.Stream {
+		return llotypes.Stream{StreamID: id, Aggregator: llotypes.AggregatorMedian}
+	}
+	jsonChannel := func(streams ...llotypes.Stream) llotypes.ChannelDefinition {
+		return llotypes.ChannelDefinition{ReportFormat: llotypes.ReportFormatJSON, Streams: streams}
+	}
+	others := make([]llotypes.Stream, protocol.MaxObservationStreamValuesLength-1)
+	for i := range others {
+		others[i] = median(llotypes.StreamID(i + 2))
+	}
+	const first, second, fill = llotypes.ChannelID(1), llotypes.ChannelID(50_000), llotypes.ChannelID(100_000)
+	committed := llotypes.ChannelDefinitions{first: jsonChannel(median(1)), second: jsonChannel(median(1)), fill: jsonChannel(others...)}
+	desired := cloneChannelDefinitions(committed)
+	desired[first] = jsonChannel(median(100_001))
+	desired[second] = jsonChannel(median(100_001))
+	for id := first + 1; id < first+maxObservationChannelUpdates; id++ {
+		desired[id] = jsonChannel(median(2))
+	}
+
+	codecs := testPlugin(t).ReportCodecs
+	for round := 0; round < 4 && !maps.EqualFunc(committed, desired, llotypes.ChannelDefinition.Equals); round++ {
+		updates, _ := verifiableChannelUpdates(codecs, committed, nil, channelUpdateVotes(committed, desired), nil)
+		require.NotEmpty(t, updates, "round %d", round)
+		byHash := map[[32]byte]protocol.ChannelDefinitionWithID{}
+		votes := map[[32]byte]int{}
+		for id, cd := range updates {
+			h := [32]byte{}
+			binary.BigEndian.PutUint32(h[:], id)
+			byHash[h] = protocol.ChannelDefinitionWithID{ChannelID: id, ChannelDefinition: cd}
+			votes[h] = f + 1
+		}
+		applyChannelVotes(codecs, nil, committed, nil, byHash, votes, f)
+	}
+	require.True(t, maps.EqualFunc(committed, desired, llotypes.ChannelDefinition.Equals))
+}

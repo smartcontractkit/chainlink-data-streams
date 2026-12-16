@@ -2235,6 +2235,14 @@ func Test_VoteOnChannels_WithholdsOnlyInadmissibleChannels(t *testing.T) {
 		obs := vote(t, p, committed, desired)
 		require.Equal(t, llotypes.ChannelDefinitions{3: channel(300)}, obs.UpdateChannelDefinitions)
 	})
+	t.Run("a backfill of a withheld target is withheld with it", func(t *testing.T) {
+		p := testPlugin(t)
+		p.ReportCodecs[llotypes.ReportFormatJSON] = strictJSONCodec{rejectStream: 200}
+		committed := llotypes.ChannelDefinitions{1: channel(100)}
+		desired := llotypes.ChannelDefinitions{1: channel(200), 2: backfillOnStream(1, 200), 3: channel(300)}
+		obs := vote(t, p, committed, desired)
+		require.Equal(t, llotypes.ChannelDefinitions{3: channel(300)}, obs.UpdateChannelDefinitions)
+	})
 	t.Run("a whole-set finding withholds every update but not removals", func(t *testing.T) {
 		committed := llotypes.ChannelDefinitions{9: tombstone}
 		desired := llotypes.ChannelDefinitions{}

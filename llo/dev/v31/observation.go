@@ -85,6 +85,10 @@ const (
 	maxObservationChannelRemovals = 256
 )
 
+// maxHeldRevotes bounds how many votes an oracle builds in a round when each
+// one's changes are all held back. Each costs a verification of the vote.
+const maxHeldRevotes = 4
+
 // maxObservationDecompressedBytes bounds the TOTAL decompressed blob bytes a
 // single observation may cause, across all of its handles. Without it, the
 // per-blob cap alone would let one peer force

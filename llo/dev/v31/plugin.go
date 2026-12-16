@@ -1,9 +1,11 @@
 package llo
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -383,9 +385,23 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 	// DON first agrees on the tombstone, then on dropping it. Reaping only
 	// shrinks the committed set, so it is voted on even when the desired set
 	// fails verification.
+	//
+	// A tombstone that a live backfill still targets is kept: removing it
+	// leaves the backfill matching nothing, so applyChannelVotes refuses it,
+	// and a vote that carries it fails verification with every update in it.
+	// It goes once the backfill moves or is tombstoned.
+	targeted := map[llotypes.ChannelID]struct{}{}
+	for _, cd := range state.channelDefinitions {
+		if cd.Tombstone || cd.ReportFormat != llotypes.ReportFormatHistoryBackfill {
+			continue
+		}
+		if opts, err := protocol.ParseHistoryBackfillOpts(cd.Opts); err == nil {
+			targeted[opts.TargetChannelID] = struct{}{}
+		}
+	}
 	removable := llotypes.ChannelDefinitions{}
 	for channelID, cd := range state.channelDefinitions {
-		if cd.Tombstone {
+		if _, ok := targeted[channelID]; cd.Tombstone && !ok {
 			removable[channelID] = cd
 		}
 	}
@@ -405,8 +421,30 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 		p.Logger.Errorw("ChannelDefinitionCache.Definitions is invalid", "err", err)
 		return
 	}
-	updates := channelUpdateVotes(state.channelDefinitions, admissible)
-	updates, held := verifiableChannelUpdates(p.ReportCodecs, state.channelDefinitions, obs.RemoveChannelIDs, updates, p.ChannelAnalysisCache)
+	// A vote whose changes are all held back is the same next round, and the
+	// changes after it in the desired set are never voted. Vote again as if
+	// the held changes were not desired, a few times.
+	candidates, revoting := admissible, false
+	var updates llotypes.ChannelDefinitions
+	held := map[llotypes.ChannelID]struct{}{}
+	for range maxHeldRevotes {
+		var h map[llotypes.ChannelID]struct{}
+		updates, h = verifiableChannelUpdates(p.ReportCodecs, state.channelDefinitions, obs.RemoveChannelIDs, channelUpdateVotes(state.channelDefinitions, candidates), p.ChannelAnalysisCache)
+		maps.Copy(held, h)
+		if len(updates) > 0 || len(h) == 0 {
+			break
+		}
+		if !revoting {
+			candidates, revoting = maps.Clone(admissible), true
+		}
+		for id := range h {
+			if cd, ok := state.channelDefinitions[id]; ok {
+				candidates[id] = cd
+			} else {
+				delete(candidates, id)
+			}
+		}
+	}
 	if len(held) > 0 {
 		p.Logger.Debugw("Holding back channel updates that would fail verification without channels outside this vote", "channelIDs", sortedChannelIDSet(held))
 	}
@@ -414,7 +452,7 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 		// The same inputs give the same empty vote every round, so the
 		// desired set will not be reached unless it changes.
 		if pending := protocol.ChangedChannelIDs(state.channelDefinitions, admissible); len(pending) > 0 {
-			p.Logger.Errorw("ChannelDefinitionCache.Definitions has channel changes no vote can carry, such as changes that must be voted together but do not fit in one observation; add them under new channel IDs instead", "channelIDs", sortedChannelIDSet(pending))
+			p.Logger.Errorw("No pending channel updates fit the vote after dependency and budget checks", "channelIDs", sortedChannelIDSet(pending))
 		}
 	}
 	obs.UpdateChannelDefinitions = updates
@@ -437,9 +475,15 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 // A committed backfill that fails once the vote applies is attributed to the
 // update of its target. channelUpdateVotes votes such a target together with
 // its backfills, but one of them can still be held back, for instance when it
-// now targets a channel the vote does not carry. When the check finds a
-// problem it cannot attribute to one of the updates, every update is held
-// back.
+// now targets a channel the vote does not carry.
+//
+// A whole-set budget the vote exceeds is attributed to no one update. A vote
+// is a prefix of the changes, so it can hold half of a change that fits only
+// whole, such as one of two channels moving to a new stream at the stream ID
+// budget, and the same prefix comes back every round. Holding back the whole
+// vote would starve every other change in it, so the updates that fit are
+// kept instead (see fitWithinBudgets). Only a problem that remains once they
+// alone are voted holds back every update.
 func verifiableChannelUpdates(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed llotypes.ChannelDefinitions, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache) (llotypes.ChannelDefinitions, map[llotypes.ChannelID]struct{}) {
 	held := map[llotypes.ChannelID]struct{}{}
 	for len(updates) > 0 {
@@ -447,10 +491,20 @@ func verifiableChannelUpdates(codecs map[llotypes.ReportFormat]protocol.ReportCo
 		if err != nil {
 			breaking := targetsOfBroken(committed, updates, err)
 			if len(breaking) == 0 {
-				for id := range updates {
-					held[id] = struct{}{}
+				fitting := fitWithinBudgets(codecs, committed, removals, updates, cache)
+				if len(fitting) == len(updates) {
+					fitting = nil
 				}
-				return llotypes.ChannelDefinitions{}, held
+				for id := range updates {
+					if _, ok := fitting[id]; !ok {
+						held[id] = struct{}{}
+					}
+				}
+				if len(fitting) == 0 {
+					return llotypes.ChannelDefinitions{}, held
+				}
+				updates = fitting
+				continue
 			}
 			maps.Copy(failing, breaking)
 		}
@@ -468,6 +522,115 @@ func verifiableChannelUpdates(codecs map[llotypes.ReportFormat]protocol.ReportCo
 		updates = trimmed
 	}
 	return updates, held
+}
+
+// fitWithinBudgets returns the updates that fit the whole-set budgets and the
+// channel limit, taken a group at a time in channel ID order: a group is kept
+// if it fits together with the groups kept before it. A group is the updates
+// connected through history backfill targets, which pass verification only
+// together. A group that doesn't fit is tried again without its backfills,
+// then a channel at a time.
+// Each group is measured against the budget as it stands, so the cost grows
+// with the vote, not with the vote times the set.
+func fitWithinBudgets(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed llotypes.ChannelDefinitions, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache) llotypes.ChannelDefinitions {
+	base := make(llotypes.ChannelDefinitions, len(committed))
+	for id, def := range committed {
+		if _, removed := removals[id]; !removed {
+			base[id] = def
+		}
+	}
+	budget := protocol.NewChannelDefinitionsBudget(codecs, base, cache)
+	channels := len(base)
+	fitting := llotypes.ChannelDefinitions{}
+	fits := func(group []llotypes.ChannelID) bool {
+		changes := make([]protocol.ChannelChange, 0, len(group))
+		added := 0
+		for _, id := range group {
+			change := protocol.ChannelChange{ChannelID: id, Next: updates[id]}
+			if prev, ok := base[id]; ok {
+				change.Prev = &prev
+			} else {
+				added++
+			}
+			changes = append(changes, change)
+		}
+		if channels+added > protocol.MaxOutcomeChannelDefinitionsLength || !budget.ReplaceAll(changes) {
+			return false
+		}
+		channels += added
+		for _, id := range group {
+			fitting[id] = updates[id]
+		}
+		return true
+	}
+	for _, group := range backfillGroups(base, updates) {
+		if fits(group) {
+			continue
+		}
+		// Members can go in without the rest of their group: a target without
+		// its new backfills, or a channel leaving the group, such as a
+		// backfill turned live. One that needs the others fails verification
+		// next and is held back.
+		targets := slices.DeleteFunc(slices.Clone(group), func(id llotypes.ChannelID) bool {
+			return updates[id].ReportFormat == llotypes.ReportFormatHistoryBackfill
+		})
+		if len(targets) > 0 && len(targets) < len(group) && fits(targets) {
+			continue
+		}
+		for _, id := range group {
+			fits([]llotypes.ChannelID{id})
+		}
+	}
+	return fitting
+}
+
+// backfillGroups partitions updates into the sets connected by a history
+// backfill's target, as committed or as updated, each sorted, in order of
+// their first channel ID.
+func backfillGroups(committed, updates llotypes.ChannelDefinitions) [][]llotypes.ChannelID {
+	parent := make(map[llotypes.ChannelID]llotypes.ChannelID, len(updates))
+	var find func(llotypes.ChannelID) llotypes.ChannelID
+	find = func(id llotypes.ChannelID) llotypes.ChannelID {
+		if parent[id] == id {
+			return id
+		}
+		root := find(parent[id])
+		parent[id] = root
+		return root
+	}
+	for id := range updates {
+		parent[id] = id
+	}
+	join := func(id llotypes.ChannelID, cd llotypes.ChannelDefinition) {
+		if cd.ReportFormat != llotypes.ReportFormatHistoryBackfill {
+			return
+		}
+		opts, err := protocol.ParseHistoryBackfillOpts(cd.Opts)
+		if err != nil {
+			return
+		}
+		if _, ok := updates[opts.TargetChannelID]; ok {
+			parent[find(id)] = find(opts.TargetChannelID)
+		}
+	}
+	for id, cd := range updates {
+		join(id, cd)
+		if prev, ok := committed[id]; ok {
+			join(id, prev)
+		}
+	}
+	byRoot := map[llotypes.ChannelID][]llotypes.ChannelID{}
+	for id := range updates {
+		root := find(id)
+		byRoot[root] = append(byRoot[root], id)
+	}
+	groups := make([][]llotypes.ChannelID, 0, len(byRoot))
+	for _, group := range byRoot {
+		sortChannelIDs(group)
+		groups = append(groups, group)
+	}
+	slices.SortFunc(groups, func(a, b []llotypes.ChannelID) int { return cmp.Compare(a[0], b[0]) })
+	return groups
 }
 
 // checkChannelVote verifies the set a vote advocates: the committed set with
@@ -590,9 +753,8 @@ func (p *Plugin) channelVoteVerdict(committed llotypes.ChannelDefinitions, remov
 // are not, or a grandfathered channel would freeze channel voting entirely.
 //
 // Reverting a channel can expose a finding against another one, such as a
-// history backfill channel whose target was reverted, so the result is
-// verified once more and rejected as a whole if it still fails. An error means
-// no update is admissible.
+// history backfill channel whose target was reverted, so that one is reverted
+// too, until the result verifies. An error means no update is admissible.
 func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed, expected llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache) (llotypes.ChannelDefinitions, map[llotypes.ChannelID]struct{}, error) {
 	admitting := protocol.ChangedChannelIDs(committed, expected)
 	skipped, err := protocol.InadmissibleChannelIDsWithCache(codecs, expected, admitting, cache)
@@ -602,23 +764,24 @@ func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.Repo
 
 	// expected may share its backing map with the committed set.
 	admissible := cloneChannelDefinitions(expected)
-	for channelID := range skipped {
-		if prev, ok := committed[channelID]; ok {
-			admissible[channelID] = prev
-		} else {
-			delete(admissible, channelID)
+	withheld := map[llotypes.ChannelID]struct{}{}
+	// Each pass withholds at least one more changed channel, so this ends by
+	// the time every change is withheld and the committed set is left.
+	for len(skipped) > 0 {
+		for channelID := range skipped {
+			withheld[channelID] = struct{}{}
+			if prev, ok := committed[channelID]; ok {
+				admissible[channelID] = prev
+			} else {
+				delete(admissible, channelID)
+			}
+		}
+		admitting = protocol.ChangedChannelIDs(committed, admissible)
+		if skipped, err = protocol.InadmissibleChannelIDsWithCache(codecs, admissible, admitting, cache); err != nil {
+			return nil, withheld, err
 		}
 	}
-
-	admitting = protocol.ChangedChannelIDs(committed, admissible)
-	rest, err := protocol.InadmissibleChannelIDsWithCache(codecs, admissible, admitting, cache)
-	if err == nil && len(rest) > 0 {
-		err = fmt.Errorf("channels %v fail admission once channels %v are withheld", sortedChannelIDSet(rest), sortedChannelIDSet(skipped))
-	}
-	if err != nil {
-		return nil, skipped, err
-	}
-	return admissible, skipped, nil
+	return admissible, withheld, nil
 }
 
 // channelUpdateVotes returns the channels in expected that are new or changed
@@ -664,9 +827,17 @@ func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions) llotype
 		_, ok := changed[opts.TargetChannelID]
 		return opts.TargetChannelID, ok
 	}
-	passes := func(backfill llotypes.ChannelDefinition, target llotypes.ChannelID, defs llotypes.ChannelDefinitions) bool {
-		cd, ok := defs[target]
-		return ok && protocol.ValidateHistoryBackfillAgainstDefinitions(backfill, llotypes.ChannelDefinitions{target: cd}, 0) == nil
+	// An omitted backfill stays live until it is tombstoned. Skip any
+	// target change it blocks before spending vote space on it.
+	if len(changed) > 0 {
+		for id, cd := range committed {
+			if _, listed := expected[id]; listed {
+				continue
+			}
+			if target, ok := changedTargetOf(cd, id); ok && !matchesTarget(cd, target, expected) && matchesTarget(cd, target, committed) {
+				delete(changed, target)
+			}
+		}
 	}
 	needs := make(map[llotypes.ChannelID][]llotypes.ChannelID)
 	for _, channelID := range expectedChannelIDs {
@@ -674,12 +845,12 @@ func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions) llotype
 			continue
 		}
 		if prev, exists := committed[channelID]; exists {
-			if target, ok := changedTargetOf(prev, channelID); ok && !passes(prev, target, expected) {
+			if target, ok := changedTargetOf(prev, channelID); ok && !matchesTarget(prev, target, expected) {
 				needs[target] = append(needs[target], channelID)
 			}
 		}
 		cd := expected[channelID]
-		if target, ok := changedTargetOf(cd, channelID); ok && !passes(cd, target, committed) {
+		if target, ok := changedTargetOf(cd, channelID); ok && !matchesTarget(cd, target, committed) {
 			needs[channelID] = append(needs[channelID], target)
 		}
 	}
