@@ -160,6 +160,25 @@ func Test_ChannelAnalysisCache(t *testing.T) {
 		require.Equal(t, int64(2), verifies)
 	})
 
+	t.Run("Prune keeps channels any of its sets holds", func(t *testing.T) {
+		codec := &countingReportCodec{}
+		cache := NewChannelAnalysisCache()
+		committed := llotypes.ChannelDefinitions{1: cacheTestDef(`{"a":1}`)}
+		pending := llotypes.ChannelDefinitions{2: cacheTestDef(`{"a":2}`)}
+		gone := llotypes.ChannelDefinitions{3: cacheTestDef(`{"a":3}`)}
+
+		recordFacts(t, codec, committed, cache)
+		recordFacts(t, codec, pending, cache)
+		recordFacts(t, codec, gone, cache)
+		cache.Prune(committed, pending)
+		for _, defs := range []llotypes.ChannelDefinitions{committed, pending, gone} {
+			require.NoError(t, VerifyChannelDefinitionsWithCache(countingCodecs(codec), defs, cache))
+		}
+
+		verifies, _, _ := codec.calls()
+		require.Equal(t, int64(4), verifies, "only the channel in neither set is verified again")
+	})
+
 	t.Run("a read-only view hits existing entries and records none", func(t *testing.T) {
 		codec := &countingReportCodec{}
 		cache := NewChannelAnalysisCache()

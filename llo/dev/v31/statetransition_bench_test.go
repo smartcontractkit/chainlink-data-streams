@@ -76,9 +76,8 @@ const (
 // channels.
 func benchChannelDefinitions(c stateTransitionBenchCase) llotypes.ChannelDefinitions {
 	type abiEntry struct {
-		Multiplier string            `json:"multiplier"`
-		StreamID   llotypes.StreamID `json:"streamID"`
-		Type       string            `json:"type"`
+		Multiplier string `json:"multiplier"`
+		Type       string `json:"type"`
 	}
 	type abiOpts struct {
 		ABI              []abiEntry `json:"abi"`
@@ -101,7 +100,7 @@ func benchChannelDefinitions(c stateTransitionBenchCase) llotypes.ChannelDefinit
 		for k := range c.payloadStreamsPerChannel {
 			sid := benchLinkStreamID + 1 + llotypes.StreamID((i*c.payloadStreamsPerChannel+k)%c.streams) //nolint:gosec // G115 bounded by the case
 			streams = append(streams, llotypes.Stream{StreamID: sid, Aggregator: llotypes.AggregatorMedian})
-			opts.ABI = append(opts.ABI, abiEntry{Multiplier: "1000000000000000000", StreamID: sid, Type: "int192"})
+			opts.ABI = append(opts.ABI, abiEntry{Multiplier: "1000000000000000000", Type: "int192"})
 		}
 		raw, err := json.Marshal(opts)
 		if err != nil {

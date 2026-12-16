@@ -1,12 +1,14 @@
 package llo
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"golang.org/x/exp/maps"
@@ -80,6 +82,9 @@ type Plugin struct {
 	// through a read-only view, so peers cannot evict them. May be nil, in
 	// which case nothing is memoized.
 	ChannelAnalysisCache *protocol.ChannelAnalysisCache
+
+	// limits, when set, replaces the default bounds (see pluginLimits).
+	limits *pluginLimits
 	// voteVerdicts memoizes ValidateObservation's verdict on each distinct
 	// channel vote. May be nil, in which case every vote is verified.
 	voteVerdicts *voteVerdicts
@@ -107,6 +112,10 @@ type Plugin struct {
 	// pump gathers stream observations and broadcasts them as blobs off the OCR
 	// critical path. Observation only picks up the handle it parked.
 	pump *blobPump
+
+	// canonical remembers each channel's canonical opts from the last round,
+	// see canonicalOpts.
+	canonical canonicalOptsMemo
 
 	// From offchain config
 	ProtocolVersion                     uint32
@@ -184,10 +193,7 @@ func (p *Plugin) Observation(ctx context.Context, seqNr uint64, _ ocrtypes.Attri
 	// but a version skew can make it reachable.
 	// Report the finding and carry on, which is the same treatment the
 	// admission-only findings get in voteOnChannels.
-	// The committed set is the authority on which channels exist, so this is
-	// where entries for channels that are gone are dropped.
-	p.ChannelAnalysisCache.Prune(state.channelDefinitions)
-	if badChannels, verifyErr := protocol.UnverifiableChannelIDsWithCache(p.ReportCodecs, state.channelDefinitions, p.ChannelAnalysisCache); len(badChannels) > 0 || verifyErr != nil {
+	if badChannels, verifyErr := protocol.UnverifiableChannelIDsWithin(p.ReportCodecs, state.channelDefinitions, p.ChannelAnalysisCache, p.setLimits()); len(badChannels) > 0 || verifyErr != nil {
 		p.Logger.Errorw("Committed channel definitions fail baseline verification on this build", "stage", "Observation", "seqNr", seqNr, "channelIDs", sortedChannelIDSet(badChannels), "err", verifyErr)
 	}
 
@@ -378,7 +384,11 @@ func (p *Plugin) voteOnPredecessorConfig(obs *Observation, seqNr uint64) {
 func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 	obs.RemoveChannelIDs = map[llotypes.ChannelID]struct{}{}
 
-	expectedChannelDefs := p.ChannelDefinitionCache.Definitions(state.channelDefinitions)
+	expectedChannelDefs := p.canonical.canonicalOpts(state.channelDefinitions, p.ChannelDefinitionCache.Definitions(state.channelDefinitions))
+	// A channel in neither set is gone. One only in the expected set is
+	// pending, and analyzed below every round until it is voted in: dropping
+	// it would redo that work each round, for every pending channel.
+	p.ChannelAnalysisCache.Prune(state.channelDefinitions, expectedChannelDefs)
 
 	// Only tombstoned channels are removal candidates. A live channel missing
 	// from the desired set is not read as "remove": a cache that returns a
@@ -414,7 +424,7 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 		obs.RemoveChannelIDs[channelID] = struct{}{}
 	}
 
-	admissible, skipped, err := admissibleChannelDefinitions(p.ReportCodecs, state.channelDefinitions, expectedChannelDefs, p.ChannelAnalysisCache)
+	admissible, skipped, err := admissibleChannelDefinitions(p.ReportCodecs, state.channelDefinitions, expectedChannelDefs, p.ChannelAnalysisCache, p.setLimits())
 	if len(skipped) > 0 {
 		p.Logger.Errorw("ChannelDefinitionCache.Definitions has inadmissible channels, not voting for them", "channelIDs", sortedChannelIDSet(skipped))
 	}
@@ -432,7 +442,7 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 	held := map[llotypes.ChannelID]struct{}{}
 	for range maxHeldRevotes {
 		var h map[llotypes.ChannelID]struct{}
-		updates, h = verifiableChannelUpdates(p.ReportCodecs, state.channelDefinitions, obs.RemoveChannelIDs, channelUpdateVotes(state.channelDefinitions, candidates), p.ChannelAnalysisCache)
+		updates, h = verifiableChannelUpdates(p.ReportCodecs, state.channelDefinitions, obs.RemoveChannelIDs, channelUpdateVotes(state.channelDefinitions, candidates, p.voteCaps()), p.ChannelAnalysisCache, p.setLimits())
 		maps.Copy(held, h)
 		if len(updates) > 0 || len(h) == 0 {
 			break
@@ -461,6 +471,80 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 	obs.UpdateChannelDefinitions = updates
 }
 
+// canonicalOpts returns expected with each channel's opts in the form they read
+// back from the committed set (see protocol.CanonicalOpts), so that opts the
+// source writes another way do not read as a change and get voted for every
+// round. Opts equal to the committed ones are already in that form. expected
+// is copied only if something changes.
+func canonicalOpts(committed, expected llotypes.ChannelDefinitions) llotypes.ChannelDefinitions {
+	return (*canonicalOptsMemo)(nil).canonicalOpts(committed, expected)
+}
+
+// canonicalOptsMemo keeps, per channel, the opts the source last wrote and
+// their canonical form. A source that writes opts another way than they are
+// stored does so every round, and the definition cache normally hands back
+// the same slices, so comparing them is cheaper than the global memo's lookup,
+// which hashes the opts under a lock.
+type canonicalOptsMemo struct {
+	mu sync.Mutex
+	m  map[llotypes.ChannelID]canonicalOptsEntry
+}
+
+type canonicalOptsEntry struct {
+	format    llotypes.ReportFormat
+	source    []byte
+	canonical []byte
+}
+
+func (c *canonicalOptsMemo) canonicalOpts(committed, expected llotypes.ChannelDefinitions) llotypes.ChannelDefinitions {
+	if c != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.m == nil {
+			c.m = make(map[llotypes.ChannelID]canonicalOptsEntry)
+		}
+		if len(c.m) > len(expected) {
+			for id := range c.m {
+				if _, ok := expected[id]; !ok {
+					delete(c.m, id)
+				}
+			}
+		}
+	}
+	out, copied := expected, false
+	for channelID, cd := range expected {
+		if prev, ok := committed[channelID]; ok && bytes.Equal(prev.Opts, cd.Opts) {
+			continue
+		}
+		var canonical []byte
+		if e, ok := c.lookup(channelID); ok && e.format == cd.ReportFormat && bytes.Equal(e.source, cd.Opts) {
+			canonical = e.canonical
+		} else {
+			canonical = protocol.CanonicalOpts(cd.ReportFormat, cd.Opts)
+			if c != nil {
+				c.m[channelID] = canonicalOptsEntry{cd.ReportFormat, cd.Opts, canonical}
+			}
+		}
+		if bytes.Equal(canonical, cd.Opts) {
+			continue
+		}
+		if !copied {
+			out, copied = maps.Clone(expected), true
+		}
+		cd.Opts = canonical
+		out[channelID] = cd
+	}
+	return out
+}
+
+func (c *canonicalOptsMemo) lookup(id llotypes.ChannelID) (canonicalOptsEntry, bool) {
+	if c == nil {
+		return canonicalOptsEntry{}, false
+	}
+	e, ok := c.m[id]
+	return e, ok
+}
+
 // verifiableChannelUpdates trims updates until checkChannelVote, the check
 // ValidateObservation applies, passes. It returns the trimmed updates and the
 // channels it held back.
@@ -487,14 +571,14 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 // vote would starve every other change in it, so the updates that fit are
 // kept instead (see fitWithinBudgets). Only a problem that remains once they
 // alone are voted holds back every update.
-func verifiableChannelUpdates(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed llotypes.ChannelDefinitions, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache) (llotypes.ChannelDefinitions, map[llotypes.ChannelID]struct{}) {
+func verifiableChannelUpdates(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed llotypes.ChannelDefinitions, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache, limits protocol.SetLimits) (llotypes.ChannelDefinitions, map[llotypes.ChannelID]struct{}) {
 	held := map[llotypes.ChannelID]struct{}{}
 	for len(updates) > 0 {
-		failing, err := checkChannelVote(codecs, committed, removals, updates, cache)
+		failing, err := checkChannelVote(codecs, committed, removals, updates, cache, limits)
 		if err != nil {
 			breaking := targetsOfBroken(committed, updates, err)
 			if len(breaking) == 0 {
-				fitting := fitWithinBudgets(codecs, committed, removals, updates, cache)
+				fitting := fitWithinBudgets(codecs, committed, removals, updates, cache, limits)
 				if len(fitting) == len(updates) {
 					fitting = nil
 				}
@@ -535,14 +619,14 @@ func verifiableChannelUpdates(codecs map[llotypes.ReportFormat]protocol.ReportCo
 // then a channel at a time.
 // Each group is measured against the budget as it stands, so the cost grows
 // with the vote, not with the vote times the set.
-func fitWithinBudgets(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed llotypes.ChannelDefinitions, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache) llotypes.ChannelDefinitions {
+func fitWithinBudgets(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed llotypes.ChannelDefinitions, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache, limits protocol.SetLimits) llotypes.ChannelDefinitions {
 	base := make(llotypes.ChannelDefinitions, len(committed))
 	for id, def := range committed {
 		if _, removed := removals[id]; !removed {
 			base[id] = def
 		}
 	}
-	budget := protocol.NewChannelDefinitionsBudget(codecs, base, cache)
+	budget := protocol.NewChannelDefinitionsBudget(codecs, base, cache, limits)
 	channels := len(base)
 	fitting := llotypes.ChannelDefinitions{}
 	fits := func(group []llotypes.ChannelID) bool {
@@ -557,7 +641,7 @@ func fitWithinBudgets(codecs map[llotypes.ReportFormat]protocol.ReportCodec, com
 			}
 			changes = append(changes, change)
 		}
-		if channels+added > protocol.MaxOutcomeChannelDefinitionsLength || !budget.ReplaceAll(changes) {
+		if channels+added > limits.MaxChannels || !budget.ReplaceAll(changes) {
 			return false
 		}
 		channels += added
@@ -650,7 +734,7 @@ func backfillGroups(committed, updates llotypes.ChannelDefinitions) [][]llotypes
 // committed set can fail verification when a newer build rejects a channel
 // an older one committed, or when votes from oracles with different desired
 // sets commit a history backfill channel without its target.
-func checkChannelVote(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed llotypes.ChannelDefinitions, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache) (map[llotypes.ChannelID]struct{}, error) {
+func checkChannelVote(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed llotypes.ChannelDefinitions, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache, limits protocol.SetLimits) (map[llotypes.ChannelID]struct{}, error) {
 	merged := make(llotypes.ChannelDefinitions, len(committed)+len(updates))
 	for id, def := range committed {
 		if _, removed := removals[id]; !removed {
@@ -660,11 +744,11 @@ func checkChannelVote(codecs map[llotypes.ReportFormat]protocol.ReportCodec, com
 	for id, def := range updates {
 		merged[id] = def
 	}
-	implicated, setErr := protocol.UnverifiableChannelIDsWithCache(codecs, merged, cache)
+	implicated, setErr := protocol.UnverifiableChannelIDsWithin(codecs, merged, cache, limits)
 	if setErr == nil && len(implicated) == 0 {
 		return nil, nil
 	}
-	before, beforeSetErr := protocol.UnverifiableChannelIDsWithCache(codecs, committed, cache)
+	before, beforeSetErr := protocol.UnverifiableChannelIDsWithin(codecs, committed, cache, limits)
 
 	failing := map[llotypes.ChannelID]struct{}{}
 	var broken []llotypes.ChannelID
@@ -725,7 +809,7 @@ func targetsOfBroken(committed, updates llotypes.ChannelDefinitions, err error) 
 // failing updated channels, each verified alone, in channel ID order.
 func (p *Plugin) channelVoteVerdict(committed llotypes.ChannelDefinitions, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions) error {
 	cache := p.ChannelAnalysisCache.ReadOnly()
-	failing, err := checkChannelVote(p.ReportCodecs, committed, removals, updates, cache)
+	failing, err := checkChannelVote(p.ReportCodecs, committed, removals, updates, cache, p.setLimits())
 	if err == nil && len(failing) == 0 {
 		return nil
 	}
@@ -758,9 +842,9 @@ func (p *Plugin) channelVoteVerdict(committed llotypes.ChannelDefinitions, remov
 // Reverting a channel can expose a finding against another one, such as a
 // history backfill channel whose target was reverted, so that one is reverted
 // too, until the result verifies. An error means no update is admissible.
-func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed, expected llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache) (llotypes.ChannelDefinitions, map[llotypes.ChannelID]struct{}, error) {
+func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed, expected llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache, limits protocol.SetLimits) (llotypes.ChannelDefinitions, map[llotypes.ChannelID]struct{}, error) {
 	admitting := protocol.ChangedChannelIDs(committed, expected)
-	skipped, err := protocol.InadmissibleChannelIDsWithCache(codecs, expected, admitting, cache)
+	skipped, err := protocol.InadmissibleChannelIDsWithin(codecs, expected, admitting, cache, limits)
 	if err != nil || len(skipped) == 0 {
 		return expected, skipped, err
 	}
@@ -780,7 +864,7 @@ func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.Repo
 			}
 		}
 		admitting = protocol.ChangedChannelIDs(committed, admissible)
-		if skipped, err = protocol.InadmissibleChannelIDsWithCache(codecs, admissible, admitting, cache); err != nil {
+		if skipped, err = protocol.InadmissibleChannelIDsWithin(codecs, admissible, admitting, cache, limits); err != nil {
 			return nil, withheld, err
 		}
 	}
@@ -788,9 +872,8 @@ func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.Repo
 }
 
 // channelUpdateVotes returns the channels in expected that are new or changed
-// against committed, up to maxObservationChannelUpdates channels and
-// maxObservationUpdateChannelDefinitionsBytes encoded bytes. The rest are voted
-// on in later rounds.
+// against committed, up to caps.updates channels and caps.bytes encoded bytes.
+// The rest are voted on in later rounds.
 //
 // The only check between channels is a history backfill's against its
 // target, so a change can need another one in the same vote in two ways. A
@@ -807,7 +890,7 @@ func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.Repo
 // check without the target, so if backfills went first they could fill the
 // vote with changes verifiableChannelUpdates holds back, and the vote would
 // carry nothing and repeat every round.
-func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions) llotypes.ChannelDefinitions {
+func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions, caps voteCaps) llotypes.ChannelDefinitions {
 	expectedChannelIDs := maps.Keys(expected)
 	sortChannelIDs(expectedChannelIDs)
 	changed := make(map[llotypes.ChannelID]struct{})
@@ -864,7 +947,7 @@ func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions) llotype
 	sizeOf := func(channelID llotypes.ChannelID) int {
 		n, ok := sizes[channelID]
 		if !ok {
-			n = proto.Size(protocol.ChannelDefinitionToProto(expected[channelID]))
+			n = proto.Size(protocol.ChannelDefinitionToPackedProto(expected[channelID]))
 			sizes[channelID] = n
 		}
 		return n
@@ -885,8 +968,8 @@ func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions) llotype
 		seen[channelID] = pass
 		groupSize := sizeOf(channelID)
 		fits := func() bool {
-			return len(updates)+len(group) <= maxObservationChannelUpdates &&
-				size+groupSize <= maxObservationUpdateChannelDefinitionsBytes
+			return len(updates)+len(group) <= caps.updates &&
+				size+groupSize <= caps.bytes
 		}
 		for i := 0; i < len(group) && fits(); i++ {
 			for _, needed := range needs[group[i]] {
@@ -913,7 +996,7 @@ func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions) llotype
 	}
 	for _, backfills := range []bool{false, true} {
 		for _, channelID := range expectedChannelIDs {
-			if len(updates) >= maxObservationChannelUpdates {
+			if len(updates) >= caps.updates {
 				return updates
 			}
 			if _, ok := changed[channelID]; !ok {
@@ -987,10 +1070,7 @@ func (p *Plugin) ValidateObservation(ctx context.Context, seqNr uint64, _ ocrtyp
 	if err != nil {
 		return fmt.Errorf("failed to load KV state for channel definition validation: %w", err)
 	}
-	key, err := voteVerdictKeyFor(state.channelStateSeqNr, observation.RemoveChannelIDs, observation.UpdateChannelDefinitions)
-	if err != nil {
-		return err
-	}
+	key := voteVerdictKeyFor(state.channelStateSeqNr, observation.RemoveChannelIDs, observation.UpdateChannelDefinitions)
 	verdict, ok := p.voteVerdicts.get(key)
 	if !ok {
 		verdict = p.channelVoteVerdict(state.channelDefinitions, observation.RemoveChannelIDs, observation.UpdateChannelDefinitions)
@@ -1052,6 +1132,35 @@ func (p *Plugin) ObservationQuorum(ctx context.Context, seqNr uint64, _ ocrtypes
 // the StateTransition invariant.
 func (p *Plugin) hasObservationQuorum(aos []ocrtypes.AttributedObservation) bool {
 	return quorumhelper.ObservationCountReachesObservationQuorum(quorumhelper.QuorumByzQuorum, p.N, p.F, aos)
+}
+
+// setLimits are the whole-set bounds v31 verifies definition sets against.
+// v31 stores opts packed, so the opts budget counts packed bytes.
+func (p *Plugin) setLimits() protocol.SetLimits {
+	if p.limits != nil {
+		return p.limits.set
+	}
+	return protocol.SetLimits{MaxChannels: protocol.MaxOutcomeChannelDefinitionsLength, PackedOpts: true}
+}
+
+// voteCaps bound what one observation votes for.
+type voteCaps struct{ updates, bytes int }
+
+var defaultVoteCaps = voteCaps{updates: maxObservationChannelUpdates, bytes: maxObservationUpdateChannelDefinitionsBytes}
+
+func (p *Plugin) voteCaps() voteCaps {
+	if p.limits != nil {
+		return p.limits.votes
+	}
+	return defaultVoteCaps
+}
+
+// pluginLimits replaces the bounds on the definition set and on votes, so that
+// a test reaches them with a handful of channels. Smaller bounds than the
+// defaults only: decoding still enforces the defaults.
+type pluginLimits struct {
+	set   protocol.SetLimits
+	votes voteCaps
 }
 
 // Committed is a no-op: LLO has no on-commit side effects, and Committed is not

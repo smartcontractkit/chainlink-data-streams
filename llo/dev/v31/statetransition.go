@@ -153,7 +153,7 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 	// only: they take effect next round.
 	if out.LifeCycleStage != protocol.LifeCycleStageRetired && tally.hasChannelVotes() {
 		pending = cloneChannelDefinitions(prev.channelDefinitions)
-		applyChannelVotes(p.ReportCodecs, p.ChannelAnalysisCache.ReadOnly(), pending, tally.removeChannelVotesByID, tally.updateChannelDefinitionsByHash, tally.updateChannelVotesByHash, p.F)
+		applyChannelVotes(p.ReportCodecs, p.ChannelAnalysisCache.ReadOnly(), pending, tally.removeChannelVotesByID, tally.updateChannelDefinitionsByHash, tally.updateChannelVotesByHash, p.F, p.setLimits())
 	}
 
 	// validAfter. Each watermark belongs to the channel as it was defined
@@ -394,7 +394,7 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 	p.captureAttributedObservationTelemetry(out, seqNr, tally.attributed)
 
 	// After telemetry, which reports every aggregate.
-	out.StreamAggregates = out.reportedAggregates(prev.opts)
+	out.reported = out.reportedAggregates(prev.opts)
 	if out.LifeCycleStage == protocol.LifeCycleStageRetired {
 		out.RetiredHistoryBackfill = out.backfillWatermarks
 	}
@@ -544,6 +544,7 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 	wg.Wait()
 
 	refs := make([]valuesRef, 0, len(aos))
+	updateCandidates := channelUpdateCandidates{}
 	for i, ao := range aos {
 		observation, derr := decoded[i], decodeErrs[i]
 		if derr != nil {
@@ -596,10 +597,7 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 			tally.removeChannelVotesByID[channelID]++
 		}
 		for channelID, channelDefinition := range observation.UpdateChannelDefinitions {
-			defWithID := protocol.ChannelDefinitionWithID{ChannelDefinition: channelDefinition, ChannelID: channelID}
-			h := makeChannelHash(defWithID)
-			tally.updateChannelVotesByHash[h]++
-			tally.updateChannelDefinitionsByHash[h] = defWithID
+			updateCandidates.vote(channelID, channelDefinition)
 		}
 		if observation.columns != nil || len(observation.StreamValues) > 0 {
 			refs = append(refs, valuesRef{
@@ -610,6 +608,7 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 			})
 		}
 	}
+	updateCandidates.tally(tally.updateChannelDefinitionsByHash, tally.updateChannelVotesByHash)
 	if p.BlobPayloads != nil && p.BlobPayloads.typed {
 		tally.columns = tallyColumns(refs)
 	}
@@ -617,6 +616,41 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 		tallyStreamValues(tally.streamObservations, refs)
 	}
 	return tally, nil
+}
+
+// channelUpdateCandidates counts the votes for each distinct definition of a
+// channel. Honest oracles vote the same definitions, so a round of n votes for
+// k channels holds k candidates: matching a vote by Equals and hashing each
+// candidate once costs less than hashing every vote. Equals compares every
+// field the channel hash covers, so the counts are the ones hashing each vote
+// would give.
+type channelUpdateCandidates map[llotypes.ChannelID][]channelUpdateCandidate
+
+type channelUpdateCandidate struct {
+	def   llotypes.ChannelDefinition
+	votes int
+}
+
+func (c channelUpdateCandidates) vote(channelID llotypes.ChannelID, cd llotypes.ChannelDefinition) {
+	candidates := c[channelID]
+	for i := range candidates {
+		if candidates[i].def.Equals(cd) {
+			candidates[i].votes++
+			return
+		}
+	}
+	c[channelID] = append(candidates, channelUpdateCandidate{def: cd, votes: 1})
+}
+
+func (c channelUpdateCandidates) tally(defsByHash map[[32]byte]protocol.ChannelDefinitionWithID, votesByHash map[[32]byte]int) {
+	for channelID, candidates := range c {
+		for _, candidate := range candidates {
+			defWithID := protocol.ChannelDefinitionWithID{ChannelDefinition: candidate.def, ChannelID: channelID}
+			h := makeChannelHash(defWithID)
+			votesByHash[h] += candidate.votes
+			defsByHash[h] = defWithID
+		}
+	}
 }
 
 // mergeCodecSupport overlays this round's advertisements on the persisted ones,
@@ -704,7 +738,7 @@ func bundleableFamilies(support map[llotypes.ReportFormat]int, f int) []llotypes
 }
 
 // applyChannelVotes applies remove/add votes with a >F threshold, respecting
-// MaxOutcomeChannelDefinitionsLength and the whole-set budgets of
+// limits.MaxChannels and the whole-set budgets of
 // protocol.ChannelDefinitionsBudget: all updates at once if the result fits,
 // otherwise one at a time in ascending channelID order.
 //
@@ -743,6 +777,7 @@ func applyChannelVotes(
 	updateDefsByHash map[[32]byte]protocol.ChannelDefinitionWithID,
 	updateVotesByHash map[[32]byte]int,
 	f int,
+	limits protocol.SetLimits,
 ) {
 	var removals []llotypes.ChannelID
 	for channelID, voteCount := range removeVotesByID {
@@ -786,7 +821,7 @@ func applyChannelVotes(
 	}
 	committed := maps.Clone(defs)
 	for {
-		applyChannelChanges(codecs, cache, defs, removals, changes)
+		applyChannelChanges(codecs, cache, defs, removals, changes, limits)
 		dropped := splitBackfillChanges(committed, defs)
 		if len(dropped) == 0 {
 			return
@@ -800,7 +835,7 @@ func applyChannelVotes(
 
 // applyChannelChanges applies the removals, then the changes that fit the
 // limits and budgets, to defs.
-func applyChannelChanges(codecs map[llotypes.ReportFormat]protocol.ReportCodec, cache *protocol.ChannelAnalysisCache, defs llotypes.ChannelDefinitions, removals []llotypes.ChannelID, changes []protocol.ChannelChange) {
+func applyChannelChanges(codecs map[llotypes.ReportFormat]protocol.ReportCodec, cache *protocol.ChannelAnalysisCache, defs llotypes.ChannelDefinitions, removals []llotypes.ChannelID, changes []protocol.ChannelChange, limits protocol.SetLimits) {
 	for _, id := range removals {
 		delete(defs, id)
 	}
@@ -816,19 +851,19 @@ func applyChannelChanges(codecs map[llotypes.ReportFormat]protocol.ReportCodec, 
 	if len(changes) == 0 {
 		return
 	}
-	budget := protocol.NewChannelDefinitionsBudget(codecs, defs, cache)
+	budget := protocol.NewChannelDefinitionsBudget(codecs, defs, cache, limits)
 	// Changes that each passed verification as one vote are applied together
 	// when the result fits. One at a time, a swap such as two channels moving
 	// to a new stream at the stream ID limit can't pass in any order, and
 	// the same votes would be skipped every round.
-	if len(defs)+additions <= protocol.MaxOutcomeChannelDefinitionsLength && budget.ReplaceAll(changes) {
+	if len(defs)+additions <= limits.MaxChannels && budget.ReplaceAll(changes) {
 		for _, c := range changes {
 			defs[c.ChannelID] = c.Next
 		}
 		return
 	}
 	for _, c := range changes {
-		if c.Prev == nil && len(defs) >= protocol.MaxOutcomeChannelDefinitionsLength {
+		if c.Prev == nil && len(defs) >= limits.MaxChannels {
 			// Skip additions beyond the cap; a replacement of an existing channel is still fine.
 			continue
 		}

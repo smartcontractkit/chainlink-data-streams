@@ -594,6 +594,11 @@ type LLOChannelDefinitionProto struct {
 	// every report on its own. It is omitted from the wire when empty, so the
 	// encoding and channel hash of every definition without it are unchanged.
 	SigningScheme string `protobuf:"bytes,7,opt,name=signingScheme,proto3" json:"signingScheme,omitempty"`
+	// packedOpts replaces opts in definitions v31 stores or votes for, when
+	// they pack (see PackOpts). It holds an LLOEVMABIOptsProto for
+	// ReportFormatEVMABIEncodeUnpacked, the only format that packs. Decoding
+	// unpacks it into opts.
+	PackedOpts    []byte `protobuf:"bytes,8,opt,name=packedOpts,proto3" json:"packedOpts,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -677,6 +682,212 @@ func (x *LLOChannelDefinitionProto) GetSigningScheme() string {
 	return ""
 }
 
+func (x *LLOChannelDefinitionProto) GetPackedOpts() []byte {
+	if x != nil {
+		return x.PackedOpts
+	}
+	return nil
+}
+
+// LLOEVMABIOptsProto holds the opts of ReportFormatEVMABIEncodeUnpacked
+// (reportcodec/evm.ReportFormatEVMABIEncodeOpts) field for field. Each value
+// has one encoding: the one the canonical JSON of the opts marshals to.
+type LLOEVMABIOptsProto struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// feedID is 32 bytes.
+	FeedID           []byte `protobuf:"bytes,1,opt,name=feedID,proto3" json:"feedID,omitempty"`
+	ExpirationWindow uint32 `protobuf:"varint,2,opt,name=expirationWindow,proto3" json:"expirationWindow,omitempty"`
+	// baseUSDFee is the fee as a decimal string.
+	BaseUSDFee     string `protobuf:"bytes,3,opt,name=baseUSDFee,proto3" json:"baseUSDFee,omitempty"`
+	TimeResolution uint32 `protobuf:"varint,4,opt,name=timeResolution,proto3" json:"timeResolution,omitempty"`
+	// maxReportRangeNanoseconds is at most 2^63-1.
+	MaxReportRangeNanoseconds uint64                 `protobuf:"varint,5,opt,name=maxReportRangeNanoseconds,proto3" json:"maxReportRangeNanoseconds,omitempty"`
+	Abi                       []*LLOEVMABIEntryProto `protobuf:"bytes,6,rep,name=abi,proto3" json:"abi,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
+}
+
+func (x *LLOEVMABIOptsProto) Reset() {
+	*x = LLOEVMABIOptsProto{}
+	mi := &file_plugin_codecs_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LLOEVMABIOptsProto) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LLOEVMABIOptsProto) ProtoMessage() {}
+
+func (x *LLOEVMABIOptsProto) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_codecs_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LLOEVMABIOptsProto.ProtoReflect.Descriptor instead.
+func (*LLOEVMABIOptsProto) Descriptor() ([]byte, []int) {
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *LLOEVMABIOptsProto) GetFeedID() []byte {
+	if x != nil {
+		return x.FeedID
+	}
+	return nil
+}
+
+func (x *LLOEVMABIOptsProto) GetExpirationWindow() uint32 {
+	if x != nil {
+		return x.ExpirationWindow
+	}
+	return 0
+}
+
+func (x *LLOEVMABIOptsProto) GetBaseUSDFee() string {
+	if x != nil {
+		return x.BaseUSDFee
+	}
+	return ""
+}
+
+func (x *LLOEVMABIOptsProto) GetTimeResolution() uint32 {
+	if x != nil {
+		return x.TimeResolution
+	}
+	return 0
+}
+
+func (x *LLOEVMABIOptsProto) GetMaxReportRangeNanoseconds() uint64 {
+	if x != nil {
+		return x.MaxReportRangeNanoseconds
+	}
+	return 0
+}
+
+func (x *LLOEVMABIOptsProto) GetAbi() []*LLOEVMABIEntryProto {
+	if x != nil {
+		return x.Abi
+	}
+	return nil
+}
+
+type LLOEVMABIEntryProto struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Type  string                 `protobuf:"bytes,1,opt,name=type,proto3" json:"type,omitempty"`
+	// The multiplier, when the entry has one: 10^multiplierPow10, which is
+	// what multipliers almost always are, or else its big-endian bytes.
+	//
+	// Types that are valid to be assigned to Multiplier:
+	//
+	//	*LLOEVMABIEntryProto_MultiplierPow10
+	//	*LLOEVMABIEntryProto_MultiplierBytes
+	Multiplier         isLLOEVMABIEntryProto_Multiplier `protobuf_oneof:"multiplier"`
+	Expression         string                           `protobuf:"bytes,4,opt,name=expression,proto3" json:"expression,omitempty"`
+	ExpressionStreamID uint32                           `protobuf:"varint,5,opt,name=expressionStreamID,proto3" json:"expressionStreamID,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *LLOEVMABIEntryProto) Reset() {
+	*x = LLOEVMABIEntryProto{}
+	mi := &file_plugin_codecs_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LLOEVMABIEntryProto) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LLOEVMABIEntryProto) ProtoMessage() {}
+
+func (x *LLOEVMABIEntryProto) ProtoReflect() protoreflect.Message {
+	mi := &file_plugin_codecs_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LLOEVMABIEntryProto.ProtoReflect.Descriptor instead.
+func (*LLOEVMABIEntryProto) Descriptor() ([]byte, []int) {
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *LLOEVMABIEntryProto) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *LLOEVMABIEntryProto) GetMultiplier() isLLOEVMABIEntryProto_Multiplier {
+	if x != nil {
+		return x.Multiplier
+	}
+	return nil
+}
+
+func (x *LLOEVMABIEntryProto) GetMultiplierPow10() uint32 {
+	if x != nil {
+		if x, ok := x.Multiplier.(*LLOEVMABIEntryProto_MultiplierPow10); ok {
+			return x.MultiplierPow10
+		}
+	}
+	return 0
+}
+
+func (x *LLOEVMABIEntryProto) GetMultiplierBytes() []byte {
+	if x != nil {
+		if x, ok := x.Multiplier.(*LLOEVMABIEntryProto_MultiplierBytes); ok {
+			return x.MultiplierBytes
+		}
+	}
+	return nil
+}
+
+func (x *LLOEVMABIEntryProto) GetExpression() string {
+	if x != nil {
+		return x.Expression
+	}
+	return ""
+}
+
+func (x *LLOEVMABIEntryProto) GetExpressionStreamID() uint32 {
+	if x != nil {
+		return x.ExpressionStreamID
+	}
+	return 0
+}
+
+type isLLOEVMABIEntryProto_Multiplier interface {
+	isLLOEVMABIEntryProto_Multiplier()
+}
+
+type LLOEVMABIEntryProto_MultiplierPow10 struct {
+	MultiplierPow10 uint32 `protobuf:"varint,2,opt,name=multiplierPow10,proto3,oneof"`
+}
+
+type LLOEVMABIEntryProto_MultiplierBytes struct {
+	MultiplierBytes []byte `protobuf:"bytes,3,opt,name=multiplierBytes,proto3,oneof"`
+}
+
+func (*LLOEVMABIEntryProto_MultiplierPow10) isLLOEVMABIEntryProto_Multiplier() {}
+
+func (*LLOEVMABIEntryProto_MultiplierBytes) isLLOEVMABIEntryProto_Multiplier() {}
+
 // LLORetirementReportProto is a retirement report in the form v31 writes,
 // after a leading format byte (see CompactRetirementReportCodec).
 //
@@ -705,7 +916,7 @@ type LLORetirementReportProto struct {
 
 func (x *LLORetirementReportProto) Reset() {
 	*x = LLORetirementReportProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[8]
+	mi := &file_plugin_codecs_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -717,7 +928,7 @@ func (x *LLORetirementReportProto) String() string {
 func (*LLORetirementReportProto) ProtoMessage() {}
 
 func (x *LLORetirementReportProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[8]
+	mi := &file_plugin_codecs_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -730,7 +941,7 @@ func (x *LLORetirementReportProto) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLORetirementReportProto.ProtoReflect.Descriptor instead.
 func (*LLORetirementReportProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{8}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *LLORetirementReportProto) GetProtocolVersion() uint32 {
@@ -778,7 +989,7 @@ type LLOStreamDefinition struct {
 
 func (x *LLOStreamDefinition) Reset() {
 	*x = LLOStreamDefinition{}
-	mi := &file_plugin_codecs_proto_msgTypes[9]
+	mi := &file_plugin_codecs_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -790,7 +1001,7 @@ func (x *LLOStreamDefinition) String() string {
 func (*LLOStreamDefinition) ProtoMessage() {}
 
 func (x *LLOStreamDefinition) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[9]
+	mi := &file_plugin_codecs_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -803,7 +1014,7 @@ func (x *LLOStreamDefinition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOStreamDefinition.ProtoReflect.Descriptor instead.
 func (*LLOStreamDefinition) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{9}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *LLOStreamDefinition) GetStreamID() uint32 {
@@ -830,7 +1041,7 @@ type LLOStreamObservationProto struct {
 
 func (x *LLOStreamObservationProto) Reset() {
 	*x = LLOStreamObservationProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[10]
+	mi := &file_plugin_codecs_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -842,7 +1053,7 @@ func (x *LLOStreamObservationProto) String() string {
 func (*LLOStreamObservationProto) ProtoMessage() {}
 
 func (x *LLOStreamObservationProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[10]
+	mi := &file_plugin_codecs_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -855,7 +1066,7 @@ func (x *LLOStreamObservationProto) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOStreamObservationProto.ProtoReflect.Descriptor instead.
 func (*LLOStreamObservationProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{10}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *LLOStreamObservationProto) GetValid() bool {
@@ -886,7 +1097,7 @@ type LLOOutcomeProtoV0 struct {
 
 func (x *LLOOutcomeProtoV0) Reset() {
 	*x = LLOOutcomeProtoV0{}
-	mi := &file_plugin_codecs_proto_msgTypes[11]
+	mi := &file_plugin_codecs_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -898,7 +1109,7 @@ func (x *LLOOutcomeProtoV0) String() string {
 func (*LLOOutcomeProtoV0) ProtoMessage() {}
 
 func (x *LLOOutcomeProtoV0) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[11]
+	mi := &file_plugin_codecs_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -911,7 +1122,7 @@ func (x *LLOOutcomeProtoV0) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOOutcomeProtoV0.ProtoReflect.Descriptor instead.
 func (*LLOOutcomeProtoV0) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{11}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *LLOOutcomeProtoV0) GetLifeCycleStage() string {
@@ -963,7 +1174,7 @@ type LLOOutcomeProtoV1 struct {
 
 func (x *LLOOutcomeProtoV1) Reset() {
 	*x = LLOOutcomeProtoV1{}
-	mi := &file_plugin_codecs_proto_msgTypes[12]
+	mi := &file_plugin_codecs_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -975,7 +1186,7 @@ func (x *LLOOutcomeProtoV1) String() string {
 func (*LLOOutcomeProtoV1) ProtoMessage() {}
 
 func (x *LLOOutcomeProtoV1) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[12]
+	mi := &file_plugin_codecs_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -988,7 +1199,7 @@ func (x *LLOOutcomeProtoV1) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOOutcomeProtoV1.ProtoReflect.Descriptor instead.
 func (*LLOOutcomeProtoV1) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{12}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *LLOOutcomeProtoV1) GetLifeCycleStage() string {
@@ -1036,7 +1247,7 @@ type LLOChannelIDAndDefinitionProto struct {
 
 func (x *LLOChannelIDAndDefinitionProto) Reset() {
 	*x = LLOChannelIDAndDefinitionProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[13]
+	mi := &file_plugin_codecs_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1048,7 +1259,7 @@ func (x *LLOChannelIDAndDefinitionProto) String() string {
 func (*LLOChannelIDAndDefinitionProto) ProtoMessage() {}
 
 func (x *LLOChannelIDAndDefinitionProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[13]
+	mi := &file_plugin_codecs_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1061,7 +1272,7 @@ func (x *LLOChannelIDAndDefinitionProto) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOChannelIDAndDefinitionProto.ProtoReflect.Descriptor instead.
 func (*LLOChannelIDAndDefinitionProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{13}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *LLOChannelIDAndDefinitionProto) GetChannelID() uint32 {
@@ -1088,7 +1299,7 @@ type LLOChannelIDAndValidAfterSecondsProto struct {
 
 func (x *LLOChannelIDAndValidAfterSecondsProto) Reset() {
 	*x = LLOChannelIDAndValidAfterSecondsProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[14]
+	mi := &file_plugin_codecs_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1100,7 +1311,7 @@ func (x *LLOChannelIDAndValidAfterSecondsProto) String() string {
 func (*LLOChannelIDAndValidAfterSecondsProto) ProtoMessage() {}
 
 func (x *LLOChannelIDAndValidAfterSecondsProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[14]
+	mi := &file_plugin_codecs_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1113,7 +1324,7 @@ func (x *LLOChannelIDAndValidAfterSecondsProto) ProtoReflect() protoreflect.Mess
 
 // Deprecated: Use LLOChannelIDAndValidAfterSecondsProto.ProtoReflect.Descriptor instead.
 func (*LLOChannelIDAndValidAfterSecondsProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{14}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *LLOChannelIDAndValidAfterSecondsProto) GetChannelID() uint32 {
@@ -1140,7 +1351,7 @@ type LLOChannelIDAndValidAfterNanosecondsProto struct {
 
 func (x *LLOChannelIDAndValidAfterNanosecondsProto) Reset() {
 	*x = LLOChannelIDAndValidAfterNanosecondsProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[15]
+	mi := &file_plugin_codecs_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1152,7 +1363,7 @@ func (x *LLOChannelIDAndValidAfterNanosecondsProto) String() string {
 func (*LLOChannelIDAndValidAfterNanosecondsProto) ProtoMessage() {}
 
 func (x *LLOChannelIDAndValidAfterNanosecondsProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[15]
+	mi := &file_plugin_codecs_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1165,7 +1376,7 @@ func (x *LLOChannelIDAndValidAfterNanosecondsProto) ProtoReflect() protoreflect.
 
 // Deprecated: Use LLOChannelIDAndValidAfterNanosecondsProto.ProtoReflect.Descriptor instead.
 func (*LLOChannelIDAndValidAfterNanosecondsProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{15}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *LLOChannelIDAndValidAfterNanosecondsProto) GetChannelID() uint32 {
@@ -1193,7 +1404,7 @@ type LLOStreamAggregate struct {
 
 func (x *LLOStreamAggregate) Reset() {
 	*x = LLOStreamAggregate{}
-	mi := &file_plugin_codecs_proto_msgTypes[16]
+	mi := &file_plugin_codecs_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1205,7 +1416,7 @@ func (x *LLOStreamAggregate) String() string {
 func (*LLOStreamAggregate) ProtoMessage() {}
 
 func (x *LLOStreamAggregate) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[16]
+	mi := &file_plugin_codecs_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1218,7 +1429,7 @@ func (x *LLOStreamAggregate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOStreamAggregate.ProtoReflect.Descriptor instead.
 func (*LLOStreamAggregate) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{16}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *LLOStreamAggregate) GetStreamID() uint32 {
@@ -1258,7 +1469,7 @@ type LLOChannelStateProto struct {
 
 func (x *LLOChannelStateProto) Reset() {
 	*x = LLOChannelStateProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[17]
+	mi := &file_plugin_codecs_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1270,7 +1481,7 @@ func (x *LLOChannelStateProto) String() string {
 func (*LLOChannelStateProto) ProtoMessage() {}
 
 func (x *LLOChannelStateProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[17]
+	mi := &file_plugin_codecs_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1283,7 +1494,7 @@ func (x *LLOChannelStateProto) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOChannelStateProto.ProtoReflect.Descriptor instead.
 func (*LLOChannelStateProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{17}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *LLOChannelStateProto) GetChannelDefinitions() []*LLOChannelIDAndDefinitionProto {
@@ -1341,7 +1552,7 @@ type LLOHotStateProto struct {
 
 func (x *LLOHotStateProto) Reset() {
 	*x = LLOHotStateProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[18]
+	mi := &file_plugin_codecs_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1353,7 +1564,7 @@ func (x *LLOHotStateProto) String() string {
 func (*LLOHotStateProto) ProtoMessage() {}
 
 func (x *LLOHotStateProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[18]
+	mi := &file_plugin_codecs_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1366,7 +1577,7 @@ func (x *LLOHotStateProto) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOHotStateProto.ProtoReflect.Descriptor instead.
 func (*LLOHotStateProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{18}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *LLOHotStateProto) GetObservationTimestampNanoseconds() uint64 {
@@ -1450,7 +1661,7 @@ type LLOBlobPayloadProto struct {
 
 func (x *LLOBlobPayloadProto) Reset() {
 	*x = LLOBlobPayloadProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[19]
+	mi := &file_plugin_codecs_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1462,7 +1673,7 @@ func (x *LLOBlobPayloadProto) String() string {
 func (*LLOBlobPayloadProto) ProtoMessage() {}
 
 func (x *LLOBlobPayloadProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[19]
+	mi := &file_plugin_codecs_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1475,7 +1686,7 @@ func (x *LLOBlobPayloadProto) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOBlobPayloadProto.ProtoReflect.Descriptor instead.
 func (*LLOBlobPayloadProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{19}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *LLOBlobPayloadProto) GetCycleStartSeqNr() uint64 {
@@ -1538,7 +1749,7 @@ type LLOColumnarBlobPayloadProto struct {
 
 func (x *LLOColumnarBlobPayloadProto) Reset() {
 	*x = LLOColumnarBlobPayloadProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[20]
+	mi := &file_plugin_codecs_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1550,7 +1761,7 @@ func (x *LLOColumnarBlobPayloadProto) String() string {
 func (*LLOColumnarBlobPayloadProto) ProtoMessage() {}
 
 func (x *LLOColumnarBlobPayloadProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[20]
+	mi := &file_plugin_codecs_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1563,7 +1774,7 @@ func (x *LLOColumnarBlobPayloadProto) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOColumnarBlobPayloadProto.ProtoReflect.Descriptor instead.
 func (*LLOColumnarBlobPayloadProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{20}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *LLOColumnarBlobPayloadProto) GetCycleStartSeqNr() uint64 {
@@ -1690,7 +1901,7 @@ type LLOPrecursorProto struct {
 
 func (x *LLOPrecursorProto) Reset() {
 	*x = LLOPrecursorProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[21]
+	mi := &file_plugin_codecs_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1702,7 +1913,7 @@ func (x *LLOPrecursorProto) String() string {
 func (*LLOPrecursorProto) ProtoMessage() {}
 
 func (x *LLOPrecursorProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[21]
+	mi := &file_plugin_codecs_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1715,7 +1926,7 @@ func (x *LLOPrecursorProto) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOPrecursorProto.ProtoReflect.Descriptor instead.
 func (*LLOPrecursorProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{21}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *LLOPrecursorProto) GetLifeCycleStage() string {
@@ -1808,7 +2019,7 @@ type LLOAggregatorColumnsProto struct {
 
 func (x *LLOAggregatorColumnsProto) Reset() {
 	*x = LLOAggregatorColumnsProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[22]
+	mi := &file_plugin_codecs_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1820,7 +2031,7 @@ func (x *LLOAggregatorColumnsProto) String() string {
 func (*LLOAggregatorColumnsProto) ProtoMessage() {}
 
 func (x *LLOAggregatorColumnsProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[22]
+	mi := &file_plugin_codecs_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1833,7 +2044,7 @@ func (x *LLOAggregatorColumnsProto) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOAggregatorColumnsProto.ProtoReflect.Descriptor instead.
 func (*LLOAggregatorColumnsProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{22}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *LLOAggregatorColumnsProto) GetAggregator() uint32 {
@@ -1863,7 +2074,7 @@ type LLOCodecSupportProto struct {
 
 func (x *LLOCodecSupportProto) Reset() {
 	*x = LLOCodecSupportProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[23]
+	mi := &file_plugin_codecs_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1875,7 +2086,7 @@ func (x *LLOCodecSupportProto) String() string {
 func (*LLOCodecSupportProto) ProtoMessage() {}
 
 func (x *LLOCodecSupportProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[23]
+	mi := &file_plugin_codecs_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1888,7 +2099,7 @@ func (x *LLOCodecSupportProto) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOCodecSupportProto.ProtoReflect.Descriptor instead.
 func (*LLOCodecSupportProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{23}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *LLOCodecSupportProto) GetOracles() []*LLOOracleCodecSupportProto {
@@ -1910,7 +2121,7 @@ type LLOOracleCodecSupportProto struct {
 
 func (x *LLOOracleCodecSupportProto) Reset() {
 	*x = LLOOracleCodecSupportProto{}
-	mi := &file_plugin_codecs_proto_msgTypes[24]
+	mi := &file_plugin_codecs_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1922,7 +2133,7 @@ func (x *LLOOracleCodecSupportProto) String() string {
 func (*LLOOracleCodecSupportProto) ProtoMessage() {}
 
 func (x *LLOOracleCodecSupportProto) ProtoReflect() protoreflect.Message {
-	mi := &file_plugin_codecs_proto_msgTypes[24]
+	mi := &file_plugin_codecs_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1935,7 +2146,7 @@ func (x *LLOOracleCodecSupportProto) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLOOracleCodecSupportProto.ProtoReflect.Descriptor instead.
 func (*LLOOracleCodecSupportProto) Descriptor() ([]byte, []int) {
-	return file_plugin_codecs_proto_rawDescGZIP(), []int{24}
+	return file_plugin_codecs_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *LLOOracleCodecSupportProto) GetOracleID() uint32 {
@@ -2000,7 +2211,7 @@ const file_plugin_codecs_proto_rawDesc = "" +
 	"\rfirstSequence\x18\x02 \x01(\x04R\rfirstSequence\x12\x16\n" +
 	"\x06counts\x18\x03 \x03(\rR\x06counts\x12\\\n" +
 	")chunkFirstObservationTimestampNanoseconds\x18\x04 \x03(\x04R)chunkFirstObservationTimestampNanoseconds\x12P\n" +
-	"#lastObservationTimestampNanoseconds\x18\x05 \x01(\x04R#lastObservationTimestampNanoseconds\"\x9a\x02\n" +
+	"#lastObservationTimestampNanoseconds\x18\x05 \x01(\x04R#lastObservationTimestampNanoseconds\"\xba\x02\n" +
 	"\x19LLOChannelDefinitionProto\x12\"\n" +
 	"\freportFormat\x18\x01 \x01(\rR\freportFormat\x121\n" +
 	"\astreams\x18\x02 \x03(\v2\x17.v1.LLOStreamDefinitionR\astreams\x12\x12\n" +
@@ -2008,7 +2219,29 @@ const file_plugin_codecs_proto_rawDesc = "" +
 	"\ttombstone\x18\x04 \x01(\bR\ttombstone\x12\x16\n" +
 	"\x06source\x18\x05 \x01(\rR\x06source\x126\n" +
 	"\x16disableNilStreamValues\x18\x06 \x01(\bR\x16disableNilStreamValues\x12$\n" +
-	"\rsigningScheme\x18\a \x01(\tR\rsigningScheme\"\x8a\x02\n" +
+	"\rsigningScheme\x18\a \x01(\tR\rsigningScheme\x12\x1e\n" +
+	"\n" +
+	"packedOpts\x18\b \x01(\fR\n" +
+	"packedOpts\"\x89\x02\n" +
+	"\x12LLOEVMABIOptsProto\x12\x16\n" +
+	"\x06feedID\x18\x01 \x01(\fR\x06feedID\x12*\n" +
+	"\x10expirationWindow\x18\x02 \x01(\rR\x10expirationWindow\x12\x1e\n" +
+	"\n" +
+	"baseUSDFee\x18\x03 \x01(\tR\n" +
+	"baseUSDFee\x12&\n" +
+	"\x0etimeResolution\x18\x04 \x01(\rR\x0etimeResolution\x12<\n" +
+	"\x19maxReportRangeNanoseconds\x18\x05 \x01(\x04R\x19maxReportRangeNanoseconds\x12)\n" +
+	"\x03abi\x18\x06 \x03(\v2\x17.v1.LLOEVMABIEntryProtoR\x03abi\"\xdf\x01\n" +
+	"\x13LLOEVMABIEntryProto\x12\x12\n" +
+	"\x04type\x18\x01 \x01(\tR\x04type\x12*\n" +
+	"\x0fmultiplierPow10\x18\x02 \x01(\rH\x00R\x0fmultiplierPow10\x12*\n" +
+	"\x0fmultiplierBytes\x18\x03 \x01(\fH\x00R\x0fmultiplierBytes\x12\x1e\n" +
+	"\n" +
+	"expression\x18\x04 \x01(\tR\n" +
+	"expression\x12.\n" +
+	"\x12expressionStreamID\x18\x05 \x01(\rR\x12expressionStreamIDB\f\n" +
+	"\n" +
+	"multiplier\"\x8a\x02\n" +
 	"\x18LLORetirementReportProto\x12(\n" +
 	"\x0fprotocolVersion\x18\x01 \x01(\rR\x0fprotocolVersion\x12$\n" +
 	"\rchannelIDGaps\x18\x02 \x03(\rR\rchannelIDGaps\x12*\n" +
@@ -2119,7 +2352,7 @@ func file_plugin_codecs_proto_rawDescGZIP() []byte {
 }
 
 var file_plugin_codecs_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_plugin_codecs_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
+var file_plugin_codecs_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
 var file_plugin_codecs_proto_goTypes = []any{
 	(LLOStreamValue_Type)(0),                          // 0: v1.LLOStreamValue.Type
 	(*LLOObservationProto)(nil),                       // 1: v1.LLOObservationProto
@@ -2130,60 +2363,63 @@ var file_plugin_codecs_proto_goTypes = []any{
 	(*LLOStreamHistoryChunkProto)(nil),                // 6: v1.LLOStreamHistoryChunkProto
 	(*LLOStreamHistoryHeaderProto)(nil),               // 7: v1.LLOStreamHistoryHeaderProto
 	(*LLOChannelDefinitionProto)(nil),                 // 8: v1.LLOChannelDefinitionProto
-	(*LLORetirementReportProto)(nil),                  // 9: v1.LLORetirementReportProto
-	(*LLOStreamDefinition)(nil),                       // 10: v1.LLOStreamDefinition
-	(*LLOStreamObservationProto)(nil),                 // 11: v1.LLOStreamObservationProto
-	(*LLOOutcomeProtoV0)(nil),                         // 12: v1.LLOOutcomeProtoV0
-	(*LLOOutcomeProtoV1)(nil),                         // 13: v1.LLOOutcomeProtoV1
-	(*LLOChannelIDAndDefinitionProto)(nil),            // 14: v1.LLOChannelIDAndDefinitionProto
-	(*LLOChannelIDAndValidAfterSecondsProto)(nil),     // 15: v1.LLOChannelIDAndValidAfterSecondsProto
-	(*LLOChannelIDAndValidAfterNanosecondsProto)(nil), // 16: v1.LLOChannelIDAndValidAfterNanosecondsProto
-	(*LLOStreamAggregate)(nil),                        // 17: v1.LLOStreamAggregate
-	(*LLOChannelStateProto)(nil),                      // 18: v1.LLOChannelStateProto
-	(*LLOHotStateProto)(nil),                          // 19: v1.LLOHotStateProto
-	(*LLOBlobPayloadProto)(nil),                       // 20: v1.LLOBlobPayloadProto
-	(*LLOColumnarBlobPayloadProto)(nil),               // 21: v1.LLOColumnarBlobPayloadProto
-	(*LLOPrecursorProto)(nil),                         // 22: v1.LLOPrecursorProto
-	(*LLOAggregatorColumnsProto)(nil),                 // 23: v1.LLOAggregatorColumnsProto
-	(*LLOCodecSupportProto)(nil),                      // 24: v1.LLOCodecSupportProto
-	(*LLOOracleCodecSupportProto)(nil),                // 25: v1.LLOOracleCodecSupportProto
-	nil,                                               // 26: v1.LLOObservationProto.UpdateChannelDefinitionsEntry
-	nil,                                               // 27: v1.LLOObservationProto.StreamValuesEntry
-	nil,                                               // 28: v1.LLOBlobPayloadProto.StreamValuesEntry
+	(*LLOEVMABIOptsProto)(nil),                        // 9: v1.LLOEVMABIOptsProto
+	(*LLOEVMABIEntryProto)(nil),                       // 10: v1.LLOEVMABIEntryProto
+	(*LLORetirementReportProto)(nil),                  // 11: v1.LLORetirementReportProto
+	(*LLOStreamDefinition)(nil),                       // 12: v1.LLOStreamDefinition
+	(*LLOStreamObservationProto)(nil),                 // 13: v1.LLOStreamObservationProto
+	(*LLOOutcomeProtoV0)(nil),                         // 14: v1.LLOOutcomeProtoV0
+	(*LLOOutcomeProtoV1)(nil),                         // 15: v1.LLOOutcomeProtoV1
+	(*LLOChannelIDAndDefinitionProto)(nil),            // 16: v1.LLOChannelIDAndDefinitionProto
+	(*LLOChannelIDAndValidAfterSecondsProto)(nil),     // 17: v1.LLOChannelIDAndValidAfterSecondsProto
+	(*LLOChannelIDAndValidAfterNanosecondsProto)(nil), // 18: v1.LLOChannelIDAndValidAfterNanosecondsProto
+	(*LLOStreamAggregate)(nil),                        // 19: v1.LLOStreamAggregate
+	(*LLOChannelStateProto)(nil),                      // 20: v1.LLOChannelStateProto
+	(*LLOHotStateProto)(nil),                          // 21: v1.LLOHotStateProto
+	(*LLOBlobPayloadProto)(nil),                       // 22: v1.LLOBlobPayloadProto
+	(*LLOColumnarBlobPayloadProto)(nil),               // 23: v1.LLOColumnarBlobPayloadProto
+	(*LLOPrecursorProto)(nil),                         // 24: v1.LLOPrecursorProto
+	(*LLOAggregatorColumnsProto)(nil),                 // 25: v1.LLOAggregatorColumnsProto
+	(*LLOCodecSupportProto)(nil),                      // 26: v1.LLOCodecSupportProto
+	(*LLOOracleCodecSupportProto)(nil),                // 27: v1.LLOOracleCodecSupportProto
+	nil,                                               // 28: v1.LLOObservationProto.UpdateChannelDefinitionsEntry
+	nil,                                               // 29: v1.LLOObservationProto.StreamValuesEntry
+	nil,                                               // 30: v1.LLOBlobPayloadProto.StreamValuesEntry
 }
 var file_plugin_codecs_proto_depIdxs = []int32{
-	26, // 0: v1.LLOObservationProto.updateChannelDefinitions:type_name -> v1.LLOObservationProto.UpdateChannelDefinitionsEntry
-	27, // 1: v1.LLOObservationProto.streamValues:type_name -> v1.LLOObservationProto.StreamValuesEntry
+	28, // 0: v1.LLOObservationProto.updateChannelDefinitions:type_name -> v1.LLOObservationProto.UpdateChannelDefinitionsEntry
+	29, // 1: v1.LLOObservationProto.streamValues:type_name -> v1.LLOObservationProto.StreamValuesEntry
 	0,  // 2: v1.LLOStreamValue.type:type_name -> v1.LLOStreamValue.Type
 	2,  // 3: v1.LLOTimestampedStreamValue.streamValue:type_name -> v1.LLOStreamValue
 	2,  // 4: v1.LLOStreamHistoryRecord.value:type_name -> v1.LLOStreamValue
 	5,  // 5: v1.LLOStreamHistoryChunkProto.records:type_name -> v1.LLOStreamHistoryRecord
-	10, // 6: v1.LLOChannelDefinitionProto.streams:type_name -> v1.LLOStreamDefinition
-	14, // 7: v1.LLOOutcomeProtoV0.channelDefinitions:type_name -> v1.LLOChannelIDAndDefinitionProto
-	15, // 8: v1.LLOOutcomeProtoV0.validAfterSeconds:type_name -> v1.LLOChannelIDAndValidAfterSecondsProto
-	17, // 9: v1.LLOOutcomeProtoV0.streamAggregates:type_name -> v1.LLOStreamAggregate
-	14, // 10: v1.LLOOutcomeProtoV1.channelDefinitions:type_name -> v1.LLOChannelIDAndDefinitionProto
-	16, // 11: v1.LLOOutcomeProtoV1.validAfterNanoseconds:type_name -> v1.LLOChannelIDAndValidAfterNanosecondsProto
-	17, // 12: v1.LLOOutcomeProtoV1.streamAggregates:type_name -> v1.LLOStreamAggregate
-	8,  // 13: v1.LLOChannelIDAndDefinitionProto.channelDefinition:type_name -> v1.LLOChannelDefinitionProto
-	2,  // 14: v1.LLOStreamAggregate.streamValue:type_name -> v1.LLOStreamValue
-	14, // 15: v1.LLOChannelStateProto.channelDefinitions:type_name -> v1.LLOChannelIDAndDefinitionProto
-	16, // 16: v1.LLOHotStateProto.validAfterNanoseconds:type_name -> v1.LLOChannelIDAndValidAfterNanosecondsProto
-	17, // 17: v1.LLOHotStateProto.streamAggregates:type_name -> v1.LLOStreamAggregate
-	16, // 18: v1.LLOHotStateProto.reportedBackfillNanoseconds:type_name -> v1.LLOChannelIDAndValidAfterNanosecondsProto
-	28, // 19: v1.LLOBlobPayloadProto.streamValues:type_name -> v1.LLOBlobPayloadProto.StreamValuesEntry
-	23, // 20: v1.LLOPrecursorProto.streamAggregateColumns:type_name -> v1.LLOAggregatorColumnsProto
-	17, // 21: v1.LLOPrecursorProto.streamAggregates:type_name -> v1.LLOStreamAggregate
-	21, // 22: v1.LLOAggregatorColumnsProto.columns:type_name -> v1.LLOColumnarBlobPayloadProto
-	25, // 23: v1.LLOCodecSupportProto.oracles:type_name -> v1.LLOOracleCodecSupportProto
-	8,  // 24: v1.LLOObservationProto.UpdateChannelDefinitionsEntry.value:type_name -> v1.LLOChannelDefinitionProto
-	2,  // 25: v1.LLOObservationProto.StreamValuesEntry.value:type_name -> v1.LLOStreamValue
-	2,  // 26: v1.LLOBlobPayloadProto.StreamValuesEntry.value:type_name -> v1.LLOStreamValue
-	27, // [27:27] is the sub-list for method output_type
-	27, // [27:27] is the sub-list for method input_type
-	27, // [27:27] is the sub-list for extension type_name
-	27, // [27:27] is the sub-list for extension extendee
-	0,  // [0:27] is the sub-list for field type_name
+	12, // 6: v1.LLOChannelDefinitionProto.streams:type_name -> v1.LLOStreamDefinition
+	10, // 7: v1.LLOEVMABIOptsProto.abi:type_name -> v1.LLOEVMABIEntryProto
+	16, // 8: v1.LLOOutcomeProtoV0.channelDefinitions:type_name -> v1.LLOChannelIDAndDefinitionProto
+	17, // 9: v1.LLOOutcomeProtoV0.validAfterSeconds:type_name -> v1.LLOChannelIDAndValidAfterSecondsProto
+	19, // 10: v1.LLOOutcomeProtoV0.streamAggregates:type_name -> v1.LLOStreamAggregate
+	16, // 11: v1.LLOOutcomeProtoV1.channelDefinitions:type_name -> v1.LLOChannelIDAndDefinitionProto
+	18, // 12: v1.LLOOutcomeProtoV1.validAfterNanoseconds:type_name -> v1.LLOChannelIDAndValidAfterNanosecondsProto
+	19, // 13: v1.LLOOutcomeProtoV1.streamAggregates:type_name -> v1.LLOStreamAggregate
+	8,  // 14: v1.LLOChannelIDAndDefinitionProto.channelDefinition:type_name -> v1.LLOChannelDefinitionProto
+	2,  // 15: v1.LLOStreamAggregate.streamValue:type_name -> v1.LLOStreamValue
+	16, // 16: v1.LLOChannelStateProto.channelDefinitions:type_name -> v1.LLOChannelIDAndDefinitionProto
+	18, // 17: v1.LLOHotStateProto.validAfterNanoseconds:type_name -> v1.LLOChannelIDAndValidAfterNanosecondsProto
+	19, // 18: v1.LLOHotStateProto.streamAggregates:type_name -> v1.LLOStreamAggregate
+	18, // 19: v1.LLOHotStateProto.reportedBackfillNanoseconds:type_name -> v1.LLOChannelIDAndValidAfterNanosecondsProto
+	30, // 20: v1.LLOBlobPayloadProto.streamValues:type_name -> v1.LLOBlobPayloadProto.StreamValuesEntry
+	25, // 21: v1.LLOPrecursorProto.streamAggregateColumns:type_name -> v1.LLOAggregatorColumnsProto
+	19, // 22: v1.LLOPrecursorProto.streamAggregates:type_name -> v1.LLOStreamAggregate
+	23, // 23: v1.LLOAggregatorColumnsProto.columns:type_name -> v1.LLOColumnarBlobPayloadProto
+	27, // 24: v1.LLOCodecSupportProto.oracles:type_name -> v1.LLOOracleCodecSupportProto
+	8,  // 25: v1.LLOObservationProto.UpdateChannelDefinitionsEntry.value:type_name -> v1.LLOChannelDefinitionProto
+	2,  // 26: v1.LLOObservationProto.StreamValuesEntry.value:type_name -> v1.LLOStreamValue
+	2,  // 27: v1.LLOBlobPayloadProto.StreamValuesEntry.value:type_name -> v1.LLOStreamValue
+	28, // [28:28] is the sub-list for method output_type
+	28, // [28:28] is the sub-list for method input_type
+	28, // [28:28] is the sub-list for extension type_name
+	28, // [28:28] is the sub-list for extension extendee
+	0,  // [0:28] is the sub-list for field type_name
 }
 
 func init() { file_plugin_codecs_proto_init() }
@@ -2191,13 +2427,17 @@ func file_plugin_codecs_proto_init() {
 	if File_plugin_codecs_proto != nil {
 		return
 	}
+	file_plugin_codecs_proto_msgTypes[9].OneofWrappers = []any{
+		(*LLOEVMABIEntryProto_MultiplierPow10)(nil),
+		(*LLOEVMABIEntryProto_MultiplierBytes)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plugin_codecs_proto_rawDesc), len(file_plugin_codecs_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   28,
+			NumMessages:   30,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -94,11 +94,12 @@ func (c *ChannelAnalysisCache) ReadOnly() *ChannelAnalysisCache {
 	return &ChannelAnalysisCache{entries: c.entries, readOnly: true}
 }
 
-// Prune drops the entries of every channel channelDefs does not hold. Verifying
-// a set does not by itself mean the channels it omits are gone, so this is for
-// callers that know the committed set: the v30 Observation and, on the v31 hot
-// path, the round that loads it.
-func (c *ChannelAnalysisCache) Prune(channelDefs llotypes.ChannelDefinitions) {
+// Prune drops the entries of every channel none of sets holds. Verifying a set
+// does not by itself mean the channels it omits are gone, so this is for
+// callers that know which channels can still be asked about: the committed set,
+// and for v31 the definitions the node wants, whose pending channels are
+// analyzed again every round until they are voted in.
+func (c *ChannelAnalysisCache) Prune(sets ...llotypes.ChannelDefinitions) {
 	if c == nil || c.readOnly {
 		return
 	}
@@ -106,7 +107,14 @@ func (c *ChannelAnalysisCache) Prune(channelDefs llotypes.ChannelDefinitions) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for channelID := range e.facts {
-		if _, ok := channelDefs[channelID]; !ok {
+		kept := false
+		for _, set := range sets {
+			if _, ok := set[channelID]; ok {
+				kept = true
+				break
+			}
+		}
+		if !kept {
 			delete(e.facts, channelID)
 		}
 	}

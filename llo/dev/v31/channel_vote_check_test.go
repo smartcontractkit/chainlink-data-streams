@@ -118,7 +118,7 @@ func Test_Onboarding_Converges(t *testing.T) {
 	for seed := range seeds {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			committed, desired := randomOnboarding(rand.New(rand.NewPCG(uint64(seed), 0))) //nolint:gosec // G115 small constant
-			admissible, skipped, err := admissibleChannelDefinitions(testPlugin(t).ReportCodecs, committed, desired, nil)
+			admissible, skipped, err := admissibleChannelDefinitions(testPlugin(t).ReportCodecs, committed, desired, nil, testPlugin(t).setLimits())
 			require.NoError(t, err)
 			require.Empty(t, skipped)
 			require.Equal(t, desired, admissible)
@@ -130,7 +130,7 @@ func Test_Onboarding_Converges(t *testing.T) {
 				group := committedTogether(now, desired, id)
 				size := 0
 				for gid := range group {
-					size += proto.Size(protocol.ChannelDefinitionToProto(desired[gid]))
+					size += proto.Size(protocol.ChannelDefinitionToPackedProto(desired[gid]))
 				}
 				require.True(t, len(group) > maxObservationChannelUpdates || size > maxObservationUpdateChannelDefinitionsBytes,
 					"channel %d is stuck but goes in with %v", id, group)
@@ -387,7 +387,7 @@ func Test_CheckChannelVote(t *testing.T) {
 	t.Run("a backfill whose target is not in the vote is held back alone", func(t *testing.T) {
 		p := testPlugin(t)
 		updates, held := verifiableChannelUpdates(p.ReportCodecs, llotypes.ChannelDefinitions{}, nil,
-			llotypes.ChannelDefinitions{1: channel(300), 5: backfillOf(6)}, p.ChannelAnalysisCache)
+			llotypes.ChannelDefinitions{1: channel(300), 5: backfillOf(6)}, p.ChannelAnalysisCache, protocol.LegacySetLimits)
 		require.Equal(t, llotypes.ChannelDefinitions{1: channel(300)}, updates)
 		require.Equal(t, map[llotypes.ChannelID]struct{}{5: {}}, held)
 		require.ErrorContains(t, p.channelVoteVerdict(llotypes.ChannelDefinitions{}, nil, llotypes.ChannelDefinitions{1: channel(300), 5: backfillOf(6)}), "target channel 6 not found")
