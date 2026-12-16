@@ -165,7 +165,7 @@ func newV31Instance(t *testing.T, digest ocrtypes.ConfigDigest, predecessor *ocr
 	p.PredecessorConfigDigest = predecessor
 	p.PredecessorRetirementReportCache = prrc
 	p.ShouldRetireCache = &mockShouldRetireCache{}
-	p.RetirementReportCodec = protocol.StandardRetirementReportCodec{}
+	p.RetirementReportCodec = protocol.CompactRetirementReportCodec{}
 	p.ProtocolVersion = handoverProtocolV
 	return &v31Instance{t: t, p: p, kv: newMemKV()}
 }
@@ -1060,4 +1060,91 @@ func Test_Handover_BackfillAbsentFromRetirementReportStartsAtZero(t *testing.T) 
 	require.Equal(t, protocol.LifeCycleStageProduction, newInst.lifeCycleStage())
 	require.Equal(t, uint64(0), newInst.validAfter()[handoverBackfillChannelID],
 		"a backfill channel the predecessor never reported starts from the beginning")
+}
+
+// Test_Handover_PromotionKeepsWatermarksToTheSameKind hands over a v31
+// backfill's watermark, which is the last row it emitted. A successor that
+// defines the channel as a live channel instead starts it as a new channel
+// rather than claim validity from that row.
+func Test_Handover_PromotionKeepsWatermarksToTheSameKind(t *testing.T) {
+	oldDigest := ocrtypes.ConfigDigest{0x31, 1}
+	old, ts := retireWithBackfill(t, oldDigest)
+	handedOver := mustDecodeCompact(t, old.retirementRR)
+	require.Equal(t, map[llotypes.ChannelID]struct{}{handoverBackfillChannelID: {}}, handedOver.HistoryBackfill)
+	row := handedOver.ValidAfterNanoseconds[handoverBackfillChannelID]
+	require.NotZero(t, row)
+
+	t.Run("backfill to backfill", func(t *testing.T) {
+		inst, _ := promoteAfter(t, old, oldDigest, ts, handoverBackfillDefs(), nil)
+		require.Equal(t, row, inst.validAfter()[handoverBackfillChannelID])
+	})
+
+	t.Run("backfill to live", func(t *testing.T) {
+		defs := handoverBackfillDefs()
+		defs[handoverBackfillChannelID] = handoverChannel()
+		inst, promotedAt := promoteAfter(t, old, oldDigest, ts, defs, nil)
+		require.Equal(t, promotedAt, inst.validAfter()[handoverBackfillChannelID])
+		require.Equal(t, handedOver.ValidAfterNanoseconds[handoverChannelID], inst.validAfter()[handoverChannelID])
+	})
+}
+
+// retireWithBackfill runs a v31 instance that emits the backfill's first rows
+// and retires, after the votes in between, if any. It returns the instance and
+// the retiring round's timestamp.
+func retireWithBackfill(t *testing.T, digest ocrtypes.ConfigDigest, between ...llotypes.ChannelDefinitions) (*v31Instance, uint64) {
+	t.Helper()
+	old := newV31Instance(t, digest, nil, nil)
+	old.round(Observation{})
+	ts := handoverTickNanos * 10
+	old.round(Observation{ObservationTimestampNanoseconds: ts, UpdateChannelDefinitions: handoverBackfillDefs(), StreamValues: handoverStreamValues()})
+	for range 2 {
+		ts += handoverTickNanos
+		old.round(Observation{ObservationTimestampNanoseconds: ts, StreamValues: handoverStreamValues()})
+	}
+	for _, defs := range between {
+		ts += handoverTickNanos
+		old.round(Observation{ObservationTimestampNanoseconds: ts, UpdateChannelDefinitions: defs, StreamValues: handoverStreamValues()})
+		ts += handoverTickNanos
+		old.round(Observation{ObservationTimestampNanoseconds: ts, StreamValues: handoverStreamValues()})
+	}
+	ts += handoverTickNanos
+	old.round(Observation{ObservationTimestampNanoseconds: ts, ShouldRetire: true, StreamValues: handoverStreamValues()})
+	require.Equal(t, protocol.LifeCycleStageRetired, old.lifeCycleStage())
+	return old, ts
+}
+
+// promoteAfter stages a successor with defs and promotes it on old's
+// retirement report. The promotion round also votes promotionVotes. It returns
+// the successor and the promotion round's timestamp.
+func promoteAfter(t *testing.T, old *v31Instance, oldDigest ocrtypes.ConfigDigest, ts uint64, defs, promotionVotes llotypes.ChannelDefinitions) (*v31Instance, uint64) {
+	t.Helper()
+	inst := newV31Instance(t, ocrtypes.ConfigDigest{0x31, 2}, &oldDigest, newPredecessorCache(t, nil, true))
+	inst.round(Observation{})
+	ts += handoverTickNanos
+	inst.round(Observation{ObservationTimestampNanoseconds: ts, UpdateChannelDefinitions: defs, StreamValues: handoverStreamValues()})
+	ts += handoverTickNanos
+	inst.round(Observation{ObservationTimestampNanoseconds: ts, StreamValues: handoverStreamValues()})
+
+	cache := newPredecessorCache(t, attest(t, old.retirementRR), true)
+	inst.p.PredecessorRetirementReportCache = cache
+	attested, err := cache.AttestedRetirementReport(oldDigest)
+	require.NoError(t, err)
+	ts += handoverTickNanos
+	inst.round(Observation{
+		ObservationTimestampNanoseconds: ts,
+		AttestedPredecessorRetirement:   attested,
+		PredecessorSigners:              handoverPredecessorSigners,
+		PredecessorF:                    1,
+		UpdateChannelDefinitions:        promotionVotes,
+		StreamValues:                    handoverStreamValues(),
+	})
+	require.Equal(t, protocol.LifeCycleStageProduction, inst.lifeCycleStage())
+	return inst, ts
+}
+
+func mustDecodeCompact(t *testing.T, raw []byte) protocol.RetirementReport {
+	t.Helper()
+	r, err := protocol.CompactRetirementReportCodec{}.Decode(raw)
+	require.NoError(t, err)
+	return r
 }

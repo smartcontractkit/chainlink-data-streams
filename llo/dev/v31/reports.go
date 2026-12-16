@@ -35,6 +35,7 @@ func (p *Plugin) Reports(ctx context.Context, seqNr uint64, rawPrecursor ocr3_1t
 		retirementReport := protocol.RetirementReport{
 			ProtocolVersion:       p.ProtocolVersion,
 			ValidAfterNanoseconds: out.ValidAfterNanoseconds,
+			HistoryBackfill:       out.RetiredHistoryBackfill,
 		}
 		encoded, err := p.RetirementReportCodec.Encode(retirementReport)
 		if err != nil {

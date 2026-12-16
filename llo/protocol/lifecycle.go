@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"fmt"
+	"maps"
 
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
 
@@ -27,6 +28,20 @@ type RetirementReport struct {
 	// Carries validity time stamps between protocol instances to ensure there
 	// are no gaps
 	ValidAfterNanoseconds map[llotypes.ChannelID]uint64
+	// HistoryBackfill holds the channels of ValidAfterNanoseconds that were
+	// history backfills, whose watermark is the last row emitted rather than
+	// the end of a reported window. It is nil when the report does not say:
+	// JSON reports, which v30 writes, predate it.
+	HistoryBackfill map[llotypes.ChannelID]struct{} `json:"-"`
+}
+
+// SameContents reports whether r and o hand over the same watermarks and
+// channel kinds.
+func (r RetirementReport) SameContents(o RetirementReport) bool {
+	return r.ProtocolVersion == o.ProtocolVersion &&
+		maps.Equal(r.ValidAfterNanoseconds, o.ValidAfterNanoseconds) &&
+		(r.HistoryBackfill == nil) == (o.HistoryBackfill == nil) &&
+		maps.Equal(r.HistoryBackfill, o.HistoryBackfill)
 }
 
 // The predecessor protocol instance stores its attested retirement report in
