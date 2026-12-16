@@ -519,7 +519,6 @@ func (s *stuckDataSource) Observe(ctx context.Context, sv protocol.StreamValues,
 // itself from closing.
 func Test_blobPump_CloseDoesNotHangOnStuckDataSource(t *testing.T) {
 	ds := &stuckDataSource{entered: make(chan struct{}), release: make(chan struct{})}
-	defer close(ds.release)
 
 	p := newBlobPump(logger.Test(t), blobPumpParams{
 		bbf:                newFakeBroadcaster(),
@@ -530,6 +529,13 @@ func Test_blobPump_CloseDoesNotHangOnStuckDataSource(t *testing.T) {
 	require.Equal(t, pumpCloseTimeout, p.closeTimeout, "closeTimeout must not derive from the cycle timeouts")
 	p.closeTimeout = 100 * time.Millisecond
 	p.Start()
+	// Close gave up on the cycle, so it is still running. Release it and wait
+	// for it to unwind, or it logs through the test's logger after the test
+	// is done.
+	defer func() {
+		close(ds.release)
+		p.wg.Wait()
+	}()
 
 	p.SetInput(pumpInputFor(2))
 	p.Take(2)
