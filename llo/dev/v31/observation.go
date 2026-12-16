@@ -120,7 +120,7 @@ func encodeObservation(obs Observation, handles [][]byte) (ocrtypes.Observation,
 	if len(obs.UpdateChannelDefinitions) > 0 {
 		main.UpdateChannelDefinitions = make(map[uint32]*protocol.LLOChannelDefinitionProto, len(obs.UpdateChannelDefinitions))
 		for id, cd := range obs.UpdateChannelDefinitions {
-			main.UpdateChannelDefinitions[id] = protocol.ChannelDefinitionToProto(cd)
+			main.UpdateChannelDefinitions[id] = protocol.ChannelDefinitionToPackedProto(cd)
 		}
 	}
 
@@ -531,7 +531,11 @@ func observationFromProto(main *protocol.LLOObservationProto) (Observation, erro
 			if pb == nil {
 				return Observation{}, fmt.Errorf("nil channel definition for channel %d", id)
 			}
-			obs.UpdateChannelDefinitions[id] = protocol.ChannelDefinitionFromProto(pb)
+			cd, err := protocol.ChannelDefinitionFromPackedProto(pb)
+			if err != nil {
+				return Observation{}, fmt.Errorf("channel definition for channel %d: %w", id, err)
+			}
+			obs.UpdateChannelDefinitions[id] = cd
 		}
 	}
 	// v31 carries stream values exclusively in blobs. A conforming encoder never

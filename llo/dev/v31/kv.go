@@ -344,7 +344,11 @@ func decodeChannelState(framed []byte) (llotypes.ChannelDefinitions, error) {
 		if entry.ChannelDefinition == nil {
 			return nil, fmt.Errorf("nil channel definition for channel %d", entry.ChannelID)
 		}
-		defs[entry.ChannelID] = protocol.ChannelDefinitionFromProto(entry.ChannelDefinition)
+		cd, err := protocol.ChannelDefinitionFromPackedProto(entry.ChannelDefinition)
+		if err != nil {
+			return nil, fmt.Errorf("channel %d: %w", entry.ChannelID, err)
+		}
+		defs[entry.ChannelID] = cd
 	}
 	return defs, nil
 }
@@ -493,7 +497,7 @@ func encodeChannelState(defs llotypes.ChannelDefinitions) ([]byte, error) {
 	for id, cd := range defs {
 		pb.ChannelDefinitions = append(pb.ChannelDefinitions, &protocol.LLOChannelIDAndDefinitionProto{
 			ChannelID:         id,
-			ChannelDefinition: protocol.ChannelDefinitionToProto(cd),
+			ChannelDefinition: protocol.ChannelDefinitionToPackedProto(cd),
 		})
 	}
 	sort.Slice(pb.ChannelDefinitions, func(i, j int) bool {

@@ -153,7 +153,7 @@ func Test_Vote_TombstoneSigningSchemeBounded(t *testing.T) {
 	committed := llotypes.ChannelDefinitions{1: channel(100)}
 	tombstone := llotypes.ChannelDefinition{Tombstone: true, SigningScheme: llotypes.SigningScheme(strings.Repeat("x", maxObservationUpdateChannelDefinitionsBytes))}
 	desired := llotypes.ChannelDefinitions{1: tombstone, 2: channel(200)}
-	_, skipped, err := admissibleChannelDefinitions(p.ReportCodecs, committed, desired, nil)
+	_, skipped, err := admissibleChannelDefinitions(p.ReportCodecs, committed, desired, nil, p.setLimits())
 	require.NoError(t, err)
 	require.Equal(t, map[llotypes.ChannelID]struct{}{1: {}}, skipped)
 	p.ChannelDefinitionCache = &mockChannelDefinitionCache{defs: desired}

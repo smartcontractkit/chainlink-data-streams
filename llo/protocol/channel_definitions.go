@@ -15,7 +15,7 @@ import (
 // checks and the whole-set budgets they rely on would be discarded with no
 // channel being admitted, so they are not computed.
 func VerifyChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions) error {
-	return analyzeBaseline(codecs, channelDefs, nil).err(nil)
+	return analyzeBaseline(codecs, channelDefs, nil, MaxOutcomeChannelDefinitionsLength).err(nil)
 }
 
 // VerifyChannelDefinitionsWithCache is VerifyChannelDefinitions, reading the
@@ -23,7 +23,7 @@ func VerifyChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, chan
 // recorded only through a cache that records (see verifyErrFor). A nil cache
 // reads nothing.
 func VerifyChannelDefinitionsWithCache(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache) error {
-	return analyzeBaseline(codecs, channelDefs, cache).err(nil)
+	return analyzeBaseline(codecs, channelDefs, cache, MaxOutcomeChannelDefinitionsLength).err(nil)
 }
 
 // VerifyChannelDefinitionsForAdmission additionally applies the admission-only
@@ -124,9 +124,28 @@ func UnverifiableChannelIDs(codecs map[llotypes.ReportFormat]ReportCodec, channe
 // UnverifiableChannelIDsWithCache is UnverifiableChannelIDs, memoizing the
 // per-definition checks in cache. A nil cache memoizes nothing.
 func UnverifiableChannelIDsWithCache(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache) (map[llotypes.ChannelID]struct{}, error) {
+	return UnverifiableChannelIDsWithin(codecs, channelDefs, cache, LegacySetLimits)
+}
+
+// SetLimits are the whole-set bounds that differ between plugin versions.
+type SetLimits struct {
+	// MaxChannels caps the number of channels.
+	MaxChannels int
+	// PackedOpts counts opts against MaxTotalOptsBytes at their stored size
+	// (see StoredOptsSize), for a version that stores them packed.
+	PackedOpts bool
+}
+
+// LegacySetLimits are the bounds of v30 and of the entry points that take
+// none.
+var LegacySetLimits = SetLimits{MaxChannels: MaxOutcomeChannelDefinitionsLength}
+
+// UnverifiableChannelIDsWithin is UnverifiableChannelIDsWithCache within
+// limits instead of LegacySetLimits.
+func UnverifiableChannelIDsWithin(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache, limits SetLimits) (map[llotypes.ChannelID]struct{}, error) {
 	// Only baseline findings are reported, so the budget and the admission-only
 	// checks are not computed.
-	res := analyzeBaseline(codecs, channelDefs, cache)
+	res := analyzeBaseline(codecs, channelDefs, cache, limits.MaxChannels)
 	ids := make(map[llotypes.ChannelID]struct{}, len(res.channelErrs))
 	for channelID := range res.channelErrs {
 		ids[channelID] = struct{}{}
@@ -149,17 +168,23 @@ func UnverifiableChannelIDsWithCache(codecs map[llotypes.ReportFormat]ReportCode
 // The per-definition checks are memoized in cache. A nil cache memoizes
 // nothing.
 func InadmissibleChannelIDsWithCache(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, admitting map[llotypes.ChannelID]struct{}, cache *ChannelAnalysisCache) (map[llotypes.ChannelID]struct{}, error) {
+	return InadmissibleChannelIDsWithin(codecs, channelDefs, admitting, cache, LegacySetLimits)
+}
+
+// InadmissibleChannelIDsWithin is InadmissibleChannelIDsWithCache within
+// limits instead of LegacySetLimits.
+func InadmissibleChannelIDsWithin(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, admitting map[llotypes.ChannelID]struct{}, cache *ChannelAnalysisCache, limits SetLimits) (map[llotypes.ChannelID]struct{}, error) {
 	// With nothing being admitted no channel can be implicated and no
 	// admission-only finding applies, which leaves only the whole-set baseline
 	// finding. This is the steady state of the v31 Observation.
 	if len(admitting) == 0 {
-		if res := analyzeBaseline(codecs, channelDefs, cache); res.wholeSetErr != nil {
+		if res := analyzeBaseline(codecs, channelDefs, cache, limits.MaxChannels); res.wholeSetErr != nil {
 			return nil, res.wholeSetErr
 		}
 		return map[llotypes.ChannelID]struct{}{}, nil
 	}
 
-	res := analyzeChannelDefinitions(codecs, channelDefs, cache)
+	res := analyzeChannelDefinitions(codecs, channelDefs, cache, limits)
 	if res.wholeSetErr != nil {
 		return nil, res.wholeSetErr
 	}
@@ -257,9 +282,9 @@ func verifyChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, chan
 	// With nothing being admitted no admission-only finding applies, so the
 	// verdict is the baseline one. This is the steady state of Observation.
 	if len(admitting) == 0 {
-		return analyzeBaseline(codecs, channelDefs, cache).err(admitting)
+		return analyzeBaseline(codecs, channelDefs, cache, MaxOutcomeChannelDefinitionsLength).err(admitting)
 	}
-	return analyzeChannelDefinitions(codecs, channelDefs, cache).err(admitting)
+	return analyzeChannelDefinitions(codecs, channelDefs, cache, LegacySetLimits).err(admitting)
 }
 
 // analyzeBaseline applies only the baseline checks of analyzeChannelDefinitions
@@ -272,9 +297,9 @@ func verifyChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, chan
 // Both take their baseline checks from tooManyChannels and
 // baselineChannelChecks. Keep every baseline check in those two, so the
 // analyses cannot disagree on a baseline finding.
-func analyzeBaseline(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache) (res verifyResult) {
+func analyzeBaseline(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache, maxChannels int) (res verifyResult) {
 	res.channelErrs = make(map[llotypes.ChannelID]error)
-	if res.wholeSetErr = tooManyChannels(channelDefs); res.wholeSetErr != nil {
+	if res.wholeSetErr = tooManyChannels(channelDefs, maxChannels); res.wholeSetErr != nil {
 		return res
 	}
 
@@ -291,9 +316,9 @@ func analyzeBaseline(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs l
 }
 
 // tooManyChannels is the baseline check on the size of the whole set.
-func tooManyChannels(channelDefs llotypes.ChannelDefinitions) error {
-	if len(channelDefs) > MaxOutcomeChannelDefinitionsLength {
-		return fmt.Errorf("too many channels, got: %d/%d", len(channelDefs), MaxOutcomeChannelDefinitionsLength)
+func tooManyChannels(channelDefs llotypes.ChannelDefinitions, maxChannels int) error {
+	if len(channelDefs) > maxChannels {
+		return fmt.Errorf("too many channels, got: %d/%d", len(channelDefs), maxChannels)
 	}
 	return nil
 }
@@ -354,9 +379,9 @@ func baselineChannelChecks(
 // holds them for that exact definition (see ChannelAnalysisCache); everything
 // that involves more than one definition is computed here on every call, so
 // that a finding never depends on what was analyzed before.
-func analyzeChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache) (res verifyResult) {
+func analyzeChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache, limits SetLimits) (res verifyResult) {
 	res.channelErrs = make(map[llotypes.ChannelID]error)
-	if res.wholeSetErr = tooManyChannels(channelDefs); res.wholeSetErr != nil {
+	if res.wholeSetErr = tooManyChannels(channelDefs, limits.MaxChannels); res.wholeSetErr != nil {
 		return res
 	}
 
@@ -402,7 +427,7 @@ func analyzeChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, cha
 	// Whole-set budgets, measured the same way the state transition
 	// enforces them. Tombstones count: nothing reads their streams or opts, but
 	// they are persisted in the definitions record all the same.
-	budget := newChannelDefinitionsBudget(channelDefs, factsOf)
+	budget := newChannelDefinitionsBudget(channelDefs, factsOf, limits.PackedOpts)
 
 	uniqueStreamIDs := make(map[llotypes.StreamID]struct{}, len(channelDefs))
 	// Owners of every stream ID that will hold an aggregate: observed streams

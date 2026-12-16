@@ -30,7 +30,7 @@ func Test_ChannelDefinitionsBudget(t *testing.T) {
 
 	t.Run("refuses a change that grows the set past a budget", func(t *testing.T) {
 		defs := atOptsLimit()
-		b := NewChannelDefinitionsBudget(nil, defs, nil)
+		b := NewChannelDefinitionsBudget(nil, defs, nil, LegacySetLimits)
 		require.NoError(t, b.Err())
 
 		require.False(t, b.Replace(1000, nil, channel(1, 1)))
@@ -48,7 +48,7 @@ func Test_ChannelDefinitionsBudget(t *testing.T) {
 	t.Run("lets a set already over budget stay or shrink", func(t *testing.T) {
 		defs := atOptsLimit()
 		defs[1000] = channel(MaxChannelOptsBytes, 1)
-		b := NewChannelDefinitionsBudget(nil, defs, nil)
+		b := NewChannelDefinitionsBudget(nil, defs, nil, LegacySetLimits)
 		require.ErrorContains(t, b.Err(), "too many opts bytes across all channels")
 
 		prev := defs[1000]
@@ -65,7 +65,7 @@ func Test_ChannelDefinitionsBudget(t *testing.T) {
 
 	t.Run("a pair is released only when no channel names it", func(t *testing.T) {
 		shared := channel(0, 1)
-		b := NewChannelDefinitionsBudget(nil, llotypes.ChannelDefinitions{1: shared, 2: shared}, nil)
+		b := NewChannelDefinitionsBudget(nil, llotypes.ChannelDefinitions{1: shared, 2: shared}, nil, LegacySetLimits)
 		require.Len(t, b.aggregatedPairs, 1)
 
 		require.True(t, b.Replace(1, &shared, channel(0, 2)))
@@ -81,7 +81,7 @@ func Test_ChannelDefinitionsBudget(t *testing.T) {
 		backfill.ReportFormat = llotypes.ReportFormatHistoryBackfill
 		calculated := llotypes.ChannelDefinition{Streams: []llotypes.Stream{{StreamID: 3, Aggregator: llotypes.AggregatorCalculated}}}
 
-		b := NewChannelDefinitionsBudget(nil, llotypes.ChannelDefinitions{1: tombstone, 2: backfill, 3: calculated}, nil)
+		b := NewChannelDefinitionsBudget(nil, llotypes.ChannelDefinitions{1: tombstone, 2: backfill, 3: calculated}, nil, LegacySetLimits)
 		require.Empty(t, b.aggregatedPairs)
 		// Their stream entries are persisted all the same.
 		require.Equal(t, 3, b.streamEntries)
@@ -105,7 +105,7 @@ func Test_ChannelDefinitionsBudget(t *testing.T) {
 		for i := range ids {
 			ids[i] = llotypes.StreamID(1_000_000 + i)
 		}
-		b := NewChannelDefinitionsBudget(nil, llotypes.ChannelDefinitions{1: expression(1, ids...)}, nil)
+		b := NewChannelDefinitionsBudget(nil, llotypes.ChannelDefinitions{1: expression(1, ids...)}, nil, LegacySetLimits)
 		require.NoError(t, b.Err())
 
 		require.False(t, b.Replace(2, nil, expression(2, 2_000_000)))
@@ -119,7 +119,7 @@ func Test_ChannelDefinitionsBudget(t *testing.T) {
 		for c := range MaxTotalTWAPCalls / MaxTWAPCallsPerExpression {
 			defs[llotypes.ChannelID(c+1)] = channel(0, 1)
 		}
-		b := NewChannelDefinitionsBudget(codecs, defs, nil)
+		b := NewChannelDefinitionsBudget(codecs, defs, nil, LegacySetLimits)
 		require.NoError(t, b.Err())
 
 		require.False(t, b.Replace(1000, nil, channel(0, 1)))
@@ -134,7 +134,7 @@ func Test_ChannelDefinitionsBudget(t *testing.T) {
 		for c := range MaxObservationStreamValuesLength {
 			defs[llotypes.ChannelID(c+1)] = channel(0, llotypes.StreamID(c+1))
 		}
-		b := NewChannelDefinitionsBudget(nil, defs, nil)
+		b := NewChannelDefinitionsBudget(nil, defs, nil, LegacySetLimits)
 
 		require.False(t, b.Replace(100_000, nil, channel(0, 100_000)))
 		// A stream already observed adds no ID.
@@ -142,7 +142,7 @@ func Test_ChannelDefinitionsBudget(t *testing.T) {
 	})
 
 	t.Run("refuses a calculated stream ID that another owner claims", func(t *testing.T) {
-		b := NewChannelDefinitionsBudget(nil, llotypes.ChannelDefinitions{1: expression(1, 100)}, nil)
+		b := NewChannelDefinitionsBudget(nil, llotypes.ChannelDefinitions{1: expression(1, 100)}, nil, LegacySetLimits)
 
 		require.False(t, b.Replace(2, nil, expression(2, 100)))
 		require.False(t, b.Replace(2, nil, channel(0, 100)))
@@ -155,7 +155,7 @@ func Test_ChannelDefinitionsBudget(t *testing.T) {
 	})
 
 	t.Run("a set that already clashes may keep its clash", func(t *testing.T) {
-		b := NewChannelDefinitionsBudget(nil, llotypes.ChannelDefinitions{1: expression(1, 100), 2: channel(0, 100)}, nil)
+		b := NewChannelDefinitionsBudget(nil, llotypes.ChannelDefinitions{1: expression(1, 100), 2: channel(0, 100)}, nil, LegacySetLimits)
 		require.Equal(t, 1, b.clashes)
 
 		prev := channel(0, 100)
