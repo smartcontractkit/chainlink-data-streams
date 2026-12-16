@@ -6,7 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
+	"math/big"
 	"sort"
+
+	"github.com/shopspring/decimal"
 
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
 
@@ -333,7 +337,7 @@ func decodeProtoBlobPayloadAs(payload []byte, budget int, typed bool) (blobPaylo
 	if err != nil {
 		return blobPayloadEntry{}, err
 	}
-	n, err := countBlobStreamValues(raw)
+	n, err := checkProtoBlobPayload(raw)
 	if err != nil {
 		return blobPayloadEntry{}, fmt.Errorf("unmarshal blob payload: %w", err)
 	}
@@ -381,27 +385,133 @@ func decodeProtoBlobPayloadAs(payload []byte, budget int, typed bool) (blobPaylo
 	}, nil
 }
 
-var blobStreamValuesField = (&protocol.LLOBlobPayloadProto{}).ProtoReflect().Descriptor().Fields().ByName("streamValues").Number()
+// Field numbers of LLOBlobPayloadProto, of its streamValues map entries and of
+// LLOStreamValue, which checkProtoBlobPayload allows.
+const (
+	blobCycleStartField   protowire.Number = 1
+	blobStreamValuesField protowire.Number = 2
+	blobObservedAtField   protowire.Number = 3
+	mapEntryKeyField      protowire.Number = 1
+	mapEntryValueField    protowire.Number = 2
+	streamValueTypeField  protowire.Number = 1
+	streamValueBytesField protowire.Number = 2
+)
 
-// countBlobStreamValues counts the streamValues entries without decoding them.
-func countBlobStreamValues(raw []byte) (int, error) {
+// maxProtoBlobEntryBytes bounds one streamValues entry of a proto blob. It is
+// the encoded size of the widest value decode admits: a quote of three
+// decimals with MaxDecimalCoefficientBits coefficients at the extreme
+// exponent, or one such decimal with a timestamp, the only value a timestamp
+// may wrap.
+var maxProtoBlobEntryBytes = func() int {
+	c := new(big.Int).Lsh(big.NewInt(1), protocol.MaxDecimalCoefficientBits)
+	d := decimal.NewFromBigInt(c.Sub(c, big.NewInt(1)).Neg(c), -protocol.MaxDecimalExponent)
+	widest := 0
+	for _, v := range []protocol.StreamValue{
+		&protocol.Quote{Bid: d, Benchmark: d, Ask: d},
+		&protocol.TimestampedStreamValue{ObservedAtNanoseconds: math.MaxUint64, StreamValue: protocol.ToDecimal(d)},
+	} {
+		pb, err := protocol.StreamValueToProto(v)
+		if err != nil {
+			panic(err)
+		}
+		raw, err := proto.Marshal(&protocol.LLOBlobPayloadProto{StreamValues: map[uint32]*protocol.LLOStreamValue{math.MaxUint32: pb}})
+		if err != nil {
+			panic(err)
+		}
+		_, _, l := protowire.ConsumeTag(raw)
+		entry, _ := protowire.ConsumeBytes(raw[l:])
+		widest = max(widest, len(entry))
+	}
+	return widest
+}()
+
+// checkProtoBlobPayload counts the streamValues entries without decoding
+// them. It refuses unknown fields, repeated fields other than the entries,
+// and entries longer than any value decode admits, none of which an honest
+// encoder writes.
+// proto.Unmarshal walks and keeps unknown fields, so a blob that decompresses
+// to 16 MiB of two-byte unknown fields would cost every node about 4G
+// instructions to decode. This check stops at the first one. It also stops
+// once there are more entries than decode accepts: 16 MiB of empty entries
+// is eight million of them. The bytes inside a value are not checked, but
+// maxProtoBlobEntryBytes bounds them.
+func checkProtoBlobPayload(raw []byte) (int, error) {
 	n := 0
+	var seenCycleStart, seenObservedAt bool
 	for len(raw) > 0 {
 		num, typ, l := protowire.ConsumeTag(raw)
 		if l < 0 {
 			return 0, protowire.ParseError(l)
 		}
 		raw = raw[l:]
-		if num == blobStreamValuesField && typ == protowire.BytesType {
-			n++
+		switch {
+		case num == blobStreamValuesField && typ == protowire.BytesType:
+			entry, l := protowire.ConsumeBytes(raw)
+			if l < 0 {
+				return 0, protowire.ParseError(l)
+			}
+			if len(entry) > maxProtoBlobEntryBytes {
+				return 0, fmt.Errorf("stream value entry of %d bytes, longer than any value (%d)", len(entry), maxProtoBlobEntryBytes)
+			}
+			if err := checkProtoFields(entry, mapEntryKeyField, mapEntryValueField, func(value []byte) error {
+				return checkProtoFields(value, streamValueTypeField, streamValueBytesField, nil)
+			}); err != nil {
+				return 0, err
+			}
+			raw = raw[l:]
+			if n++; n > protocol.MaxObservationStreamValuesLength {
+				return 0, fmt.Errorf("blob payload has too many stream values: more than %d", protocol.MaxObservationStreamValuesLength)
+			}
+			continue
+		case num == blobCycleStartField && typ == protowire.VarintType && !seenCycleStart:
+			seenCycleStart = true
+		case num == blobObservedAtField && typ == protowire.VarintType && !seenObservedAt:
+			seenObservedAt = true
+		default:
+			return 0, fmt.Errorf("unexpected field %d of wire type %d", num, typ)
 		}
-		l = protowire.ConsumeFieldValue(num, typ, raw)
+		_, l = protowire.ConsumeVarint(raw)
 		if l < 0 {
 			return 0, protowire.ParseError(l)
 		}
 		raw = raw[l:]
 	}
 	return n, nil
+}
+
+// checkProtoFields checks that b holds at most one varint field number v and
+// at most one bytes field number by, and passes the bytes field's contents to
+// inner.
+func checkProtoFields(b []byte, v, by protowire.Number, inner func([]byte) error) error {
+	var seenV, seenBy bool
+	for len(b) > 0 {
+		num, typ, l := protowire.ConsumeTag(b)
+		if l < 0 {
+			return protowire.ParseError(l)
+		}
+		b = b[l:]
+		switch {
+		case num == v && typ == protowire.VarintType && !seenV:
+			seenV = true
+			_, l = protowire.ConsumeVarint(b)
+		case num == by && typ == protowire.BytesType && !seenBy:
+			seenBy = true
+			var field []byte
+			field, l = protowire.ConsumeBytes(b)
+			if l >= 0 && inner != nil {
+				if err := inner(field); err != nil {
+					return err
+				}
+			}
+		default:
+			return fmt.Errorf("unexpected field %d of wire type %d", num, typ)
+		}
+		if l < 0 {
+			return protowire.ParseError(l)
+		}
+		b = b[l:]
+	}
+	return nil
 }
 
 func observationFromProto(main *protocol.LLOObservationProto) (Observation, error) {
