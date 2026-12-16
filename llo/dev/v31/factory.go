@@ -25,6 +25,8 @@ type PluginFactoryParams struct {
 	Config
 	protocol.PredecessorRetirementReportCache
 	ShouldRetireCache
+	// RetirementReportCodec is not used: v31 writes the compact form (see
+	// Plugin.RetirementReportCodec).
 	protocol.RetirementReportCodec
 	llotypes.ChannelDefinitionCache
 	DataSource
@@ -142,7 +144,7 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 		N:                                   cfg.N,
 		F:                                   cfg.F,
 		OracleID:                            cfg.OracleID,
-		RetirementReportCodec:               f.RetirementReportCodec,
+		RetirementReportCodec:               protocol.CompactRetirementReportCodec{},
 		ReportCodecs:                        f.ReportCodecs,
 		DonID:                               f.DonID,
 		OutcomeTelemetryCh:                  f.OutcomeTelemetryCh,

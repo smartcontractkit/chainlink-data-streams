@@ -50,7 +50,10 @@ type Plugin struct {
 	N                                int
 	F                                int
 	OracleID                         commontypes.OracleID
-	RetirementReportCodec            protocol.RetirementReportCodec
+	// RetirementReportCodec encodes the retirement report. The factory sets
+	// the compact codec: v31 reports have no JSON readers to keep, and every
+	// codec reads both forms, so a successor of either version reads them.
+	RetirementReportCodec protocol.RetirementReportCodec
 	// ReportCodecs must not change after construction: ChannelAnalysisCache
 	// keys the facts derived from them by definition alone.
 	ReportCodecs map[llotypes.ReportFormat]protocol.ReportCodec
