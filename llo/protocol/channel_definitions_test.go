@@ -878,7 +878,7 @@ func Test_AnalyzeBaseline_MatchesFullAnalysis(t *testing.T) {
 		}
 		tooManyStreamIDs[i] = cd
 	}
-	require.Greater(t, analyzeBaseline(map[llotypes.ReportFormat]ReportCodec{0: mockReportCodec{}}, tooManyStreamIDs, nil, MaxOutcomeChannelDefinitionsLength).uniqueStreamIDs, MaxObservationStreamValuesLength)
+	require.Greater(t, analyzeBaseline(map[llotypes.ReportFormat]ReportCodec{0: mockReportCodec{}}, tooManyStreamIDs, nil, LegacySetLimits).uniqueStreamIDs, MaxObservationStreamValuesLength)
 
 	for _, tc := range []struct {
 		name   string
@@ -933,7 +933,7 @@ func Test_AnalyzeBaseline_MatchesFullAnalysis(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			full := analyzeChannelDefinitions(tc.codecs, tc.defs, nil, LegacySetLimits)
-			baseline := analyzeBaseline(tc.codecs, tc.defs, nil, MaxOutcomeChannelDefinitionsLength)
+			baseline := analyzeBaseline(tc.codecs, tc.defs, nil, LegacySetLimits)
 
 			require.Equal(t, tc.admissionOnly, len(full.admissionFindings) > 0)
 			requireSameError(t, full.err(nil), baseline.err(nil))

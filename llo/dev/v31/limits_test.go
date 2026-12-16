@@ -551,7 +551,7 @@ func testObservationWorstCaseFits(t *testing.T, defs llotypes.ChannelDefinitions
 		require.Less(t, proto.Size(protocol.ChannelDefinitionToProto(cd)), maxObservationUpdateChannelDefinitionsBytes)
 		break
 	}
-	updates := channelUpdateVotes(nil, defs)
+	updates := channelUpdateVotes(nil, defs, defaultVoteCaps)
 	require.NotEmpty(t, updates)
 
 	// The largest retirement report a predecessor can attest: a validAfter for
@@ -700,7 +700,7 @@ func TestLimits_ChannelVotesReachASwapPastTheVoteCap(t *testing.T) {
 
 	codecs := testPlugin(t).ReportCodecs
 	for round := 0; round < 4 && !maps.EqualFunc(committed, desired, llotypes.ChannelDefinition.Equals); round++ {
-		updates, _ := verifiableChannelUpdates(codecs, committed, nil, channelUpdateVotes(committed, desired), nil, testSetLimits)
+		updates, _ := verifiableChannelUpdates(codecs, committed, nil, channelUpdateVotes(committed, desired, defaultVoteCaps), nil, testSetLimits)
 		require.NotEmpty(t, updates, "round %d", round)
 		byHash := map[[32]byte]protocol.ChannelDefinitionWithID{}
 		votes := map[[32]byte]int{}
@@ -713,4 +713,51 @@ func TestLimits_ChannelVotesReachASwapPastTheVoteCap(t *testing.T) {
 		applyChannelVotes(codecs, nil, committed, nil, byHash, votes, f, testSetLimits)
 	}
 	require.True(t, maps.EqualFunc(committed, desired, llotypes.ChannelDefinition.Equals))
+}
+
+// A new target and its new backfill need two free channels. With one free, the
+// target goes in alone and the backfill follows once there is room.
+func TestLimits_TargetFitsWithoutItsBackfill(t *testing.T) {
+	committed := llotypes.ChannelDefinitions{1: handoverChannel()}
+	updates := llotypes.ChannelDefinitions{2: backfillOf(7), 7: handoverChannel()}
+	limits := testSetLimits
+	limits.MaxChannels = 2
+	kept, held := verifiableChannelUpdates(testPlugin(t).ReportCodecs, committed, nil, updates, nil, limits)
+	require.Equal(t, llotypes.ChannelDefinitions{7: handoverChannel()}, kept)
+	require.Equal(t, map[llotypes.ChannelID]struct{}{2: {}}, held)
+}
+
+// A backfill turned live leaves its target's group: it goes in on its own
+// when the group's other change doesn't fit the stream ID budget.
+func TestLimits_ChannelLeavingItsGroupFitsAlone(t *testing.T) {
+	limits := protocol.SetLimits{MaxChannels: 8, PackedOpts: true, MaxStreamIDs: 4}
+	committed := llotypes.ChannelDefinitions{
+		1: lcLive(6, 7),
+		2: lcLive(2, 6),
+		4: lcLive(3),
+		9: lcBackfill(1, lcLive(6, 7), []int{1}),
+	}
+	updates := llotypes.ChannelDefinitions{1: lcLive(1, 7), 9: lcLive(3)}
+	kept, held := verifiableChannelUpdates(testPlugin(t).ReportCodecs, committed, nil, updates, nil, limits)
+	require.Equal(t, llotypes.ChannelDefinitions{9: lcLive(3)}, kept)
+	require.Equal(t, map[llotypes.ChannelID]struct{}{1: {}}, held)
+}
+
+// Omitted backfills keep their targets pinned. Even if there are more
+// blocked targets than vote attempts, the independent addition must fit.
+func TestLimits_HeldVoteDoesNotStarveLaterChanges(t *testing.T) {
+	p := testPlugin(t)
+	p.limits = &pluginLimits{set: p.setLimits(), votes: voteCaps{updates: 1, bytes: 1 << 10}}
+	committed, desired := llotypes.ChannelDefinitions{}, llotypes.ChannelDefinitions{}
+	for id := llotypes.ChannelID(1); id <= maxHeldRevotes; id++ {
+		committed[id] = lcLive(1)
+		committed[id+maxHeldRevotes] = lcBackfill(id, committed[id], []int{1})
+		desired[id] = lcLive(2)
+	}
+	const independent = 2*maxHeldRevotes + 1
+	desired[independent] = lcLive(3)
+	p.ChannelDefinitionCache = &mockChannelDefinitionCache{defs: desired}
+	var obs Observation
+	p.voteOnChannels(&obs, &kvState{channelDefinitions: committed})
+	require.Equal(t, llotypes.ChannelDefinitions{independent: lcLive(3)}, obs.UpdateChannelDefinitions)
 }
