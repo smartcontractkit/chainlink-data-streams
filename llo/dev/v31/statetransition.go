@@ -544,6 +544,7 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 	wg.Wait()
 
 	refs := make([]valuesRef, 0, len(aos))
+	updateCandidates := channelUpdateCandidates{}
 	for i, ao := range aos {
 		observation, derr := decoded[i], decodeErrs[i]
 		if derr != nil {
@@ -596,10 +597,7 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 			tally.removeChannelVotesByID[channelID]++
 		}
 		for channelID, channelDefinition := range observation.UpdateChannelDefinitions {
-			defWithID := protocol.ChannelDefinitionWithID{ChannelDefinition: channelDefinition, ChannelID: channelID}
-			h := makeChannelHash(defWithID)
-			tally.updateChannelVotesByHash[h]++
-			tally.updateChannelDefinitionsByHash[h] = defWithID
+			updateCandidates.vote(channelID, channelDefinition)
 		}
 		if observation.columns != nil || len(observation.StreamValues) > 0 {
 			refs = append(refs, valuesRef{
@@ -610,6 +608,7 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 			})
 		}
 	}
+	updateCandidates.tally(tally.updateChannelDefinitionsByHash, tally.updateChannelVotesByHash)
 	if p.BlobPayloads != nil && p.BlobPayloads.typed {
 		tally.columns = tallyColumns(refs)
 	}
@@ -617,6 +616,41 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 		tallyStreamValues(tally.streamObservations, refs)
 	}
 	return tally, nil
+}
+
+// channelUpdateCandidates counts the votes for each distinct definition of a
+// channel. Honest oracles vote the same definitions, so a round of n votes for
+// k channels holds k candidates: matching a vote by Equals and hashing each
+// candidate once costs less than hashing every vote. Equals compares every
+// field the channel hash covers, so the counts are the ones hashing each vote
+// would give.
+type channelUpdateCandidates map[llotypes.ChannelID][]channelUpdateCandidate
+
+type channelUpdateCandidate struct {
+	def   llotypes.ChannelDefinition
+	votes int
+}
+
+func (c channelUpdateCandidates) vote(channelID llotypes.ChannelID, cd llotypes.ChannelDefinition) {
+	candidates := c[channelID]
+	for i := range candidates {
+		if candidates[i].def.Equals(cd) {
+			candidates[i].votes++
+			return
+		}
+	}
+	c[channelID] = append(candidates, channelUpdateCandidate{def: cd, votes: 1})
+}
+
+func (c channelUpdateCandidates) tally(defsByHash map[[32]byte]protocol.ChannelDefinitionWithID, votesByHash map[[32]byte]int) {
+	for channelID, candidates := range c {
+		for _, candidate := range candidates {
+			defWithID := protocol.ChannelDefinitionWithID{ChannelDefinition: candidate.def, ChannelID: channelID}
+			h := makeChannelHash(defWithID)
+			votesByHash[h] += candidate.votes
+			defsByHash[h] = defWithID
+		}
+	}
 }
 
 // mergeCodecSupport overlays this round's advertisements on the persisted ones,

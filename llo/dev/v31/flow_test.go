@@ -1423,6 +1423,49 @@ func Test_ValidateObservation_DoesNotEvictChannelAnalysisCache(t *testing.T) {
 	require.Equal(t, int64(1+2*updates), codec.verifies.Load(), "committed definition must still be cached")
 }
 
+// Test_Observation_KeepsPendingChannelsAnalyzed checks that channels waiting to
+// be voted in stay in the channel analysis cache between rounds, so a node
+// with thousands of channels to onboard does not verify all of them every
+// round.
+func Test_Observation_KeepsPendingChannelsAnalyzed(t *testing.T) {
+	ctx := tests.Context(t)
+	p := testPlugin(t)
+	codec := &verifyCountingCodec{}
+	p.ReportCodecs = map[llotypes.ReportFormat]protocol.ReportCodec{llotypes.ReportFormatJSON: codec}
+	p.ChannelAnalysisCache = protocol.NewChannelAnalysisCache()
+	p.ShouldRetireCache = &mockShouldRetireCache{}
+	committed := llotypes.ChannelDefinitions{1: jsonChannel()}
+	desired := maps.Clone(committed)
+	for i := range 3 {
+		cd := jsonChannel()
+		cd.Streams = []llotypes.Stream{{StreamID: llotypes.StreamID(1000 + i), Aggregator: llotypes.AggregatorMedian}} //nolint:gosec // G115 small constant
+		desired[llotypes.ChannelID(2+i)] = cd                                                                          //nolint:gosec // G115 small constant
+	}
+	p.ChannelDefinitionCache = &mockChannelDefinitionCache{defs: desired}
+	kv := newMemKV()
+	require.NoError(t, writeChannelState(kv, 1, committed))
+
+	_, err := p.Observation(ctx, 2, ocrtypes.AttributedQuery{}, kv, testBlobs)
+	require.NoError(t, err)
+	first := codec.verifies.Load()
+	require.Equal(t, int64(len(desired)), first)
+	_, err = p.Observation(ctx, 3, ocrtypes.AttributedQuery{}, kv, testBlobs)
+	require.NoError(t, err)
+	require.Equal(t, first, codec.verifies.Load(), "pending channels verified again")
+
+	// A channel the source drops, and that was never committed, is dropped
+	// from the cache.
+	delete(desired, 4)
+	_, err = p.Observation(ctx, 4, ocrtypes.AttributedQuery{}, kv, testBlobs)
+	require.NoError(t, err)
+	cd := jsonChannel()
+	cd.Streams = []llotypes.Stream{{StreamID: 1002, Aggregator: llotypes.AggregatorMedian}}
+	desired[4] = cd
+	_, err = p.Observation(ctx, 5, ocrtypes.AttributedQuery{}, kv, testBlobs)
+	require.NoError(t, err)
+	require.Equal(t, first+1, codec.verifies.Load())
+}
+
 // Test_Onboarding_VotesInBatches onboards more channels than one observation
 // may vote for, through voteOnChannels, ValidateObservation and
 // StateTransition. Every round must commit a full batch, so onboarding takes

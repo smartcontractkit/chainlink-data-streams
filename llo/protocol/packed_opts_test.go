@@ -38,6 +38,12 @@ func TestPackOpts_EVMABI(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, packed, repacked, "canonical JSON packs to the same bytes")
 		assert.Equal(t, canonical, CanonicalOpts(format, canonical), "canonical JSON is a fixed point")
+		got, ok := PackCanonicalOpts(format, canonical)
+		assert.True(t, ok)
+		assert.Equal(t, packed, got)
+		if _, ok := PackCanonicalOpts(format, []byte(opts)); ok {
+			assert.Equal(t, canonical, []byte(opts), "only canonical opts pack through PackCanonicalOpts")
+		}
 
 		var before, after evmABIOpts
 		require.NoError(t, decodeStrict([]byte(opts), &before))

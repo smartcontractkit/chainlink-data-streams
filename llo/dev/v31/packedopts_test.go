@@ -129,3 +129,15 @@ func Test_CanonicalOptsMemo(t *testing.T) {
 	memo.canonicalOpts(nil, llotypes.ChannelDefinitions{})
 	require.Empty(t, memo.m)
 }
+
+func Test_CanonicalOpts_ReportFormatChange(t *testing.T) {
+	cd := evmABIChannel(1)
+	committed := cd
+	committed.ReportFormat = llotypes.ReportFormatJSON
+	want := llotypes.ChannelOpts(protocol.CanonicalOpts(cd.ReportFormat, cd.Opts))
+	require.NotEqual(t, want, cd.Opts)
+
+	var memo canonicalOptsMemo
+	got := memo.canonicalOpts(llotypes.ChannelDefinitions{1: committed}, llotypes.ChannelDefinitions{1: cd})
+	require.Equal(t, want, got[1].Opts)
+}

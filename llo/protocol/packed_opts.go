@@ -38,6 +38,17 @@ func PackOpts(format llotypes.ReportFormat, opts []byte) ([]byte, bool) {
 	return e.packed, e.packed != nil
 }
 
+// PackCanonicalOpts is PackOpts for opts already in canonical form: it returns
+// false for opts that pack into another form than they read back as. The
+// result is shared: do not modify it.
+func PackCanonicalOpts(format llotypes.ReportFormat, opts []byte) ([]byte, bool) {
+	e := packed(format, opts)
+	if e.packed == nil || !bytes.Equal(e.canonical, opts) {
+		return nil, false
+	}
+	return e.packed, true
+}
+
 // CanonicalOpts returns opts as they read back after being stored packed, or
 // opts unchanged if they do not pack. The result may be shared: do not modify
 // it.
