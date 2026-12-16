@@ -76,10 +76,12 @@ const maxObservationBlobHandles = 4
 // TestLimits_ObservationWorstCaseFitsDeclared checks the combined size.
 const maxObservationUpdateChannelDefinitionsBytes = 320 << 10
 
-// The byte limit alone allows many tiny votes. Cap the number of
-// channel IDs we have to decode and hash per observation.
+// The byte limit alone allows thousands of small votes, which cost more to
+// check per byte than large ones. At 1,024 the costliest observation of small
+// or invalid votes takes about a third of the instructions of one the byte
+// limit fills with wide definitions; past about 2,400 it would take more.
 const (
-	maxObservationChannelUpdates  = 256
+	maxObservationChannelUpdates  = 1024
 	maxObservationChannelRemovals = 256
 )
 

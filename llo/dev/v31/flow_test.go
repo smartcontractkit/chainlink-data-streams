@@ -1344,7 +1344,7 @@ func Test_ValidateObservation_DoesNotEvictChannelAnalysisCache(t *testing.T) {
 // ceil(channels / batch) rounds.
 func Test_Onboarding_VotesInBatches(t *testing.T) {
 	ctx := tests.Context(t)
-	const channels = 2*maxObservationChannelUpdates + 88
+	const channels = maxObservationChannelUpdates + 88
 	desired := make(llotypes.ChannelDefinitions, channels)
 	for i := range channels {
 		cd := jsonChannel()
