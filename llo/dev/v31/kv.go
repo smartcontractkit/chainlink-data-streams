@@ -157,6 +157,10 @@ type kvState struct {
 	// round can advance validAfter faithfully without re-deriving it from
 	// aggregates that are not persisted.
 	reportedLastRound map[llotypes.ChannelID]bool
+	// reportedBackfill[cid] is the timestamp of the row the history-backfill
+	// channel cid reported in the previous round. Nil when the record predates
+	// the field.
+	reportedBackfill map[llotypes.ChannelID]uint64
 	// carryForward holds the timestamped aggregates that survive across rounds
 	// (newer-wins monotonicity). Regular aggregates are recomputed fresh every
 	// round and are never persisted.
@@ -363,6 +367,12 @@ func readHotState(r ocr3_1types.KeyValueStateReader, s *kvState, lggr logger.Log
 	for _, cid := range pb.ReportableChannelIDs {
 		s.reportedLastRound[cid] = true
 	}
+	if len(pb.ReportedBackfillNanoseconds) > 0 {
+		s.reportedBackfill = make(map[llotypes.ChannelID]uint64, len(pb.ReportedBackfillNanoseconds))
+		for _, rb := range pb.ReportedBackfillNanoseconds {
+			s.reportedBackfill[rb.ChannelID] = rb.ValidAfterNanoseconds
+		}
+	}
 	for _, sa := range pb.StreamAggregates {
 		sv, err := protocol.UnmarshalProtoStreamValue(sa.StreamValue)
 		if err != nil {
@@ -468,19 +478,21 @@ func encodeChannelState(defs llotypes.ChannelDefinitions) ([]byte, error) {
 }
 
 // writeHotState persists the per-round state: observation timestamp, validAfter
-// watermarks, reportability decisions, carry-forward timestamped aggregates
-// and the recent agreed timestamps window. It is written every round.
-// reportable must be strictly ascending, as precursor.ReportableChannelIDs is.
+// watermarks, reportability decisions, the rows backfill channels reported,
+// carry-forward timestamped aggregates and the recent agreed timestamps window.
+// It is written every round. reportable must be strictly ascending, as
+// precursor.ReportableChannelIDs is.
 func writeHotState(
 	w ocr3_1types.KeyValueStateReadWriter,
 	observationTimestampNs uint64,
 	validAfterNanoseconds map[llotypes.ChannelID]uint64,
 	reportable []llotypes.ChannelID,
+	reportedBackfill map[llotypes.ChannelID]uint64,
 	carryForward map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue,
 	recentAgreedTimestamps []uint64,
 	lggr logger.Logger,
 ) error {
-	b, err := encodeHotState(observationTimestampNs, validAfterNanoseconds, reportable, carryForward, recentAgreedTimestamps, lggr)
+	b, err := encodeHotState(observationTimestampNs, validAfterNanoseconds, reportable, reportedBackfill, carryForward, recentAgreedTimestamps, lggr)
 	if err != nil {
 		return err
 	}
@@ -496,6 +508,7 @@ func encodeHotState(
 	observationTimestampNs uint64,
 	validAfterNanoseconds map[llotypes.ChannelID]uint64,
 	reportable []llotypes.ChannelID,
+	reportedBackfill map[llotypes.ChannelID]uint64,
 	carryForward map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue,
 	recentAgreedTimestamps []uint64,
 	lggr logger.Logger,
@@ -505,6 +518,9 @@ func encodeHotState(
 		ValidAfterNanoseconds:             validAfterProtos(validAfterNanoseconds),
 		RecentAgreedTimestampsNanoseconds: recentAgreedTimestamps,
 		ReportableChannelIDs:              reportable,
+		// Empty in a round no backfill channel reports, so such a record has
+		// the bytes it had before the field existed.
+		ReportedBackfillNanoseconds: validAfterProtos(reportedBackfill),
 	}
 
 	if len(carryForward) > 0 {

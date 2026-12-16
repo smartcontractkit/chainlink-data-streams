@@ -72,7 +72,7 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 		if err := writeChannelState(kvRW, seqNr, nil); err != nil {
 			return nil, err
 		}
-		if err := writeHotState(kvRW, 0, nil, nil, nil, nil, p.Logger); err != nil {
+		if err := writeHotState(kvRW, 0, nil, nil, nil, nil, nil, p.Logger); err != nil {
 			return nil, err
 		}
 		return p.encodePrecursor(precursor{LifeCycleStage: stage})
@@ -179,6 +179,15 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 				// the watermark along with the channel.
 				continue
 			}
+			// A backfill that reported moves to the row it reported, whatever
+			// the channel is now: a vote agreed in the reporting round takes
+			// effect in this one. Moving a tombstone without a report format to
+			// the round's timestamp instead would skip every row after the
+			// reported one if the backfill came back.
+			if tsNanos, recorded := prev.reportedBackfill[channelID]; recorded && prevReportable(prev, channelID) {
+				out.ValidAfterNanoseconds[channelID] = tsNanos
+				continue
+			}
 			if cd.ReportFormat == llotypes.ReportFormatHistoryBackfill {
 				if prev.lifeCycleStage != protocol.LifeCycleStageProduction {
 					// The previous round was staging, so it emitted no backfill
@@ -191,6 +200,8 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 				// Backfill: prevReportable and selection conditions must be met, or stays put.
 				out.ValidAfterNanoseconds[channelID] = prevValidAfter
 				if prevReportable(prev, channelID) {
+					// The record predates the reported rows and carries none, so
+					// select the row again, from this round's definitions.
 					if tsNanos, _, _, _, found := selectBackfillCandidate(effective, prev.validAfterNanoseconds, prev.observationTimestampNs, channelID, prev.opts); found {
 						out.ValidAfterNanoseconds[channelID] = tsNanos
 					}
@@ -1010,6 +1021,21 @@ func (p *Plugin) flushKV(
 		}
 	}
 
+	// Reports selects each backfill channel's row from the same precursor
+	// fields, so this is the row it emits.
+	var reportedBackfill map[llotypes.ChannelID]uint64
+	for _, id := range out.ReportableChannelIDs {
+		if out.ChannelDefinitions[id].ReportFormat != llotypes.ReportFormatHistoryBackfill {
+			continue
+		}
+		if tsNanos, _, _, _, ok := selectBackfillCandidate(out.ChannelDefinitions, out.ValidAfterNanoseconds, out.ObservationTimestampNanoseconds, id, prev.opts); ok {
+			if reportedBackfill == nil {
+				reportedBackfill = map[llotypes.ChannelID]uint64{}
+			}
+			reportedBackfill[id] = tsNanos
+		}
+	}
+
 	// Stream history: write modified windows, delete pairs no live channel
 	// requires, and rewrite the history index if the stored set changed.
 	if history != nil {
@@ -1020,7 +1046,7 @@ func (p *Plugin) flushKV(
 
 	// Reportability is persisted so the next round can advance validAfter
 	// faithfully (see prevReportable).
-	return writeHotState(kvRW, out.ObservationTimestampNanoseconds, out.ValidAfterNanoseconds, out.ReportableChannelIDs, carryForward, recentAgreedTimestamps, p.Logger)
+	return writeHotState(kvRW, out.ObservationTimestampNanoseconds, out.ValidAfterNanoseconds, out.ReportableChannelIDs, reportedBackfill, carryForward, recentAgreedTimestamps, p.Logger)
 }
 
 // channelDefinitionsChanged reports whether the channel set or any individual

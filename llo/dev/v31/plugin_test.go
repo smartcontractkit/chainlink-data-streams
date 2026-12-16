@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -2493,6 +2494,19 @@ func Test_StateTransition_BackfillValidAfterRequiresPreviousReport(t *testing.T)
 			want: 0,
 		},
 		{
+			// The verdict round reports and agrees a tombstone on the target.
+			// The row was emitted, so the watermark passes it even though
+			// nothing is selectable now.
+			name: "target tombstoned since the report",
+			defs: llotypes.ChannelDefinitions{targetCID: targetCD, backfillCID: backfillCD},
+			shape: func(obs *Observation) {
+				tombstoned := targetCD
+				tombstoned.Tombstone = true
+				obs.UpdateChannelDefinitions = llotypes.ChannelDefinitions{targetCID: tombstoned}
+			},
+			want: fiveSec,
+		},
+		{
 			// Control: the verdict round did report, so the watermark moves to
 			// the row it emitted.
 			name: "previous round reported",
@@ -2513,6 +2527,7 @@ func Test_StateTransition_BackfillValidAfterRequiresPreviousReport(t *testing.T)
 			require.NoError(t, writeHotState(kv, tenSec,
 				map[llotypes.ChannelID]uint64{targetCID: tenSec, backfillCID: 0},
 				nil,
+				nil,
 				nil, nil, logger.Test(t)))
 
 			// The verdict round.
@@ -2530,6 +2545,146 @@ func Test_StateTransition_BackfillValidAfterRequiresPreviousReport(t *testing.T)
 			require.Equal(t, tc.want, out.ValidAfterNanoseconds[backfillCID])
 		})
 	}
+}
+
+// recordingCodec keeps every report it encodes.
+type recordingCodec struct{ got *[]protocol.Report }
+
+func (c recordingCodec) Encode(r protocol.Report, _ llotypes.ChannelDefinition, _ *protocol.OptsCache) ([]byte, error) {
+	*c.got = append(*c.got, r)
+	return []byte("ok"), nil
+}
+
+func (recordingCodec) Verify(llotypes.ChannelDefinition) error { return nil }
+
+// backfillRows returns a backfill definition for target channel 10 with one
+// row at each of the given seconds.
+func backfillRows(seconds ...int) llotypes.ChannelDefinition {
+	rows := make([]string, len(seconds))
+	for i, sec := range seconds {
+		rows[i] = fmt.Sprintf(`"%d":{"100":"%d"}`, sec, sec)
+	}
+	return llotypes.ChannelDefinition{
+		ReportFormat: llotypes.ReportFormatHistoryBackfill,
+		Streams:      []llotypes.Stream{{StreamID: 100, Aggregator: llotypes.AggregatorMedian}},
+		Opts:         []byte(`{"targetChannelId":10,"observations":{` + strings.Join(rows, ",") + `}}`),
+	}
+}
+
+// A vote replacing a backfill channel's rows takes effect in the round after
+// the one that reports under the old rows. The watermark must move to the row
+// that was reported, not to the first new row.
+func Test_StateTransition_BackfillRowsReplaced(t *testing.T) {
+	const (
+		targetCID   = llotypes.ChannelID(10)
+		backfillCID = llotypes.ChannelID(20)
+		tenSec      = uint64(10_000_000_000)
+	)
+	targetCD := llotypes.ChannelDefinition{ReportFormat: llotypes.ReportFormatJSON, Streams: []llotypes.Stream{{StreamID: 100, Aggregator: llotypes.AggregatorMedian}}}
+
+	replacement := []llotypes.ChannelDefinition{backfillRows(4, 5, 6)}
+	for _, tc := range []struct {
+		name string
+		// replaceAt is the report during whose round the first vote is
+		// agreed, 0 for no vote. Each later vote is agreed a round after the
+		// one before.
+		replaceAt int
+		votes     []llotypes.ChannelDefinition
+		want      []uint64
+	}{
+		{name: "no replacement", want: []uint64{1, 2, 3}},
+		{name: "during the first report", replaceAt: 1, votes: replacement, want: []uint64{1, 4, 5, 6}},
+		{name: "during the second report", replaceAt: 2, votes: replacement, want: []uint64{1, 2, 4, 5, 6}},
+		{name: "during the third report", replaceAt: 3, votes: replacement, want: []uint64{1, 2, 3, 4, 5, 6}},
+		{
+			name:      "tombstoned without a format, then restored",
+			replaceAt: 1,
+			votes:     []llotypes.ChannelDefinition{{Tombstone: true}, backfillRows(1, 2, 3)},
+			want:      []uint64{1, 2, 3},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := tests.Context(t)
+			p := testPlugin(t)
+			var reports []protocol.Report
+			p.ReportCodecs = map[llotypes.ReportFormat]protocol.ReportCodec{llotypes.ReportFormatJSON: recordingCodec{got: &reports}}
+			kv := newMemKV()
+			require.NoError(t, writeLifecycle(kv, protocol.LifeCycleStageProduction))
+			require.NoError(t, writeChannelState(kv, 1, llotypes.ChannelDefinitions{targetCID: targetCD, backfillCID: backfillRows(1, 2, 3)}))
+			require.NoError(t, writeHotState(kv, tenSec,
+				map[llotypes.ChannelID]uint64{targetCID: tenSec, backfillCID: 0},
+				nil, nil, nil, nil, logger.Test(t)))
+
+			votes := tc.votes
+			for seqNr := uint64(2); seqNr < 12; seqNr++ {
+				obs := Observation{ObservationTimestampNanoseconds: tenSec + seqNr}
+				if len(votes) > 0 && (len(votes) < len(tc.votes) || len(reports) == tc.replaceAt-1) {
+					obs.UpdateChannelDefinitions = llotypes.ChannelDefinitions{backfillCID: votes[0]}
+					votes = votes[1:]
+				}
+				aos := make([]ocrtypes.AttributedObservation, 4)
+				for i := range aos {
+					aos[i] = ao(i, mustEncodeObs(t, obs))
+				}
+				precursorBytes, err := p.StateTransition(ctx, seqNr, ocrtypes.AttributedQuery{}, aos, kv, testBlobs)
+				require.NoError(t, err)
+				_, err = p.Reports(ctx, seqNr, precursorBytes)
+				require.NoError(t, err)
+			}
+
+			got := make([]uint64, len(reports))
+			for i, r := range reports {
+				got[i] = r.ObservationTimestampNanoseconds / uint64(time.Second)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// A hot state record written before the reported rows were recorded still
+// moves the watermark: the row is selected again from the current definitions.
+func Test_StateTransition_BackfillAdvancesFromRecordWithoutReportedRows(t *testing.T) {
+	const (
+		targetCID   = llotypes.ChannelID(10)
+		backfillCID = llotypes.ChannelID(20)
+		tenSec      = uint64(10_000_000_000)
+	)
+	targetCD := llotypes.ChannelDefinition{ReportFormat: llotypes.ReportFormatJSON, Streams: []llotypes.Stream{{StreamID: 100, Aggregator: llotypes.AggregatorMedian}}}
+
+	// The record as the writer before the field wrote it: the backfill channel
+	// reported, and nothing says which row.
+	b, err := deterministicMarshal.Marshal(&protocol.LLOHotStateProto{
+		ObservationTimestampNanoseconds: tenSec,
+		ValidAfterNanoseconds: []*protocol.LLOChannelIDAndValidAfterNanosecondsProto{
+			{ChannelID: targetCID, ValidAfterNanoseconds: tenSec},
+			{ChannelID: backfillCID, ValidAfterNanoseconds: 0},
+		},
+		ReportableChannelIDs: []llotypes.ChannelID{backfillCID},
+	})
+	require.NoError(t, err)
+	b, err = encodeKVRecord(b, "hot state")
+	require.NoError(t, err)
+
+	ctx := tests.Context(t)
+	p := testPlugin(t)
+	kv := newMemKV()
+	require.NoError(t, kv.Write(keyHotState, b))
+	require.NoError(t, writeLifecycle(kv, protocol.LifeCycleStageProduction))
+	require.NoError(t, writeChannelState(kv, 1, llotypes.ChannelDefinitions{targetCID: targetCD, backfillCID: backfillRows(4, 5, 6)}))
+	require.Nil(t, readHotStateForTest(t, kv).reportedBackfill)
+
+	aos := make([]ocrtypes.AttributedObservation, 4)
+	for i := range aos {
+		aos[i] = ao(i, mustEncodeObs(t, Observation{ObservationTimestampNanoseconds: tenSec + 1}))
+	}
+	precursorBytes, err := p.StateTransition(ctx, 2, ocrtypes.AttributedQuery{}, aos, kv, testBlobs)
+	require.NoError(t, err)
+	out, err := decodePrecursor(precursorBytes)
+	require.NoError(t, err)
+	require.Equal(t, 4*uint64(time.Second), out.ValidAfterNanoseconds[backfillCID])
+
+	// The round reports row 5 and records it.
+	require.Equal(t, map[llotypes.ChannelID]uint64{backfillCID: 5 * uint64(time.Second)}, readHotStateForTest(t, kv).reportedBackfill)
 }
 
 // readHotStateForTest decodes the r/agg record written by the last round.

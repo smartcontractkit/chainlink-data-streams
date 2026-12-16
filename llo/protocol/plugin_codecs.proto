@@ -214,6 +214,13 @@ message LLOHotStateProto {
     // window LLO v31 needs to judge the age of blob-carried stream values
     // against replicated time; see llo/dev/v31 agreedTimestampWindow.
     repeated uint64 recentAgreedTimestampsNanoseconds = 5;
+    // The timestamp of the row each history-backfill channel reported in the
+    // round that wrote this record, sorted ascending by channelID. The next
+    // round moves the channel's watermark to it. Selecting the row again there
+    // could give another row, because a channel vote may have changed the
+    // definitions in between. Records written before this field have none. For
+    // those the next round selects the row again.
+    repeated LLOChannelIDAndValidAfterNanosecondsProto reportedBackfillNanoseconds = 6;
 }
 
 // LLOBlobPayloadProto is the stream values blob a v31 observation references.

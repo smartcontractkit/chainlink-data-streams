@@ -168,6 +168,7 @@ func Test_Golden_KVRecords(t *testing.T) {
 		p.ObservationTimestampNanoseconds,
 		p.ValidAfterNanoseconds,
 		[]llotypes.ChannelID{2, 3},
+		nil,
 		map[llotypes.StreamID]map[llotypes.Aggregator]*protocol.TimestampedStreamValue{
 			300: {llotypes.AggregatorQuote: {ObservedAtNanoseconds: 3, StreamValue: &protocol.Quote{
 				Bid:       decimal.NewFromInt(1010),
