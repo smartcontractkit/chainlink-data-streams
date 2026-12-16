@@ -240,7 +240,7 @@ func TargetChannelTimeResolution(target llotypes.ChannelDefinition) (TimeResolut
 		return ResolutionSeconds, nil
 	case llotypes.ReportFormatHistoryBackfill, llotypes.ReportFormatEVMMerkle:
 		// Rejected at admission by ValidateHistoryBackfillTarget, and
-		// ReportFormatEVMMerkle by having no report codec. Resolving them keeps
+		// ReportFormatEVMMerkle by VerifySigningScheme. Resolving them keeps
 		// already committed definitions passing base validation.
 		return ResolutionSeconds, nil
 	default:
