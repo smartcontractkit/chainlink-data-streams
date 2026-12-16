@@ -82,6 +82,9 @@ type Plugin struct {
 	// through a read-only view, so peers cannot evict them. May be nil, in
 	// which case nothing is memoized.
 	ChannelAnalysisCache *protocol.ChannelAnalysisCache
+
+	// limits, when set, replaces the default bounds (see pluginLimits).
+	limits *pluginLimits
 	// voteVerdicts memoizes ValidateObservation's verdict on each distinct
 	// channel vote. May be nil, in which case every vote is verified.
 	voteVerdicts *voteVerdicts
@@ -439,7 +442,7 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 	held := map[llotypes.ChannelID]struct{}{}
 	for range maxHeldRevotes {
 		var h map[llotypes.ChannelID]struct{}
-		updates, h = verifiableChannelUpdates(p.ReportCodecs, state.channelDefinitions, obs.RemoveChannelIDs, channelUpdateVotes(state.channelDefinitions, candidates), p.ChannelAnalysisCache, p.setLimits())
+		updates, h = verifiableChannelUpdates(p.ReportCodecs, state.channelDefinitions, obs.RemoveChannelIDs, channelUpdateVotes(state.channelDefinitions, candidates, p.voteCaps()), p.ChannelAnalysisCache, p.setLimits())
 		maps.Copy(held, h)
 		if len(updates) > 0 || len(h) == 0 {
 			break
@@ -869,9 +872,8 @@ func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.Repo
 }
 
 // channelUpdateVotes returns the channels in expected that are new or changed
-// against committed, up to maxObservationChannelUpdates channels and
-// maxObservationUpdateChannelDefinitionsBytes encoded bytes. The rest are voted
-// on in later rounds.
+// against committed, up to caps.updates channels and caps.bytes encoded bytes.
+// The rest are voted on in later rounds.
 //
 // The only check between channels is a history backfill's against its
 // target, so a change can need another one in the same vote in two ways. A
@@ -888,7 +890,7 @@ func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.Repo
 // check without the target, so if backfills went first they could fill the
 // vote with changes verifiableChannelUpdates holds back, and the vote would
 // carry nothing and repeat every round.
-func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions) llotypes.ChannelDefinitions {
+func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions, caps voteCaps) llotypes.ChannelDefinitions {
 	expectedChannelIDs := maps.Keys(expected)
 	sortChannelIDs(expectedChannelIDs)
 	changed := make(map[llotypes.ChannelID]struct{})
@@ -966,8 +968,8 @@ func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions) llotype
 		seen[channelID] = pass
 		groupSize := sizeOf(channelID)
 		fits := func() bool {
-			return len(updates)+len(group) <= maxObservationChannelUpdates &&
-				size+groupSize <= maxObservationUpdateChannelDefinitionsBytes
+			return len(updates)+len(group) <= caps.updates &&
+				size+groupSize <= caps.bytes
 		}
 		for i := 0; i < len(group) && fits(); i++ {
 			for _, needed := range needs[group[i]] {
@@ -994,7 +996,7 @@ func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions) llotype
 	}
 	for _, backfills := range []bool{false, true} {
 		for _, channelID := range expectedChannelIDs {
-			if len(updates) >= maxObservationChannelUpdates {
+			if len(updates) >= caps.updates {
 				return updates
 			}
 			if _, ok := changed[channelID]; !ok {
@@ -1135,7 +1137,30 @@ func (p *Plugin) hasObservationQuorum(aos []ocrtypes.AttributedObservation) bool
 // setLimits are the whole-set bounds v31 verifies definition sets against.
 // v31 stores opts packed, so the opts budget counts packed bytes.
 func (p *Plugin) setLimits() protocol.SetLimits {
+	if p.limits != nil {
+		return p.limits.set
+	}
 	return protocol.SetLimits{MaxChannels: protocol.MaxOutcomeChannelDefinitionsLength, PackedOpts: true}
+}
+
+// voteCaps bound what one observation votes for.
+type voteCaps struct{ updates, bytes int }
+
+var defaultVoteCaps = voteCaps{updates: maxObservationChannelUpdates, bytes: maxObservationUpdateChannelDefinitionsBytes}
+
+func (p *Plugin) voteCaps() voteCaps {
+	if p.limits != nil {
+		return p.limits.votes
+	}
+	return defaultVoteCaps
+}
+
+// pluginLimits replaces the bounds on the definition set and on votes, so that
+// a test reaches them with a handful of channels. Smaller bounds than the
+// defaults only: decoding still enforces the defaults.
+type pluginLimits struct {
+	set   protocol.SetLimits
+	votes voteCaps
 }
 
 // Committed is a no-op: LLO has no on-commit side effects, and Committed is not

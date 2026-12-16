@@ -26,7 +26,8 @@ type ChannelDefinitionsBudget struct {
 	calculatedStreams int
 	twapCalls         int
 	// packedOpts counts opts at their stored size (see SetLimits).
-	packedOpts bool
+	packedOpts   bool
+	maxStreamIDs int
 	// Channels naming each (stream, aggregator) pair, so that removing one of
 	// them releases the pair only when no other channel still names it.
 	aggregatedPairs map[streamAggregatorPair]int
@@ -46,13 +47,14 @@ type ChannelDefinitionsBudget struct {
 func NewChannelDefinitionsBudget(codecs map[llotypes.ReportFormat]ReportCodec, defs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache, limits SetLimits) *ChannelDefinitionsBudget {
 	return newChannelDefinitionsBudget(defs, func(channelID llotypes.ChannelID, cd llotypes.ChannelDefinition) channelFacts {
 		return channelFactsFor(cache, codecs, channelID, cd)
-	}, limits.PackedOpts)
+	}, limits)
 }
 
-func newChannelDefinitionsBudget(defs llotypes.ChannelDefinitions, factsOf func(llotypes.ChannelID, llotypes.ChannelDefinition) channelFacts, packedOpts bool) *ChannelDefinitionsBudget {
+func newChannelDefinitionsBudget(defs llotypes.ChannelDefinitions, factsOf func(llotypes.ChannelID, llotypes.ChannelDefinition) channelFacts, limits SetLimits) *ChannelDefinitionsBudget {
 	b := &ChannelDefinitionsBudget{
 		factsOf:         factsOf,
-		packedOpts:      packedOpts,
+		packedOpts:      limits.PackedOpts,
+		maxStreamIDs:    limits.maxStreamIDs(),
 		aggregatedPairs: make(map[streamAggregatorPair]int),
 		streamIDs:       make(map[llotypes.StreamID]int),
 		observed:        make(map[llotypes.StreamID]int),
@@ -74,7 +76,7 @@ func (b *ChannelDefinitionsBudget) Replace(channelID llotypes.ChannelID, prev *l
 		b.apply(channelID, *prev, -1)
 	}
 	b.apply(channelID, next, 1)
-	if b.totals().grows(before) {
+	if b.totals().grows(before, b.maxStreamIDs) {
 		b.apply(channelID, next, -1)
 		if prev != nil {
 			b.apply(channelID, *prev, 1)
@@ -104,7 +106,7 @@ func (b *ChannelDefinitionsBudget) ReplaceAll(changes []ChannelChange) bool {
 		}
 		b.apply(c.ChannelID, c.Next, 1)
 	}
-	if !b.totals().grows(before) {
+	if !b.totals().grows(before, b.maxStreamIDs) {
 		return true
 	}
 	for i := len(changes) - 1; i >= 0; i-- {
@@ -136,14 +138,14 @@ func (b *ChannelDefinitionsBudget) totals() budgetTotals {
 
 // grows reports whether any total went from before past its budget, or further
 // past it.
-func (t budgetTotals) grows(before budgetTotals) bool {
+func (t budgetTotals) grows(before budgetTotals, maxStreamIDs int) bool {
 	grows := func(before, after, limit int) bool { return after > limit && after > before }
 	return grows(before.streamEntries, t.streamEntries, MaxTotalStreamEntries) ||
 		grows(before.optsBytes, t.optsBytes, MaxTotalOptsBytes) ||
 		grows(before.aggregatedPairs, t.aggregatedPairs, MaxPersistedAggregates) ||
 		grows(before.calculatedStreams, t.calculatedStreams, MaxTotalCalculatedStreams) ||
 		grows(before.twapCalls, t.twapCalls, MaxTotalTWAPCalls) ||
-		grows(before.streamIDs, t.streamIDs, MaxObservationStreamValuesLength) ||
+		grows(before.streamIDs, t.streamIDs, maxStreamIDs) ||
 		grows(before.clashes, t.clashes, 0)
 }
 
