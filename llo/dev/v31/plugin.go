@@ -190,9 +190,6 @@ func (p *Plugin) Observation(ctx context.Context, seqNr uint64, _ ocrtypes.Attri
 	// but a version skew can make it reachable.
 	// Report the finding and carry on, which is the same treatment the
 	// admission-only findings get in voteOnChannels.
-	// The committed set is the authority on which channels exist, so this is
-	// where entries for channels that are gone are dropped.
-	p.ChannelAnalysisCache.Prune(state.channelDefinitions)
 	if badChannels, verifyErr := protocol.UnverifiableChannelIDsWithin(p.ReportCodecs, state.channelDefinitions, p.ChannelAnalysisCache, p.setLimits()); len(badChannels) > 0 || verifyErr != nil {
 		p.Logger.Errorw("Committed channel definitions fail baseline verification on this build", "stage", "Observation", "seqNr", seqNr, "channelIDs", sortedChannelIDSet(badChannels), "err", verifyErr)
 	}
@@ -385,6 +382,10 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 	obs.RemoveChannelIDs = map[llotypes.ChannelID]struct{}{}
 
 	expectedChannelDefs := p.canonical.canonicalOpts(state.channelDefinitions, p.ChannelDefinitionCache.Definitions(state.channelDefinitions))
+	// A channel in neither set is gone. One only in the expected set is
+	// pending, and analyzed below every round until it is voted in: dropping
+	// it would redo that work each round, for every pending channel.
+	p.ChannelAnalysisCache.Prune(state.channelDefinitions, expectedChannelDefs)
 
 	// Only tombstoned channels are removal candidates. A live channel missing
 	// from the desired set is not read as "remove": a cache that returns a
@@ -1067,10 +1068,7 @@ func (p *Plugin) ValidateObservation(ctx context.Context, seqNr uint64, _ ocrtyp
 	if err != nil {
 		return fmt.Errorf("failed to load KV state for channel definition validation: %w", err)
 	}
-	key, err := voteVerdictKeyFor(state.channelStateSeqNr, observation.RemoveChannelIDs, observation.UpdateChannelDefinitions)
-	if err != nil {
-		return err
-	}
+	key := voteVerdictKeyFor(state.channelStateSeqNr, observation.RemoveChannelIDs, observation.UpdateChannelDefinitions)
 	verdict, ok := p.voteVerdicts.get(key)
 	if !ok {
 		verdict = p.channelVoteVerdict(state.channelDefinitions, observation.RemoveChannelIDs, observation.UpdateChannelDefinitions)
