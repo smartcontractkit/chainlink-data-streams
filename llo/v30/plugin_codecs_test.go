@@ -68,6 +68,8 @@ func genChannelDefinition() gopter.Gen {
 		"Tombstone":              gen.Bool(),
 		"Source":                 gen.UInt32(),
 		"DisableNilStreamValues": gen.Bool(),
+		// v30's proto has no field for it.
+		"SigningScheme": gen.Const(llotypes.SigningSchemeDefault),
 	})
 }
 
