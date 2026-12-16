@@ -402,7 +402,133 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 		p.Logger.Errorw("ChannelDefinitionCache.Definitions is invalid", "err", err)
 		return
 	}
-	obs.UpdateChannelDefinitions = channelUpdateVotes(state.channelDefinitions, admissible)
+	updates := channelUpdateVotes(state.channelDefinitions, admissible)
+	updates, held := verifiableChannelUpdates(p.ReportCodecs, state.channelDefinitions, obs.RemoveChannelIDs, updates, p.ChannelAnalysisCache)
+	if len(held) > 0 {
+		p.Logger.Debugw("Holding back channel updates that would fail verification without channels outside this vote", "channelIDs", sortedChannelIDSet(held))
+	}
+	obs.UpdateChannelDefinitions = updates
+}
+
+// verifiableChannelUpdates trims updates until checkChannelVote, the check
+// ValidateObservation applies, passes. It returns the trimmed updates and the
+// channels it held back.
+//
+// The desired set passed admission as a whole, but a vote carries only a
+// prefix of its changes, which can fail on its own. For example, a history
+// backfill channel whose target sorts after the vote's last channel points at
+// a channel that is not committed yet. Peers reject such an observation
+// outright, stream values included. Honest oracles all vote the same prefix
+// every round, so without this no observation would reach quorum and the DON
+// would stop reporting until the desired set changed. Holding the dependent
+// channel back lets the rest of the batch through. A later round votes it in
+// together with its target.
+//
+// When the check finds a problem it cannot attribute to one of the updates,
+// such as a committed channel the updates break, every update is held back.
+func verifiableChannelUpdates(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed llotypes.ChannelDefinitions, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache) (llotypes.ChannelDefinitions, map[llotypes.ChannelID]struct{}) {
+	held := map[llotypes.ChannelID]struct{}{}
+	for len(updates) > 0 {
+		failing, err := checkChannelVote(codecs, committed, removals, updates, cache)
+		if err != nil {
+			for id := range updates {
+				held[id] = struct{}{}
+			}
+			return llotypes.ChannelDefinitions{}, held
+		}
+		if len(failing) == 0 {
+			return updates, held
+		}
+		trimmed := make(llotypes.ChannelDefinitions, len(updates))
+		for id, def := range updates {
+			if _, bad := failing[id]; bad {
+				held[id] = struct{}{}
+			} else {
+				trimmed[id] = def
+			}
+		}
+		updates = trimmed
+	}
+	return updates, held
+}
+
+// checkChannelVote verifies the set a vote advocates: the committed set with
+// the updates applied and the removals taken out. Only the findings the vote
+// adds count against it. It returns the updated channels that fail
+// verification in that set. It returns an error for a new finding that
+// implicates no updated channel, such as a committed channel that fails only
+// once the vote applies, or a whole-set finding the committed set does not
+// have.
+//
+// A finding already present in the committed set is not caused by the vote.
+// Rejecting the vote for it would reject every observation that carries
+// updates until the committed set changes, which itself takes votes. A
+// committed set can fail verification when a newer build rejects a channel
+// an older one committed, or when votes from oracles with different desired
+// sets commit a history backfill channel without its target.
+func checkChannelVote(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed llotypes.ChannelDefinitions, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache) (map[llotypes.ChannelID]struct{}, error) {
+	merged := make(llotypes.ChannelDefinitions, len(committed)+len(updates))
+	for id, def := range committed {
+		if _, removed := removals[id]; !removed {
+			merged[id] = def
+		}
+	}
+	for id, def := range updates {
+		merged[id] = def
+	}
+	implicated, setErr := protocol.UnverifiableChannelIDsWithCache(codecs, merged, cache)
+	if setErr == nil && len(implicated) == 0 {
+		return nil, nil
+	}
+	before, beforeSetErr := protocol.UnverifiableChannelIDsWithCache(codecs, committed, cache)
+
+	failing := map[llotypes.ChannelID]struct{}{}
+	var broken []llotypes.ChannelID
+	for id := range implicated {
+		if _, updated := updates[id]; updated {
+			failing[id] = struct{}{}
+		} else if _, already := before[id]; !already {
+			broken = append(broken, id)
+		}
+	}
+	if len(broken) > 0 {
+		sortChannelIDs(broken)
+		return failing, fmt.Errorf("committed channels %v fail verification once the vote applies", broken)
+	}
+	if setErr != nil && beforeSetErr == nil {
+		return failing, setErr
+	}
+	return failing, nil
+}
+
+// channelVoteVerdict returns ValidateObservation's verdict on a vote. It is
+// nil when checkChannelVote passes the vote. Otherwise it is the error
+// checkChannelVote returned or, failing that, the verification errors of the
+// failing updated channels, each verified alone, in channel ID order.
+func (p *Plugin) channelVoteVerdict(committed llotypes.ChannelDefinitions, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions) error {
+	cache := p.ChannelAnalysisCache.ReadOnly()
+	failing, err := checkChannelVote(p.ReportCodecs, committed, removals, updates, cache)
+	if err == nil && len(failing) == 0 {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ids := make([]llotypes.ChannelID, 0, len(failing))
+	for id := range failing {
+		ids = append(ids, id)
+	}
+	sortChannelIDs(ids)
+	var merr error
+	for _, id := range ids {
+		if verr := protocol.VerifyChannelDefinitionsWithCache(p.ReportCodecs, llotypes.ChannelDefinitions{id: updates[id]}, cache); verr != nil {
+			merr = errors.Join(merr, verr)
+		}
+	}
+	if merr == nil {
+		merr = fmt.Errorf("channels %v fail verification once the vote applies", ids)
+	}
+	return merr
 }
 
 // admissibleChannelDefinitions returns expected with every channel that fails
@@ -506,41 +632,32 @@ func (p *Plugin) ValidateObservation(ctx context.Context, seqNr uint64, _ ocrtyp
 	// checks here would add nothing, and would make oracles running different
 	// versions of those checks disagree on whether an observation is valid.
 	// The set verified is the one this observation advocates: committed state
-	// with its updates applied and its removals taken out.
+	// with its updates applied and its removals taken out. Only the findings
+	// the vote adds count against it (see checkChannelVote).
 	//
 	// Whole-set budgets cannot be enforced per observation anyway, votes from
 	// different oracles combine, and what gets committed is decided by the
 	// per-hash threshold, not by any single observation. applyChannelVotes
 	// enforces them on the merged set instead.
-	defsForVerify := observation.UpdateChannelDefinitions
-	if len(observation.UpdateChannelDefinitions) > 0 {
-		state, serr := loadColdKVState(kvReader, p.ChannelCache)
-		if serr != nil {
-			return fmt.Errorf("failed to load KV state for channel definition validation: %w", serr)
-		}
-		merged := make(llotypes.ChannelDefinitions, len(state.channelDefinitions)+len(observation.UpdateChannelDefinitions))
-		for id, def := range state.channelDefinitions {
-			if _, removed := observation.RemoveChannelIDs[id]; removed {
-				continue
-			}
-			merged[id] = def
-		}
-		for id, def := range observation.UpdateChannelDefinitions {
-			merged[id] = def
-		}
-		defsForVerify = merged
-	}
+	//
 	// Unlike the committed-state check in Observation, this one stays fatal:
-	// rejecting a peer observation is not a halt, and these checks are the only
-	// thing standing between a proposer and a malformed committed definition.
-	// Under version skew a stricter build rejects observations that carry
-	// updates from a staler one, which costs update-voting liveness only. An
-	// observation that votes no update has nothing to verify here, so rounds
-	// themselves are unaffected.
-	if err := protocol.VerifyChannelDefinitionsWithCache(p.ReportCodecs, defsForVerify, p.ChannelAnalysisCache.ReadOnly()); err != nil {
+	// these checks are the only thing standing between a proposer and a
+	// malformed committed definition. Rejecting an observation drops its
+	// stream values too, so a check that honest oracles' votes can fail would
+	// stop reporting. voteOnChannels therefore runs the same check on its own
+	// vote first.
+	// Under version skew a stricter build still rejects updates a staler one
+	// accepts. An observation that votes no update has nothing to verify here.
+	if len(observation.UpdateChannelDefinitions) == 0 {
+		return nil
+	}
+	state, err := loadColdKVState(kvReader, p.ChannelCache)
+	if err != nil {
+		return fmt.Errorf("failed to load KV state for channel definition validation: %w", err)
+	}
+	if err := p.channelVoteVerdict(state.channelDefinitions, observation.RemoveChannelIDs, observation.UpdateChannelDefinitions); err != nil {
 		return fmt.Errorf("UpdateChannelDefinitions is invalid: %w", err)
 	}
-
 	return nil
 }
 
