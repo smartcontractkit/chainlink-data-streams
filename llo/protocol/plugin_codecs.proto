@@ -126,6 +126,38 @@ message LLOChannelDefinitionProto {
     // every report on its own. It is omitted from the wire when empty, so the
     // encoding and channel hash of every definition without it are unchanged.
     string signingScheme = 7;
+    // packedOpts replaces opts in definitions v31 stores or votes for, when
+    // they pack (see PackOpts). It holds an LLOEVMABIOptsProto for
+    // ReportFormatEVMABIEncodeUnpacked, the only format that packs. Decoding
+    // unpacks it into opts.
+    bytes packedOpts = 8;
+}
+
+// LLOEVMABIOptsProto holds the opts of ReportFormatEVMABIEncodeUnpacked
+// (reportcodec/evm.ReportFormatEVMABIEncodeOpts) field for field. Each value
+// has one encoding: the one the canonical JSON of the opts marshals to.
+message LLOEVMABIOptsProto {
+    // feedID is 32 bytes.
+    bytes feedID = 1;
+    uint32 expirationWindow = 2;
+    // baseUSDFee is the fee as a decimal string.
+    string baseUSDFee = 3;
+    uint32 timeResolution = 4;
+    // maxReportRangeNanoseconds is at most 2^63-1.
+    uint64 maxReportRangeNanoseconds = 5;
+    repeated LLOEVMABIEntryProto abi = 6;
+}
+
+message LLOEVMABIEntryProto {
+    string type = 1;
+    // The multiplier, when the entry has one: 10^multiplierPow10, which is
+    // what multipliers almost always are, or else its big-endian bytes.
+    oneof multiplier {
+        uint32 multiplierPow10 = 2;
+        bytes multiplierBytes = 3;
+    }
+    string expression = 4;
+    uint32 expressionStreamID = 5;
 }
 
 // LLORetirementReportProto is a retirement report in the form v31 writes,

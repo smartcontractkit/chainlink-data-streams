@@ -196,7 +196,8 @@ func (f *PluginFactory) NewReportingPlugin(ctx context.Context, cfg ocr3types.Re
 	//	                              definition set by channel count
 	//	                              (MaxOutcomeChannelDefinitionsLength), total
 	//	                              stream entries (MaxTotalStreamEntries) and
-	//	                              opts bytes (MaxTotalOptsBytes). Calculated
+	//	                              opts bytes as stored, packed where they
+	//	                              pack (MaxTotalOptsBytes). Calculated
 	//	                              streams are counted separately, by
 	//	                              MaxTotalCalculatedStreams. A stream value's
 	//	                              decimal coefficient is bounded on

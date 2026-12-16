@@ -243,12 +243,12 @@ func TestLimits_ChannelVotesRespectDefinitionSetBudgets(t *testing.T) {
 	for _, id := range []llotypes.ChannelID{1000, 1001} {
 		alone := cloneChannelDefinitions(committed)
 		alone[id] = channel(2)
-		require.NoError(t, protocol.NewChannelDefinitionsBudget(nil, alone, nil).Err())
+		require.NoError(t, protocol.NewChannelDefinitionsBudget(nil, alone, nil, testSetLimits).Err())
 	}
 
 	pending := cloneChannelDefinitions(committed)
-	applyChannelVotes(nil, nil, pending, nil, updates, votes, f)
-	require.NoError(t, protocol.NewChannelDefinitionsBudget(nil, pending, nil).Err())
+	applyChannelVotes(nil, nil, pending, nil, updates, votes, f, testSetLimits)
+	require.NoError(t, protocol.NewChannelDefinitionsBudget(nil, pending, nil, testSetLimits).Err())
 	// Applied in channel ID order, so the lower ID wins on every oracle.
 	require.Contains(t, pending, llotypes.ChannelID(1000))
 	require.NotContains(t, pending, llotypes.ChannelID(1001))
@@ -260,9 +260,9 @@ func TestLimits_ChannelVotesRespectDefinitionSetBudgets(t *testing.T) {
 	tombstone := llotypes.ChannelDefinition{ReportFormat: llotypes.ReportFormatJSON, Tombstone: true}
 	applyChannelVotes(nil, nil, over, nil,
 		map[[32]byte]protocol.ChannelDefinitionWithID{{3}: {ChannelDefinition: tombstone, ChannelID: 1001}},
-		map[[32]byte]int{{3}: f + 1}, f)
+		map[[32]byte]int{{3}: f + 1}, f, testSetLimits)
 	require.True(t, over[1001].Tombstone)
-	require.NoError(t, protocol.NewChannelDefinitionsBudget(nil, over, nil).Err())
+	require.NoError(t, protocol.NewChannelDefinitionsBudget(nil, over, nil, testSetLimits).Err())
 }
 
 // TestLimits_ChannelVotesRespectExpressionBudgets covers the budgets measured
@@ -297,12 +297,12 @@ func TestLimits_ChannelVotesRespectExpressionBudgets(t *testing.T) {
 		for _, u := range updates {
 			alone := cloneChannelDefinitions(committed)
 			alone[u.ChannelID] = u.ChannelDefinition
-			require.NoError(t, protocol.NewChannelDefinitionsBudget(nil, alone, nil).Err())
+			require.NoError(t, protocol.NewChannelDefinitionsBudget(nil, alone, nil, testSetLimits).Err())
 		}
 
 		pending := cloneChannelDefinitions(committed)
-		applyChannelVotes(nil, nil, pending, nil, updates, votes, f)
-		require.NoError(t, protocol.NewChannelDefinitionsBudget(nil, pending, nil).Err())
+		applyChannelVotes(nil, nil, pending, nil, updates, votes, f, testSetLimits)
+		require.NoError(t, protocol.NewChannelDefinitionsBudget(nil, pending, nil, testSetLimits).Err())
 		require.Contains(t, pending, llotypes.ChannelID(1000))
 		require.NotContains(t, pending, llotypes.ChannelID(1001))
 	})
@@ -315,7 +315,7 @@ func TestLimits_ChannelVotesRespectExpressionBudgets(t *testing.T) {
 		}
 
 		pending := cloneChannelDefinitions(committed)
-		applyChannelVotes(nil, nil, pending, nil, updates, votes, f)
+		applyChannelVotes(nil, nil, pending, nil, updates, votes, f, testSetLimits)
 		require.Contains(t, pending, llotypes.ChannelID(1000))
 		require.NotContains(t, pending, llotypes.ChannelID(1001))
 	})
@@ -341,8 +341,8 @@ func TestLimits_ChannelVotesApplyTogetherAtBudget(t *testing.T) {
 			votes[[32]byte{byte(i + 1)}] = f + 1
 		}
 		pending := cloneChannelDefinitions(committed)
-		applyChannelVotes(nil, nil, pending, nil, byHash, votes, f)
-		require.NoError(t, protocol.NewChannelDefinitionsBudget(nil, pending, nil).Err())
+		applyChannelVotes(nil, nil, pending, nil, byHash, votes, f, testSetLimits)
+		require.NoError(t, protocol.NewChannelDefinitionsBudget(nil, pending, nil, testSetLimits).Err())
 		return pending
 	}
 
@@ -700,7 +700,7 @@ func TestLimits_ChannelVotesReachASwapPastTheVoteCap(t *testing.T) {
 
 	codecs := testPlugin(t).ReportCodecs
 	for round := 0; round < 4 && !maps.EqualFunc(committed, desired, llotypes.ChannelDefinition.Equals); round++ {
-		updates, _ := verifiableChannelUpdates(codecs, committed, nil, channelUpdateVotes(committed, desired), nil)
+		updates, _ := verifiableChannelUpdates(codecs, committed, nil, channelUpdateVotes(committed, desired), nil, testSetLimits)
 		require.NotEmpty(t, updates, "round %d", round)
 		byHash := map[[32]byte]protocol.ChannelDefinitionWithID{}
 		votes := map[[32]byte]int{}
@@ -710,7 +710,7 @@ func TestLimits_ChannelVotesReachASwapPastTheVoteCap(t *testing.T) {
 			byHash[h] = protocol.ChannelDefinitionWithID{ChannelID: id, ChannelDefinition: cd}
 			votes[h] = f + 1
 		}
-		applyChannelVotes(codecs, nil, committed, nil, byHash, votes, f)
+		applyChannelVotes(codecs, nil, committed, nil, byHash, votes, f, testSetLimits)
 	}
 	require.True(t, maps.EqualFunc(committed, desired, llotypes.ChannelDefinition.Equals))
 }

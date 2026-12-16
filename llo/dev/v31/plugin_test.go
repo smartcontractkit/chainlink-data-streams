@@ -1740,6 +1740,12 @@ func Test_DecodeObservation_ChannelVoteBounds(t *testing.T) {
 	}{
 		{"RemoveChannelIDs", &protocol.LLOObservationProto{UnixTimestampNanoseconds: 1, RemoveChannelIDs: removals}, "removes too many channels"},
 		{"UpdateChannelDefinitions", &protocol.LLOObservationProto{UnixTimestampNanoseconds: 1, UpdateChannelDefinitions: updates}, "updates too many channels"},
+		{"Opts", &protocol.LLOObservationProto{UnixTimestampNanoseconds: 1, UpdateChannelDefinitions: map[uint32]*protocol.LLOChannelDefinitionProto{
+			1: {Opts: make([]byte, protocol.MaxChannelOptsBytes+1)},
+		}}, "bytes of opts"},
+		{"PackedOpts", &protocol.LLOObservationProto{UnixTimestampNanoseconds: 1, UpdateChannelDefinitions: map[uint32]*protocol.LLOChannelDefinitionProto{
+			1: {ReportFormat: uint32(llotypes.ReportFormatEVMABIEncodeUnpacked), PackedOpts: make([]byte, protocol.MaxChannelOptsBytes+1)},
+		}}, "bytes of opts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := proto.Marshal(tc.main)

@@ -25,6 +25,8 @@ type ChannelDefinitionsBudget struct {
 	optsBytes         int
 	calculatedStreams int
 	twapCalls         int
+	// packedOpts counts opts at their stored size (see SetLimits).
+	packedOpts bool
 	// Channels naming each (stream, aggregator) pair, so that removing one of
 	// them releases the pair only when no other channel still names it.
 	aggregatedPairs map[streamAggregatorPair]int
@@ -39,17 +41,18 @@ type ChannelDefinitionsBudget struct {
 	clashes int
 }
 
-// NewChannelDefinitionsBudget measures defs. The costs derived from opts are
-// read through cache; a nil cache memoizes nothing.
-func NewChannelDefinitionsBudget(codecs map[llotypes.ReportFormat]ReportCodec, defs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache) *ChannelDefinitionsBudget {
+// NewChannelDefinitionsBudget measures defs within limits. The costs derived
+// from opts are read through cache; a nil cache memoizes nothing.
+func NewChannelDefinitionsBudget(codecs map[llotypes.ReportFormat]ReportCodec, defs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache, limits SetLimits) *ChannelDefinitionsBudget {
 	return newChannelDefinitionsBudget(defs, func(channelID llotypes.ChannelID, cd llotypes.ChannelDefinition) channelFacts {
 		return channelFactsFor(cache, codecs, channelID, cd)
-	})
+	}, limits.PackedOpts)
 }
 
-func newChannelDefinitionsBudget(defs llotypes.ChannelDefinitions, factsOf func(llotypes.ChannelID, llotypes.ChannelDefinition) channelFacts) *ChannelDefinitionsBudget {
+func newChannelDefinitionsBudget(defs llotypes.ChannelDefinitions, factsOf func(llotypes.ChannelID, llotypes.ChannelDefinition) channelFacts, packedOpts bool) *ChannelDefinitionsBudget {
 	b := &ChannelDefinitionsBudget{
 		factsOf:         factsOf,
+		packedOpts:      packedOpts,
 		aggregatedPairs: make(map[streamAggregatorPair]int),
 		streamIDs:       make(map[llotypes.StreamID]int),
 		observed:        make(map[llotypes.StreamID]int),
@@ -172,7 +175,11 @@ func (b *ChannelDefinitionsBudget) Err() error {
 // streams or evaluates their opts.
 func (b *ChannelDefinitionsBudget) apply(channelID llotypes.ChannelID, cd llotypes.ChannelDefinition, delta int) {
 	b.streamEntries += delta * len(cd.Streams)
-	b.optsBytes += delta * len(cd.Opts)
+	if b.packedOpts {
+		b.optsBytes += delta * StoredOptsSize(cd.ReportFormat, cd.Opts)
+	} else {
+		b.optsBytes += delta * len(cd.Opts)
+	}
 	for _, pair := range aggregatedPairsOf(cd) {
 		count(b.aggregatedPairs, pair, delta)
 	}

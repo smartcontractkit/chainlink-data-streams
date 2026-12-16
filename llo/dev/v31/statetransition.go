@@ -153,7 +153,7 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 	// only: they take effect next round.
 	if out.LifeCycleStage != protocol.LifeCycleStageRetired && tally.hasChannelVotes() {
 		pending = cloneChannelDefinitions(prev.channelDefinitions)
-		applyChannelVotes(p.ReportCodecs, p.ChannelAnalysisCache.ReadOnly(), pending, tally.removeChannelVotesByID, tally.updateChannelDefinitionsByHash, tally.updateChannelVotesByHash, p.F)
+		applyChannelVotes(p.ReportCodecs, p.ChannelAnalysisCache.ReadOnly(), pending, tally.removeChannelVotesByID, tally.updateChannelDefinitionsByHash, tally.updateChannelVotesByHash, p.F, p.setLimits())
 	}
 
 	// validAfter. Each watermark belongs to the channel as it was defined
@@ -704,7 +704,7 @@ func bundleableFamilies(support map[llotypes.ReportFormat]int, f int) []llotypes
 }
 
 // applyChannelVotes applies remove/add votes with a >F threshold, respecting
-// MaxOutcomeChannelDefinitionsLength and the whole-set budgets of
+// limits.MaxChannels and the whole-set budgets of
 // protocol.ChannelDefinitionsBudget: all updates at once if the result fits,
 // otherwise one at a time in ascending channelID order.
 //
@@ -743,6 +743,7 @@ func applyChannelVotes(
 	updateDefsByHash map[[32]byte]protocol.ChannelDefinitionWithID,
 	updateVotesByHash map[[32]byte]int,
 	f int,
+	limits protocol.SetLimits,
 ) {
 	var removals []llotypes.ChannelID
 	for channelID, voteCount := range removeVotesByID {
@@ -786,7 +787,7 @@ func applyChannelVotes(
 	}
 	committed := maps.Clone(defs)
 	for {
-		applyChannelChanges(codecs, cache, defs, removals, changes)
+		applyChannelChanges(codecs, cache, defs, removals, changes, limits)
 		dropped := splitBackfillChanges(committed, defs)
 		if len(dropped) == 0 {
 			return
@@ -800,7 +801,7 @@ func applyChannelVotes(
 
 // applyChannelChanges applies the removals, then the changes that fit the
 // limits and budgets, to defs.
-func applyChannelChanges(codecs map[llotypes.ReportFormat]protocol.ReportCodec, cache *protocol.ChannelAnalysisCache, defs llotypes.ChannelDefinitions, removals []llotypes.ChannelID, changes []protocol.ChannelChange) {
+func applyChannelChanges(codecs map[llotypes.ReportFormat]protocol.ReportCodec, cache *protocol.ChannelAnalysisCache, defs llotypes.ChannelDefinitions, removals []llotypes.ChannelID, changes []protocol.ChannelChange, limits protocol.SetLimits) {
 	for _, id := range removals {
 		delete(defs, id)
 	}
@@ -816,19 +817,19 @@ func applyChannelChanges(codecs map[llotypes.ReportFormat]protocol.ReportCodec, 
 	if len(changes) == 0 {
 		return
 	}
-	budget := protocol.NewChannelDefinitionsBudget(codecs, defs, cache)
+	budget := protocol.NewChannelDefinitionsBudget(codecs, defs, cache, limits)
 	// Changes that each passed verification as one vote are applied together
 	// when the result fits. One at a time, a swap such as two channels moving
 	// to a new stream at the stream ID limit can't pass in any order, and
 	// the same votes would be skipped every round.
-	if len(defs)+additions <= protocol.MaxOutcomeChannelDefinitionsLength && budget.ReplaceAll(changes) {
+	if len(defs)+additions <= limits.MaxChannels && budget.ReplaceAll(changes) {
 		for _, c := range changes {
 			defs[c.ChannelID] = c.Next
 		}
 		return
 	}
 	for _, c := range changes {
-		if c.Prev == nil && len(defs) >= protocol.MaxOutcomeChannelDefinitionsLength {
+		if c.Prev == nil && len(defs) >= limits.MaxChannels {
 			// Skip additions beyond the cap; a replacement of an existing channel is still fine.
 			continue
 		}

@@ -1199,7 +1199,7 @@ func Test_ApplyChannelVotes_UpdateWinsOverSameRoundRemoval(t *testing.T) {
 	applyChannelVotes(nil, nil, pending,
 		map[llotypes.ChannelID]int{2: f + 1},
 		map[[32]byte]protocol.ChannelDefinitionWithID{h: readdedWithID},
-		map[[32]byte]int{h: f + 1}, f)
+		map[[32]byte]int{h: f + 1}, f, testSetLimits)
 
 	require.Equal(t, llotypes.ChannelDefinitions{1: jsonChannel(), 2: readded}, pending)
 }
@@ -1221,19 +1221,19 @@ func Test_ApplyChannelVotes_ContestedUpdateIsSkipped(t *testing.T) {
 
 	t.Run("both past the threshold leaves the channel unchanged", func(t *testing.T) {
 		pending := llotypes.ChannelDefinitions{1: jsonChannel(), 2: jsonChannel()}
-		applyChannelVotes(nil, nil, pending, nil, updates, map[[32]byte]int{hx: f + 1, hy: f + 1}, f)
+		applyChannelVotes(nil, nil, pending, nil, updates, map[[32]byte]int{hx: f + 1, hy: f + 1}, f, testSetLimits)
 		require.Equal(t, llotypes.ChannelDefinitions{1: jsonChannel(), 2: jsonChannel()}, pending)
 	})
 
 	t.Run("both past the threshold adds nothing", func(t *testing.T) {
 		pending := llotypes.ChannelDefinitions{1: jsonChannel()}
-		applyChannelVotes(nil, nil, pending, nil, updates, map[[32]byte]int{hx: f + 1, hy: f + 1}, f)
+		applyChannelVotes(nil, nil, pending, nil, updates, map[[32]byte]int{hx: f + 1, hy: f + 1}, f, testSetLimits)
 		require.Equal(t, llotypes.ChannelDefinitions{1: jsonChannel()}, pending)
 	})
 
 	t.Run("one past the threshold is applied", func(t *testing.T) {
 		pending := llotypes.ChannelDefinitions{1: jsonChannel(), 2: jsonChannel()}
-		applyChannelVotes(nil, nil, pending, nil, updates, map[[32]byte]int{hx: f, hy: f + 1}, f)
+		applyChannelVotes(nil, nil, pending, nil, updates, map[[32]byte]int{hx: f, hy: f + 1}, f, testSetLimits)
 		require.Equal(t, llotypes.ChannelDefinitions{1: jsonChannel(), 2: y.ChannelDefinition}, pending)
 	})
 
@@ -1243,7 +1243,7 @@ func Test_ApplyChannelVotes_ContestedUpdateIsSkipped(t *testing.T) {
 		pending := llotypes.ChannelDefinitions{1: jsonChannel(), 2: jsonChannel()}
 		applyChannelVotes(nil, nil, pending, nil,
 			map[[32]byte]protocol.ChannelDefinitionWithID{hx: x, hy: y, ho: other},
-			map[[32]byte]int{hx: f + 1, hy: f + 1, ho: f + 1}, f)
+			map[[32]byte]int{hx: f + 1, hy: f + 1, ho: f + 1}, f, testSetLimits)
 		require.Equal(t, llotypes.ChannelDefinitions{1: jsonChannel(), 2: jsonChannel(), 3: x.ChannelDefinition}, pending)
 	})
 
@@ -1251,7 +1251,7 @@ func Test_ApplyChannelVotes_ContestedUpdateIsSkipped(t *testing.T) {
 		tombstoned := jsonChannel()
 		tombstoned.Tombstone = true
 		pending := llotypes.ChannelDefinitions{1: jsonChannel(), 2: tombstoned}
-		applyChannelVotes(nil, nil, pending, map[llotypes.ChannelID]int{2: f + 1}, updates, map[[32]byte]int{hx: f + 1, hy: f + 1}, f)
+		applyChannelVotes(nil, nil, pending, map[llotypes.ChannelID]int{2: f + 1}, updates, map[[32]byte]int{hx: f + 1, hy: f + 1}, f, testSetLimits)
 		require.Equal(t, llotypes.ChannelDefinitions{1: jsonChannel()}, pending)
 	})
 }
@@ -1278,7 +1278,7 @@ func Test_ApplyChannelVotes_KeepsBackfillWithTarget(t *testing.T) {
 		pending := llotypes.ChannelDefinitions{3: handoverChannel(), 4: backfillOf(3)}
 		applyChannelVotes(nil, nil, pending, nil,
 			map[[32]byte]protocol.ChannelDefinitionWithID{hMove: move, hAdd: add, hContested: contestedVote, hOther: otherVote},
-			map[[32]byte]int{hMove: f + 1, hAdd: f + 1, hContested: f + 1, hOther: f + 1}, f)
+			map[[32]byte]int{hMove: f + 1, hAdd: f + 1, hContested: f + 1, hOther: f + 1}, f, testSetLimits)
 		require.Equal(t, llotypes.ChannelDefinitions{3: handoverChannel(), 4: backfillOf(3), 5: other}, pending)
 	})
 
@@ -1286,7 +1286,7 @@ func Test_ApplyChannelVotes_KeepsBackfillWithTarget(t *testing.T) {
 		pending := llotypes.ChannelDefinitions{3: handoverChannel(), 4: backfillOf(3)}
 		applyChannelVotes(nil, nil, pending, nil,
 			map[[32]byte]protocol.ChannelDefinitionWithID{hMove: move, hAdd: add},
-			map[[32]byte]int{hMove: f + 1, hAdd: f + 1}, f)
+			map[[32]byte]int{hMove: f + 1, hAdd: f + 1}, f, testSetLimits)
 		require.Equal(t, llotypes.ChannelDefinitions{2: handoverChannel(), 3: handoverChannel(), 4: backfillOf(2)}, pending)
 	})
 
@@ -1299,7 +1299,7 @@ func Test_ApplyChannelVotes_KeepsBackfillWithTarget(t *testing.T) {
 		pending := llotypes.ChannelDefinitions{2: handoverChannel(), 3: handoverChannel(), 4: backfillOf(3)}
 		applyChannelVotes(nil, nil, pending, nil,
 			map[[32]byte]protocol.ChannelDefinitionWithID{hMove: move, hContested: contestedVote, hOther: otherVote},
-			map[[32]byte]int{hMove: f + 1, hContested: f + 1, hOther: f + 1}, f)
+			map[[32]byte]int{hMove: f + 1, hContested: f + 1, hOther: f + 1}, f, testSetLimits)
 		require.Equal(t, llotypes.ChannelDefinitions{2: contested, 3: handoverChannel(), 4: backfillOf(3), 5: other}, pending)
 	})
 
@@ -1308,7 +1308,7 @@ func Test_ApplyChannelVotes_KeepsBackfillWithTarget(t *testing.T) {
 		pending := llotypes.ChannelDefinitions{2: handoverChannel(), 3: handoverChannel(), 4: backfillOf(3)}
 		applyChannelVotes(nil, nil, pending, nil,
 			map[[32]byte]protocol.ChannelDefinitionWithID{hMove: move, hDemote: demote},
-			map[[32]byte]int{hMove: f + 1, hDemote: f + 1}, f)
+			map[[32]byte]int{hMove: f + 1, hDemote: f + 1}, f, testSetLimits)
 		require.Equal(t, llotypes.ChannelDefinitions{2: backfillOf(3), 3: handoverChannel(), 4: backfillOf(3)}, pending)
 	})
 
@@ -1325,7 +1325,7 @@ func Test_ApplyChannelVotes_KeepsBackfillWithTarget(t *testing.T) {
 		pending := llotypes.ChannelDefinitions{2: handoverChannel(), 4: backfillOf(2)}
 		applyChannelVotes(nil, nil, pending, nil,
 			map[[32]byte]protocol.ChannelDefinitionWithID{hTarget: targetVote, hBackfill: backfillVote},
-			map[[32]byte]int{hTarget: f, hBackfill: f + 1}, f)
+			map[[32]byte]int{hTarget: f, hBackfill: f + 1}, f, testSetLimits)
 		require.Equal(t, llotypes.ChannelDefinitions{2: handoverChannel(), 4: backfillOf(2)}, pending)
 	})
 
@@ -1335,7 +1335,7 @@ func Test_ApplyChannelVotes_KeepsBackfillWithTarget(t *testing.T) {
 		pending := llotypes.ChannelDefinitions{3: tombstoned, 4: backfillOf(3)}
 		applyChannelVotes(nil, nil, pending, map[llotypes.ChannelID]int{3: f + 1},
 			map[[32]byte]protocol.ChannelDefinitionWithID{hOther: otherVote},
-			map[[32]byte]int{hOther: f + 1}, f)
+			map[[32]byte]int{hOther: f + 1}, f, testSetLimits)
 		require.Equal(t, llotypes.ChannelDefinitions{3: tombstoned, 4: backfillOf(3), 5: other}, pending)
 	})
 }
@@ -1461,3 +1461,6 @@ func Test_Onboarding_VotesInBatches(t *testing.T) {
 	require.Equal(t, (channels+maxObservationChannelUpdates-1)/maxObservationChannelUpdates, rounds)
 	require.Equal(t, desired, kvChannelDefs(t, kv))
 }
+
+// testSetLimits are v31's bounds at the channel cap of v30.
+var testSetLimits = protocol.SetLimits{MaxChannels: protocol.MaxOutcomeChannelDefinitionsLength, PackedOpts: true}
