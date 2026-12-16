@@ -116,9 +116,11 @@ func Test_Golden_Precursor(t *testing.T) {
 }
 
 // precursorFrame returns the framed part of an encoded precursor, after its
-// channel state.
+// format and channel state.
 func precursorFrame(t *testing.T, b []byte) []byte {
 	t.Helper()
+	require.EqualValues(t, precursorFormat, b[0])
+	b = b[1:]
 	n, k := binary.Uvarint(b)
 	require.Positive(t, k)
 	return b[k+int(n):] //nolint:gosec // G115 test input

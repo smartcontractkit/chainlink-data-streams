@@ -237,7 +237,7 @@ func Test_encodePrecursor_DeterministicAcrossGoroutines(t *testing.T) {
 func Test_decodePrecursor_Framing(t *testing.T) {
 	channelState, raw, err := marshalPrecursor(goldenPrecursor())
 	require.NoError(t, err)
-	prefix := append(binary.AppendUvarint(nil, uint64(len(channelState))), channelState...)
+	prefix := append(binary.AppendUvarint([]byte{precursorFormat}, uint64(len(channelState))), channelState...)
 
 	t.Run("unframed proto is rejected", func(t *testing.T) {
 		_, err := decodePrecursor(append(slices.Clip(prefix), raw...))
@@ -248,17 +248,28 @@ func Test_decodePrecursor_Framing(t *testing.T) {
 		require.Equal(t, normalizePrecursor(t, goldenPrecursor()), decodeResolvedPrecursor(t, b))
 	})
 	t.Run("channel state past the end is rejected", func(t *testing.T) {
-		_, err := decodePrecursor([]byte{5, 1, 2})
+		_, err := decodePrecursor([]byte{precursorFormat, 5, 1, 2})
 		require.ErrorContains(t, err, "truncated")
 	})
 	t.Run("empty input is rejected", func(t *testing.T) {
 		_, err := decodePrecursor(nil)
+		require.ErrorContains(t, err, "empty precursor")
+		_, err = decodePrecursor([]byte{precursorFormat})
 		require.ErrorContains(t, err, "truncated")
+	})
+	t.Run("another format is rejected", func(t *testing.T) {
+		// The layout before precursorFormat started with its frame's codec.
+		for _, first := range []byte{payloadCodecRaw, payloadCodecZstd, precursorFormat + 1} {
+			b := append([]byte{first}, prefix[1:]...)
+			b = append(append(b, payloadCodecRaw), raw...)
+			_, err := decodePrecursor(b)
+			require.ErrorContains(t, err, "precursor format")
+		}
 	})
 	t.Run("declared size above the bound is rejected", func(t *testing.T) {
 		c, err := getPayloadCompressor()
 		require.NoError(t, err)
-		bomb := c.encoder.EncodeAll(make([]byte, maxDecompressedPrecursorBytes+1), []byte{0, payloadCodecZstd})
+		bomb := c.encoder.EncodeAll(make([]byte, maxDecompressedPrecursorBytes+1), []byte{precursorFormat, 0, payloadCodecZstd})
 		_, err = decodePrecursor(bomb)
 		require.ErrorContains(t, err, "declared decompressed precursor too large")
 	})

@@ -55,12 +55,17 @@ func encodePrecursor(p precursor) (ocr3_1types.ReportsPlusPrecursor, error) {
 	return framePrecursor(channelState, raw)
 }
 
-// framePrecursor writes the length of the c/defs record as a uvarint, the
-// record as the KV store holds it, then the framed rest of the precursor. The
-// record is already compressed, and compressing it again with the rest would
-// cost most of the frame's time and save nothing.
+// precursorFormat leads every precursor, so a decoder refuses another layout's
+// bytes instead of reading its first bytes as this layout's fields. It starts
+// at 2 because the layout before it began with its frame's codec, 0 or 1.
+const precursorFormat = 2
+
+// framePrecursor writes precursorFormat, the length of the c/defs record as a
+// uvarint, the record as the KV store holds it, then the framed rest of the
+// precursor. The record is already compressed, and compressing it again with
+// the rest would cost most of the frame's time and save nothing.
 func framePrecursor(channelState, raw []byte) (ocr3_1types.ReportsPlusPrecursor, error) {
-	prefix := binary.AppendUvarint(nil, uint64(len(channelState)))
+	prefix := binary.AppendUvarint([]byte{precursorFormat}, uint64(len(channelState)))
 	head := len(prefix) + len(channelState)
 	if head >= ocr3_1types.MaxMaxReportsPlusPrecursorBytes {
 		return nil, fmt.Errorf("precursor channel state too large: %d bytes", head)
@@ -146,6 +151,13 @@ func marshalPrecursor(p precursor) (channelState, raw []byte, err error) {
 // to them: they are admission-only, and rejecting a committed definition would
 // fail Reports on every oracle.
 func decodePrecursor(b ocr3_1types.ReportsPlusPrecursor) (precursor, error) {
+	if len(b) == 0 {
+		return precursor{}, errors.New("empty precursor")
+	}
+	if b[0] != precursorFormat {
+		return precursor{}, fmt.Errorf("precursor format %d, want %d", b[0], precursorFormat)
+	}
+	b = b[1:]
 	n, k := binary.Uvarint(b)
 	if k <= 0 || n > uint64(len(b)-k) {
 		return precursor{}, errors.New("precursor channel state: truncated")
