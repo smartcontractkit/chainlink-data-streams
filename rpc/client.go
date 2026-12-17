@@ -85,11 +85,9 @@ func newClient(opts ClientOpts) Client {
 		serverPubKey:    opts.ServerPubKey,
 		serverURL:       opts.ServerURL,
 	}
-	c.Service, c.eng = services.Config{
-		Name:  "GRPCClient",
-		Start: c.start,
-		Close: c.close,
-	}.NewServiceEngine(opts.Logger)
+	c.Service, c.eng = services.NewEngine("GRPCClient", opts.Logger)
+	c.eng.OnStart(c.start)
+	c.eng.OnClose(c.close)
 	return c
 }
 
