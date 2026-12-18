@@ -73,6 +73,7 @@ type analysisEntry struct {
 	refs       []HistoryRef
 	twapCalls  int
 	names      []string
+	stateful   []StatefulRef
 	err        error
 
 	// program is the compiled expression, filled in on first successful
@@ -271,8 +272,8 @@ func (c *analysisCache) entry(expression string) *analysisEntry {
 }
 
 func newAnalysisEntry(expression string) *analysisEntry {
-	refs, twapCalls, names, err := analyzeHistoryExpression(expression)
-	return &analysisEntry{expression: expression, refs: refs, twapCalls: twapCalls, names: names, err: err}
+	a, err := analyzeExpression(expression)
+	return &analysisEntry{expression: expression, refs: a.refs, twapCalls: a.twapCalls, names: a.names, stateful: a.stateful, err: err}
 }
 
 func (c *analysisCache) get(expression string) (*analysisEntry, bool) {

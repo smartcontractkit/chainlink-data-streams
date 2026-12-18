@@ -9,7 +9,8 @@
 //
 // An expression is an expr-lang expression evaluated against an environment of
 // stream values and functions, and must evaluate to a decimal. Builtins are
-// disabled, so only the functions registered in defaultEnv are callable.
+// disabled, so only the functions registered in defaultEnv, and any registered
+// stateful functions (see below), are callable.
 //
 // Streams are named by identifier: s10001 for a scalar stream, and
 // s10001_bid / s10001_benchmark / s10001_ask for a quote stream. A quote has no
@@ -41,6 +42,68 @@
 // History requires replicated state, so it works only on protocol versions that
 // have it. On v30 an expression using History fails closed: no value, and the
 // channel does not report.
+//
+// # Stateful functions
+//
+// A stateful function keeps opaque state between rounds, under a 32-byte key
+// named in the expression:
+//
+//	Name(<stream | nil>..., "0x<64 hex digits>", {<literal configuration>})
+//
+// The engine ships none. Other packages register them from init() with
+// RegisterStatefulFunction (stateful.go), which declares how many stream
+// arguments a function takes and which may be nil, how its configuration is
+// parsed into canonical bytes, and how one round advances its state. The
+// registry is sealed by the first analysis, so whether an expression is valid
+// never depends on when it was analyzed. Every node of a DON must register the
+// same functions with the same behaviour: the state is replicated, and a node
+// that computes it differently diverges.
+//
+// Like History, a call is a compile-time form. Every argument must be literal —
+// bare stream identifiers or nil, a key string, and a map of integer, decimal
+// string, bool and Duration("...") literals — and the call is rewritten into an
+// identifier (__f<N>, reserved in source) that is bound to its value. Its value
+// is a scalar: it may be used anywhere a number may, including Avg, Sum, Min and
+// Max over scalars, but not as a history window. An expression may make at most
+// MaxStatefulCallsPerExpression calls, and may not name the same key twice.
+//
+// Each round, before any expression is evaluated, the plugin's state is advanced
+// once per key, however many call sites name it:
+//
+//  1. The call sites of every live expression channel are collected in
+//     ascending channel ID order.
+//  2. Keys are admitted in order of the lowest channel referencing them, up to
+//     MaxStatefulKeys. Only admitted keys keep their state; calls naming any
+//     other key fail with ErrStatefulKeyDenied.
+//  3. The earliest call naming a key wins it. A later call with a different
+//     configuration, or reading a different stream, field or aggregation, fails
+//     with ErrStatefulConflict.
+//  4. The winner's inputs are read from the round's observed aggregates. If one
+//     has no value, nothing is computed, the state is carried forward and every
+//     call naming the key fails with ErrStatefulNoInput.
+//  5. The function advances the key. On error nothing is written, so the
+//     previous state is carried forward, not reset.
+//
+// A failed call stops its channel's later expressions, exactly as an
+// unsatisfiable History window does, and the channel does not report.
+//
+// Sharing a key is deliberate. The supported way to change a calculated channel
+// is to add a new one and retire the old one, and both are live for a while; if
+// they name the same key with identical arguments they share one state, and the
+// new channel continues where the old one is. To change a live key's
+// configuration, edit the channel that owns it in place: a second channel naming
+// the key with a different configuration loses to the existing one. Conflicts
+// are detected per round, not when a definition is admitted, because static
+// validation sees one channel at a time.
+//
+// A key's state advances whenever its function succeeds, whether or not any
+// channel naming it reports that round. Registered functions must therefore be
+// cadence-invariant: advancing over one long interval and over many short ones
+// covering it must agree, because which rounds report is not something a
+// function can see.
+//
+// Stateful functions require replicated state. ProcessCalculatedStreams and the
+// v30 plugin have none, and an expression calling one fails closed there.
 //
 // # Functions
 //
@@ -122,7 +185,10 @@
 //
 // Channel definitions are not written. Which calculated streams a channel
 // reports is derived from its opts by protocol.EffectiveStreams, so evaluation
-// contributes nothing to replicated state. v3.0 is the exception: it commits
+// writes no channel definitions. The only replicated state it produces is the
+// state of stateful functions, handed back through the plugin-owned
+// FunctionStates (see Stateful functions); persisting it is the plugin's job,
+// as storing history is. v3.0 is the exception: it commits
 // channel definitions in its outcome and so keeps appending to them, via
 // ProcessCalculatedStreamsWithDefinitionAppend.
 //

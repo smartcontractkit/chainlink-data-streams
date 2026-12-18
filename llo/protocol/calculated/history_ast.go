@@ -205,6 +205,21 @@ type historyPatcher struct {
 	// let, so the identifiers the environment must provide can be recovered.
 	names    map[string]bool
 	declared map[string]bool
+
+	// stateful holds the stateful function calls recovered, in source order
+	// (see stateful.go). statefulCalls counts every call to a registered name,
+	// valid or not, which is what bounds them per expression.
+	stateful      []StatefulRef
+	statefulCalls int
+	// statefulNodes holds the identifier nodes stateful calls were rewritten
+	// to, so a window-only function receiving one can be refused.
+	statefulNodes map[ast.Node]bool
+	// statefulIdents and statefulCallees count, per registered name, how often
+	// it appears as an identifier and how often as the callee of a call. A
+	// registered name is never bound in the environment, so any use other than
+	// a direct call is an error, and the name is not a free name.
+	statefulIdents  map[string]int
+	statefulCallees map[string]int
 }
 
 func newHistoryPatcher() *historyPatcher {
@@ -214,6 +229,10 @@ func newHistoryPatcher() *historyPatcher {
 		refByNode: map[ast.Node]HistoryRef{},
 		names:     map[string]bool{},
 		declared:  map[string]bool{},
+
+		statefulNodes:   map[ast.Node]bool{},
+		statefulIdents:  map[string]int{},
+		statefulCallees: map[string]int{},
 	}
 }
 
@@ -231,9 +250,18 @@ func newHistoryPatcher() *historyPatcher {
 func (p *historyPatcher) Visit(node *ast.Node) {
 	switch n := (*node).(type) {
 	case *ast.IdentifierNode:
+		if _, ok := lookupStatefulFunction(n.Value); ok {
+			// Not a free name: a valid call is rewritten away, and anything
+			// else is reported by err().
+			p.statefulIdents[n.Value]++
+			return
+		}
 		p.names[n.Value] = true
 		if reservedHistoryName.MatchString(n.Value) {
 			p.errorf("identifier %q uses the reserved history namespace (__h<N>); use %s(s<streamID>, <N>) instead", n.Value, HistoryFunctionName)
+		}
+		if reservedStatefulName.MatchString(n.Value) {
+			p.errorf("identifier %q uses the reserved stateful function namespace (__f<N>)", n.Value)
 		}
 
 	case *ast.VariableDeclaratorNode:
@@ -257,6 +285,10 @@ func (p *historyPatcher) Visit(node *ast.Node) {
 			p.rewrite(node, n)
 			return
 		}
+		if fn, ok := lookupStatefulFunction(callee.Value); ok {
+			p.rewriteStateful(node, n, fn)
+			return
+		}
 		if callee.Value == roundFunctionName && len(n.Arguments) == 2 {
 			// A computed precision is left to the runtime bound.
 			if precision, ok := integerLiteral(n.Arguments[1]); ok {
@@ -266,9 +298,13 @@ func (p *historyPatcher) Visit(node *ast.Node) {
 			}
 		}
 		if rangeAcceptingFunctions[callee.Value] {
-			for _, arg := range n.Arguments {
+			for i, arg := range n.Arguments {
 				if p.generated[arg] {
 					p.approved[arg] = true
+				}
+				// The window is the first argument; the others are scalars.
+				if i == 0 && p.statefulNodes[arg] && !scalarListFunctions[callee.Value] {
+					p.errorf("%s takes a history window; a stateful function returns a scalar", callee.Value)
 				}
 			}
 			if callee.Value == twapFunctionName {
@@ -521,6 +557,11 @@ func integerLiteral(node ast.Node) (int, bool) {
 // scalar conversion.
 func (p *historyPatcher) err() error {
 	errs := p.errs
+	for name, uses := range p.statefulIdents {
+		if uses > p.statefulCallees[name] {
+			errs = append(errs, fmt.Errorf("%s is a stateful function and can only be called directly", name))
+		}
+	}
 	for node := range p.generated {
 		if p.approved[node] {
 			continue
@@ -596,25 +637,48 @@ func (p *historyPatcher) sortedRefs() []HistoryRef {
 	return refs
 }
 
-// analyzeHistoryExpression parses an expression and recovers its History
-// references, its TWAP call count and the names it reads from its environment
-// without compiling it. It is a pure
-// function of the expression string, which is what lets every node derive the
-// same required depths and TWAP budget from replicated channel definitions.
+// expressionAnalysis is what static analysis recovers from an expression.
+type expressionAnalysis struct {
+	refs      []HistoryRef
+	twapCalls int
+	names     []string
+	stateful  []StatefulRef
+}
+
+// analyzeExpression parses an expression and recovers its History references,
+// its TWAP call count, the names it reads from its environment and its stateful
+// function calls without compiling it. It is a pure function of the expression
+// string, which is what lets every node derive the same required depths, TWAP
+// budget and stateful keys from replicated channel definitions.
 //
-// An expression with no History calls returns no references and no error.
-func analyzeHistoryExpression(expression string) (refs []HistoryRef, twapCalls int, names []string, err error) {
+// An expression with no History or stateful calls returns no references and no
+// error.
+func analyzeExpression(expression string) (expressionAnalysis, error) {
 	tree, err := parseExpression(expression)
 	if err != nil {
-		return nil, 0, nil, fmt.Errorf("%w: failed to parse expression: %s", ErrHistoryExpression, err)
+		return expressionAnalysis{}, fmt.Errorf("%w: failed to parse expression: %s", ErrHistoryExpression, err)
 	}
 
 	p := newHistoryPatcher()
 	ast.Walk(&tree.Node, p)
 	if err := p.err(); err != nil {
+		return expressionAnalysis{}, err
+	}
+	return expressionAnalysis{
+		refs:      p.sortedRefs(),
+		twapCalls: p.twapCalls,
+		names:     p.freeNames(),
+		stateful:  p.stateful,
+	}, nil
+}
+
+// analyzeHistoryExpression is analyzeExpression without the stateful calls.
+func analyzeHistoryExpression(expression string) (refs []HistoryRef, twapCalls int, names []string, err error) {
+	a, err := analyzeExpression(expression)
+	if err != nil {
 		return nil, 0, nil, err
 	}
-	return p.sortedRefs(), p.twapCalls, p.freeNames(), nil
+	return a.refs, a.twapCalls, a.names, nil
 }
 
 func describeNode(node ast.Node) string {
