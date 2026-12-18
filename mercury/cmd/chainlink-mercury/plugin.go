@@ -36,7 +36,7 @@ func (p *Plugin) NewMercuryV1Factory(ctx context.Context, provider types.Mercury
 
 	factory := ds_v1.NewFactory(dataSource, lggr, provider.OnchainConfigCodec(), provider.ReportCodecV1())
 
-	s := &mercuryPluginFactoryService{lggr: logger.Named(lggr, "MercuryV1PluginFactory"), MercuryPluginFactory: factory}
+	s := &mercuryPluginFactoryService{Service: services.New("MercuryV1PluginFactory", lggr), lggr: logger.Named(lggr, "MercuryV1PluginFactory"), MercuryPluginFactory: factory}
 
 	p.SubService(s)
 
@@ -50,7 +50,7 @@ func (p *Plugin) NewMercuryV2Factory(ctx context.Context, provider types.Mercury
 
 	factory := ds_v2.NewFactory(dataSource, lggr, provider.OnchainConfigCodec(), provider.ReportCodecV2())
 
-	s := &mercuryPluginFactoryService{lggr: logger.Named(lggr, "MercuryV2PluginFactory"), MercuryPluginFactory: factory}
+	s := &mercuryPluginFactoryService{Service: services.New("MercuryV2PluginFactory", lggr), lggr: logger.Named(lggr, "MercuryV2PluginFactory"), MercuryPluginFactory: factory}
 
 	p.SubService(s)
 
@@ -64,7 +64,7 @@ func (p *Plugin) NewMercuryV3Factory(ctx context.Context, provider types.Mercury
 
 	factory := ds_v3.NewFactory(dataSource, lggr, provider.OnchainConfigCodec(), provider.ReportCodecV3())
 
-	s := &mercuryPluginFactoryService{lggr: logger.Named(lggr, "MercuryV3PluginFactory"), MercuryPluginFactory: factory}
+	s := &mercuryPluginFactoryService{Service: services.New("MercuryV3PluginFactory", lggr), lggr: logger.Named(lggr, "MercuryV3PluginFactory"), MercuryPluginFactory: factory}
 
 	p.SubService(s)
 
@@ -78,7 +78,7 @@ func (p *Plugin) NewMercuryV4Factory(ctx context.Context, provider types.Mercury
 
 	factory := ds_v4.NewFactory(dataSource, lggr, provider.OnchainConfigCodec(), provider.ReportCodecV4())
 
-	s := &mercuryPluginFactoryService{lggr: logger.Named(lggr, "MercuryV4PluginFactory"), MercuryPluginFactory: factory}
+	s := &mercuryPluginFactoryService{Service: services.New("MercuryV4PluginFactory", lggr), lggr: logger.Named(lggr, "MercuryV4PluginFactory"), MercuryPluginFactory: factory}
 
 	p.SubService(s)
 
@@ -86,21 +86,7 @@ func (p *Plugin) NewMercuryV4Factory(ctx context.Context, provider types.Mercury
 }
 
 type mercuryPluginFactoryService struct {
-	services.StateMachine
+	services.Service
 	lggr logger.Logger
 	ocr3types.MercuryPluginFactory
-}
-
-func (r *mercuryPluginFactoryService) Name() string { return r.lggr.Name() }
-
-func (r *mercuryPluginFactoryService) Start(ctx context.Context) error {
-	return r.StartOnce("ReportingPluginFactory", func() error { return nil })
-}
-
-func (r *mercuryPluginFactoryService) Close() error {
-	return r.StopOnce("ReportingPluginFactory", func() error { return nil })
-}
-
-func (r *mercuryPluginFactoryService) HealthReport() map[string]error {
-	return map[string]error{r.Name(): r.Healthy()}
 }
