@@ -1,6 +1,7 @@
 package calculated
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -662,7 +663,9 @@ const minParallelEvaluationWeight = 256
 // channelDefinitions is read-only. The calculated streams a channel reports are
 // derived from its opts by protocol.EffectiveStreams, not stored on the
 // definition, so a definition is exactly what was voted on and evaluation
-// contributes nothing to replicated state.
+// writes no channel definitions. Stateful function state is the only
+// replicated state evaluation produces; it is returned through
+// ProcessCalculatedStreamsWithState's FunctionStates, never written here.
 //
 // Processing runs in three phases — prepare, evaluate, apply — so that only the
 // pure part is parallelized:
@@ -677,8 +680,22 @@ const minParallelEvaluationWeight = 256
 //   - apply is sequential and walks channels in ascending channel ID order, so
 //     the aggregates written and the errors logged do not depend on how the
 //     work was scheduled.
+//
+// Stateful functions are unavailable: an expression calling one fails closed.
+// See ProcessCalculatedStreamsWithState.
 func ProcessCalculatedStreams(lggr logger.Logger, channelDefinitions llotypes.ChannelDefinitions, streamAggregates protocol.StreamAggregates, observationTimestampNanoseconds uint64, optsCache *protocol.OptsCache, history HistoryReader) {
-	process(lggr, channelDefinitions, streamAggregates, observationTimestampNanoseconds, optsCache, history, false)
+	process(lggr, channelDefinitions, streamAggregates, observationTimestampNanoseconds, optsCache, history, nil, false)
+}
+
+// ProcessCalculatedStreamsWithState behaves as ProcessCalculatedStreams, and
+// also advances the state of every stateful function key the live channels
+// reference, once, before any expression is evaluated (see stateful.go).
+//
+// states is the plugin's replicated state for the round. Keep is called on it
+// every round, including rounds in which nothing calls a stateful function. A
+// nil states behaves as ProcessCalculatedStreams.
+func ProcessCalculatedStreamsWithState(lggr logger.Logger, channelDefinitions llotypes.ChannelDefinitions, streamAggregates protocol.StreamAggregates, observationTimestampNanoseconds uint64, optsCache *protocol.OptsCache, history HistoryReader, states FunctionStates) {
+	process(lggr, channelDefinitions, streamAggregates, observationTimestampNanoseconds, optsCache, history, states, false)
 }
 
 // ProcessCalculatedStreamsWithDefinitionAppend behaves as
@@ -688,11 +705,14 @@ func ProcessCalculatedStreams(lggr logger.Logger, channelDefinitions llotypes.Ch
 // Deprecated: for v3.0 only.
 // v3.0 commits channelDefinitions as part of its outcome.
 func ProcessCalculatedStreamsWithDefinitionAppend(lggr logger.Logger, channelDefinitions llotypes.ChannelDefinitions, streamAggregates protocol.StreamAggregates, observationTimestampNanoseconds uint64, optsCache *protocol.OptsCache, history HistoryReader) {
-	process(lggr, channelDefinitions, streamAggregates, observationTimestampNanoseconds, optsCache, history, true)
+	process(lggr, channelDefinitions, streamAggregates, observationTimestampNanoseconds, optsCache, history, nil, true)
 }
 
-func process(lggr logger.Logger, channelDefinitions llotypes.ChannelDefinitions, streamAggregates protocol.StreamAggregates, observationTimestampNanoseconds uint64, optsCache *protocol.OptsCache, history HistoryReader, appendToDefinitions bool) {
-	works := prepareCalculatedStreams(lggr, channelDefinitions, streamAggregates, observationTimestampNanoseconds, optsCache, history)
+func process(lggr logger.Logger, channelDefinitions llotypes.ChannelDefinitions, streamAggregates protocol.StreamAggregates, observationTimestampNanoseconds uint64, optsCache *protocol.OptsCache, history HistoryReader, states FunctionStates, appendToDefinitions bool) {
+	// Stateful functions advance first, and every round: their inputs are
+	// observed aggregates only, so nothing evaluated below can affect them.
+	stateful := runStatefulFunctions(lggr, channelDefinitions, streamAggregates, observationTimestampNanoseconds, optsCache, states)
+	works := prepareCalculatedStreams(lggr, channelDefinitions, streamAggregates, observationTimestampNanoseconds, optsCache, history, stateful)
 	if len(works) == 0 {
 		return
 	}
@@ -714,6 +734,9 @@ type channelWork struct {
 	// binding failed, in which case err says why and expressions from
 	// len(windows) on are not evaluated.
 	windows [][]boundSeries
+	// scalars holds the stateful function values bound for the same
+	// expressions as windows. It is either empty or as long as windows.
+	scalars [][]boundScalar
 	err     error
 }
 
@@ -733,7 +756,7 @@ type channelResult struct {
 // the stream aggregates and the HistoryReader, and the reader's contract is one
 // underlying state read per (streamID, aggregator) pair per round, which a
 // memoizing implementation cannot honour from several goroutines at once.
-func prepareCalculatedStreams(lggr logger.Logger, channelDefinitions llotypes.ChannelDefinitions, streamAggregates protocol.StreamAggregates, observationTimestampNanoseconds uint64, optsCache *protocol.OptsCache, history HistoryReader) []channelWork {
+func prepareCalculatedStreams(lggr logger.Logger, channelDefinitions llotypes.ChannelDefinitions, streamAggregates protocol.StreamAggregates, observationTimestampNanoseconds uint64, optsCache *protocol.OptsCache, history HistoryReader, stateful *statefulRound) []channelWork {
 	cids := make([]llotypes.ChannelID, 0, len(channelDefinitions))
 	for cid, cd := range channelDefinitions {
 		if cd.Tombstone || cd.ReportFormat != llotypes.ReportFormatEVMABIEncodeUnpackedExpr {
@@ -794,7 +817,7 @@ func prepareCalculatedStreams(lggr logger.Logger, channelDefinitions llotypes.Ch
 		}
 
 		work := channelWork{cid: cid, cd: cd, opts: copt, env: env}
-		work.windows, work.err = bindChannelHistory(&copt, cid, history, aggByStream)
+		work.windows, work.scalars, work.err = bindChannelHistory(&copt, cid, history, aggByStream, stateful)
 		works = append(works, work)
 	}
 	return works
@@ -934,6 +957,11 @@ func applyCalculatedStreams(lggr logger.Logger, channelDefinitions llotypes.Chan
 				// after corrupt state was discarded. No aggregate is written,
 				// so the channel is not reportable this round.
 				lggr.Infow("insufficient stream history; channel not reportable this round", "channelID", work.cid, "error", err)
+			} else if errors.Is(err, ErrStatefulNoInput) {
+				// A stateful function's input has no value this round. Its
+				// state is carried forward and the channel resumes with the
+				// input.
+				lggr.Infow("stateful function input unavailable; channel not reportable this round", "channelID", work.cid, "error", err)
 			} else {
 				lggr.Errorw("failed to process expression", "channelID", work.cid, "error", err)
 			}
@@ -986,7 +1014,8 @@ func AggregatorByStream(cd llotypes.ChannelDefinition) (map[llotypes.StreamID]ll
 }
 
 // bindChannelHistory loads every window each of a channel's expressions
-// declares, keyed by the identifier the compile-time rewrite will use.
+// declares, keyed by the identifier the compile-time rewrite will use, and binds
+// the value of each stateful function call from the round's stateful step.
 //
 // It runs in the sequential prepare phase because it is the only part of
 // evaluation that reads persisted state. Binding stops at the first expression
@@ -998,29 +1027,44 @@ func AggregatorByStream(cd llotypes.ChannelDefinition) (map[llotypes.StreamID]ll
 // the operational sense — it is the warmup gate — but the expression must not be
 // evaluated, because a short window would silently change the meaning of the
 // result.
-func bindChannelHistory(o *calculatedStreamOpts, cid llotypes.ChannelID, history HistoryReader, aggByStream map[llotypes.StreamID]llotypes.Aggregator) ([][]boundSeries, error) {
+//
+// A failed stateful call stops binding the same way: the key was denied, its
+// call conflicts with an earlier one, its input has no value, or the function
+// failed. The returned slices are always the same length.
+func bindChannelHistory(o *calculatedStreamOpts, cid llotypes.ChannelID, history HistoryReader, aggByStream map[llotypes.StreamID]llotypes.Aggregator, stateful *statefulRound) ([][]boundSeries, [][]boundScalar, error) {
 	windows := make([][]boundSeries, 0, len(o.ABI))
-	for _, abi := range o.ABI {
+	scalars := make([][]boundScalar, 0, len(o.ABI))
+	for i, abi := range o.ABI {
 		if abi.ExpressionStreamID == 0 {
-			return windows, fmt.Errorf("expression stream ID is 0, channelID: %d, expression: %s",
+			return windows, scalars, fmt.Errorf("expression stream ID is 0, channelID: %d, expression: %s",
 				cid, abi.Expression)
 		}
 
 		if abi.Expression == "" {
-			return windows, fmt.Errorf(
+			return windows, scalars, fmt.Errorf(
 				"expression is empty, channelID: %d, expressionStreamID: %d",
 				cid, abi.ExpressionStreamID)
 		}
 
 		window, err := resolveHistory(abi.Expression, history, aggByStream)
 		if err != nil {
-			return windows, fmt.Errorf(
+			return windows, scalars, fmt.Errorf(
 				"failed to bind stream history, channelID: %d, expression: %s, error: %w",
 				cid, abi.Expression, err)
 		}
+
+		// resolveHistory succeeded, so the expression analyzed cleanly.
+		refs, _ := AnalyzeExpressionStateful(abi.Expression)
+		scalar, err := bindStateful(stateful, cid, i, refs)
+		if err != nil {
+			return windows, scalars, fmt.Errorf(
+				"failed to bind stateful function, channelID: %d, expression: %s, error: %w",
+				cid, abi.Expression, err)
+		}
 		windows = append(windows, window)
+		scalars = append(scalars, scalar)
 	}
-	return windows, nil
+	return windows, scalars, nil
 }
 
 // boundSeries is a window and the environment identifier the compile-time
@@ -1084,6 +1128,13 @@ func evalChannel(work *channelWork) channelResult {
 	for i, window := range work.windows {
 		for _, bound := range window {
 			work.env[bound.name] = bound.series
+		}
+		if i < len(work.scalars) {
+			// Stateful identifiers are positional per expression, so each
+			// expression rebinds its own.
+			for _, bound := range work.scalars[i] {
+				work.env[bound.name] = bound.value
+			}
 		}
 
 		value, err := evalDecimal(work.opts.ABI[i].Expression, work.env)
@@ -1201,11 +1252,17 @@ func ProcessCalculatedStreamsDryRun(expression string) error {
 		})
 	}
 
+	// The expression is JSON-quoted: the stateful step decodes these opts, and
+	// an expression may contain quotes.
+	quoted, err := json.Marshal(expression)
+	if err != nil {
+		return fmt.Errorf("failed to quote expression: %w", err)
+	}
 	cd := llotypes.ChannelDefinitions{
 		1: {
 			ReportFormat: llotypes.ReportFormatEVMABIEncodeUnpackedExpr,
 			Streams:      streams,
-			Opts:         []byte(fmt.Sprintf(`{"abi":[{"type":"int256","expression":"%s","expressionStreamID":999}]}`, expression)),
+			Opts:         fmt.Appendf(nil, `{"abi":[{"type":"int256","expression":%s,"expressionStreamID":999}]}`, quoted),
 		},
 	}
 
@@ -1244,8 +1301,12 @@ func ProcessCalculatedStreamsDryRun(expression string) error {
 		intervalNanoseconds: uint64(time.Second),
 	}
 
+	// Stateful functions start from empty state, as they would on a fresh
+	// key: what is validated is that the expression evaluates, not a value.
+	stateful := runStatefulFunctions(logger.Nop(), cd, aggr, dryRunObservationTimestampNanoseconds, nil, newMemFunctionStates())
+
 	work := channelWork{cid: 1, cd: cd[1], opts: *o, env: env}
-	work.windows, work.err = bindChannelHistory(o, 1, dryRunHistory, aggByStream)
+	work.windows, work.scalars, work.err = bindChannelHistory(o, 1, dryRunHistory, aggByStream, stateful)
 	result := evalChannel(&work)
 	if result.err != nil {
 		return fmt.Errorf("failed to process expression: %w", result.err)

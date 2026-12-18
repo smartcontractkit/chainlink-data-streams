@@ -334,4 +334,38 @@ const (
 	// MaxHistoryBackfillObservations bounds the maximum number of
 	// observations to backfill per definition.
 	MaxHistoryBackfillObservations = 64
+
+	// Stateful function limits.
+	//
+	// A stateful function (see llo/protocol/calculated) keeps opaque state
+	// between rounds under a (function name, 32-byte key) pair named in the
+	// expression. Every key's state lives in one replicated record that is
+	// rewritten whenever any state changes, so these bound both what the record
+	// can hold and what a round can cost.
+
+	// MaxStatefulStateBytes bounds the state one key may hold. A function
+	// returning more fails that round, and its previous state is kept. 256 B
+	// leaves room for a handful of full-precision decimals and timestamps,
+	// which is what a function advancing a value over time needs.
+	MaxStatefulStateBytes = 256
+	// MaxStatefulKeys bounds how many keys may hold state at once. Keys are
+	// admitted in order of the lowest channel ID referencing them, then by
+	// (name, key); keys past the cap are denied and the channels reading them
+	// do not report, rather than one of them silently losing its state.
+	MaxStatefulKeys = 128
+	// MaxStatefulStateTotalBytes bounds the state of every key together, which
+	// is what the record costs the per-round key-value budget when it is
+	// rewritten. It is the product of the two limits above, so it holds by
+	// construction and is enforced only as an internal consistency check.
+	MaxStatefulStateTotalBytes = MaxStatefulKeys * MaxStatefulStateBytes
+	// MaxStatefulCallsPerExpression bounds how many stateful function calls a
+	// single expression may make. Each is a state read, an evaluation and
+	// possibly a state write every round, so the count is capped syntactically,
+	// as TWAP calls are. Two allows a value and its reference to be advanced
+	// side by side.
+	MaxStatefulCallsPerExpression = 2
+	// MaxStatefulFunctionNameBytes bounds the name a stateful function is
+	// registered under. Every key's entry in the replicated record carries it,
+	// so it is part of what bounds the record's size.
+	MaxStatefulFunctionNameBytes = 64
 )

@@ -78,6 +78,9 @@ func FuzzProcessCalculatedStreams(f *testing.F) {
 		"Avg(History(s1, 64))",
 		// Two windows in one expression, so binding order is exercised.
 		"Add(Avg(History(s1, 2)), Avg(History(s2, 2)))",
+		// A stateful function: without replicated state it must fail closed.
+		// FuzzProcessCalculatedStreamsWithState covers it with state.
+		`TestAccumulate(s1, nil, "0x0101010101010101010101010101010101010101010101010101010101010101", {step: 1})`,
 		"",
 		"((((",
 	} {
