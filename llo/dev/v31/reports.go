@@ -357,9 +357,6 @@ func (o precursor) isReportable(channelID llotypes.ChannelID, minReportInterval 
 	if !ok {
 		return false
 	}
-	if o.ObservationTimestampNanoseconds < protocol.SaturatingAdd(validAfter, minReportInterval) || o.ObservationTimestampNanoseconds <= validAfter {
-		return false
-	}
 	// The codec reads the same opts, so a channel whose opts do not decode
 	// cannot be encoded. A format without a resolution mapping is refused the
 	// same way rather than guessed. Treat both as unreportable so validAfter
@@ -369,10 +366,10 @@ func (o precursor) isReportable(channelID llotypes.ChannelID, minReportInterval 
 		tally.note("time_resolution_unavailable", "channel time resolution unavailable", channelID, "err", err)
 		return false
 	}
-	// Require validAfter and the observation timestamp to fall in distinct ticks
-	// of the report format resolution, so the encoded validity window is not
-	// inverted.
-	if tickOverlap(validAfter, o.ObservationTimestampNanoseconds, res) {
+	// Count the minimum report interval in whole ticks of the report format
+	// resolution. This also keeps validAfter and the observation timestamp in
+	// distinct ticks, so the encoded validity window is not inverted.
+	if !intervalElapsed(validAfter, o.ObservationTimestampNanoseconds, minReportInterval, res) {
 		return false
 	}
 	if !formatIsEncodable(support, cd.ReportFormat, f, channelID, tally) {
