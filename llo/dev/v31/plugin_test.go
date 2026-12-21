@@ -1756,6 +1756,36 @@ func Test_DecodeObservation_ChannelVoteBounds(t *testing.T) {
 	}
 }
 
+// Test_DecodeObservation_VoteOptsBound checks that votes whose opts read back
+// longer in total than maxObservationVoteOptsBytes are refused. Packed ABI
+// entries with no type read back as some 15 times their size.
+func Test_DecodeObservation_VoteOptsBound(t *testing.T) {
+	ctx := tests.Context(t)
+	opts := `{"baseUSDFee":"0","expirationWindow":0,"feedID":"0x0000000000000000000000000000000000000000000000000000000000000001","abi":[` +
+		strings.Repeat(`{"type":""},`, 499) + `{"type":""}]}`
+	packed, ok := protocol.PackOpts(llotypes.ReportFormatEVMABIEncodeUnpacked, []byte(opts))
+	require.True(t, ok)
+	canonical := protocol.CanonicalOpts(llotypes.ReportFormatEVMABIEncodeUnpacked, []byte(opts))
+
+	decode := func(votes int) error {
+		updates := make(map[uint32]*protocol.LLOChannelDefinitionProto, votes)
+		for i := range votes {
+			updates[uint32(i)] = &protocol.LLOChannelDefinitionProto{
+				ReportFormat: uint32(llotypes.ReportFormatEVMABIEncodeUnpacked),
+				Tombstone:    true,
+				PackedOpts:   packed,
+			}
+		}
+		raw, err := proto.Marshal(&protocol.LLOObservationProto{UnixTimestampNanoseconds: 1, UpdateChannelDefinitions: updates})
+		require.NoError(t, err)
+		_, err = fetchBlobsAndDecodeObservation(ctx, frameObservation(nil, raw), nil, nil)
+		return err
+	}
+	fit := maxObservationVoteOptsBytes / len(canonical)
+	require.NoError(t, decode(fit))
+	require.ErrorContains(t, decode(fit+1), "bytes of opts")
+}
+
 func Test_DecodeObservation_AttestedPredecessorRetirementBound(t *testing.T) {
 	ctx := tests.Context(t)
 

@@ -48,7 +48,7 @@ import (
 
 var lifecycleLimits = pluginLimits{
 	set:   protocol.SetLimits{MaxChannels: 8, PackedOpts: true, MaxStreamIDs: 5},
-	votes: voteCaps{updates: 3, bytes: 1 << 10},
+	votes: voteCaps{updates: 3, bytes: 1 << 10, opts: maxObservationVoteOptsBytes},
 }
 
 const (

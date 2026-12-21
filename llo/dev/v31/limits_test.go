@@ -612,6 +612,15 @@ func testObservationWorstCaseFits(t *testing.T, defs llotypes.ChannelDefinitions
 		len(encoded), ocr3_1types.MaxMaxObservationBytes, len(updates), channels, votes)
 }
 
+// TestLimits_ChannelVotesRespectOptsCap checks that an oracle votes no more
+// opts than its peers decode.
+func TestLimits_ChannelVotesRespectOptsCap(t *testing.T) {
+	defs := worstCaseDefinitions(5, 1, 1000)
+	caps := defaultVoteCaps
+	caps.opts = 2500
+	require.Len(t, channelUpdateVotes(nil, defs, caps), 2)
+}
+
 // TestLimits_PrecursorWorstCaseFitsDeclared builds the largest precursor the
 // admission budgets and the aggregate caps permit and measures it against the
 // declared libocr limit.
@@ -747,7 +756,7 @@ func TestLimits_ChannelLeavingItsGroupFitsAlone(t *testing.T) {
 // blocked targets than vote attempts, the independent addition must fit.
 func TestLimits_HeldVoteDoesNotStarveLaterChanges(t *testing.T) {
 	p := testPlugin(t)
-	p.limits = &pluginLimits{set: p.setLimits(), votes: voteCaps{updates: 1, bytes: 1 << 10}}
+	p.limits = &pluginLimits{set: p.setLimits(), votes: voteCaps{updates: 1, bytes: 1 << 10, opts: maxObservationVoteOptsBytes}}
 	committed, desired := llotypes.ChannelDefinitions{}, llotypes.ChannelDefinitions{}
 	for id := llotypes.ChannelID(1); id <= maxHeldRevotes; id++ {
 		committed[id] = lcLive(1)

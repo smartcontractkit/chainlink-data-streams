@@ -80,6 +80,14 @@ const maxObservationBlobHandles = 4
 // TestLimits_ObservationWorstCaseFitsDeclared checks the combined size.
 const maxObservationUpdateChannelDefinitionsBytes = 320 << 10
 
+// maxObservationVoteOptsBytes bounds the opts an observation's votes carry, as
+// they read back. Decoding, keying and verifying a vote cost by the byte of
+// those opts, and packed opts can read back as 15 times their size, so the
+// packed byte budget alone would let a vote cost several times what one of
+// wide definitions does. Honest votes rarely come near it: opts that pass
+// admission read back as at most about 5 times their packed size.
+const maxObservationVoteOptsBytes = 2 << 20
+
 // The byte limit alone allows thousands of small votes, which cost more to
 // check per byte than large ones. At 1,024 the costliest observation of small
 // or invalid votes takes about a third of the instructions of one the byte
@@ -536,6 +544,7 @@ func observationFromProto(main *protocol.LLOObservationProto) (Observation, erro
 	}
 	if len(main.UpdateChannelDefinitions) > 0 {
 		obs.UpdateChannelDefinitions = make(llotypes.ChannelDefinitions, len(main.UpdateChannelDefinitions))
+		optsBytes := 0
 		for id, pb := range main.UpdateChannelDefinitions {
 			if pb == nil {
 				return Observation{}, fmt.Errorf("nil channel definition for channel %d", id)
@@ -551,6 +560,9 @@ func observationFromProto(main *protocol.LLOObservationProto) (Observation, erro
 			cd, err := protocol.ChannelDefinitionFromPackedProto(pb)
 			if err != nil {
 				return Observation{}, fmt.Errorf("channel definition for channel %d: %w", id, err)
+			}
+			if optsBytes += len(cd.Opts); optsBytes > maxObservationVoteOptsBytes {
+				return Observation{}, fmt.Errorf("observation votes more than %d bytes of opts", maxObservationVoteOptsBytes)
 			}
 			obs.UpdateChannelDefinitions[id] = cd
 		}

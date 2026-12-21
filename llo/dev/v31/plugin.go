@@ -873,8 +873,8 @@ func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.Repo
 }
 
 // channelUpdateVotes returns the channels in expected that are new or changed
-// against committed, up to caps.updates channels and caps.bytes encoded bytes.
-// The rest are voted on in later rounds.
+// against committed, up to caps.updates channels, caps.bytes encoded bytes and
+// caps.opts bytes of opts. The rest are voted on in later rounds.
 //
 // The only check between channels is a history backfill's against its
 // target, so a change can need another one in the same vote in two ways. A
@@ -943,7 +943,7 @@ func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions, caps vo
 	}
 
 	updates := make(llotypes.ChannelDefinitions)
-	size := 0
+	size, optsSize := 0, 0
 	sizes := make(map[llotypes.ChannelID]int)
 	sizeOf := func(channelID llotypes.ChannelID) int {
 		n, ok := sizes[channelID]
@@ -967,10 +967,11 @@ func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions, caps vo
 		pass++
 		group := []llotypes.ChannelID{channelID}
 		seen[channelID] = pass
-		groupSize := sizeOf(channelID)
+		groupSize, groupOpts := sizeOf(channelID), len(expected[channelID].Opts)
 		fits := func() bool {
 			return len(updates)+len(group) <= caps.updates &&
-				size+groupSize <= caps.bytes
+				size+groupSize <= caps.bytes &&
+				optsSize+groupOpts <= caps.opts
 		}
 		for i := 0; i < len(group) && fits(); i++ {
 			for _, needed := range needs[group[i]] {
@@ -984,6 +985,7 @@ func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions, caps vo
 				seen[needed] = pass
 				group = append(group, needed)
 				groupSize += sizeOf(needed)
+				groupOpts += len(expected[needed].Opts)
 			}
 		}
 		if !fits() {
@@ -994,6 +996,7 @@ func channelUpdateVotes(committed, expected llotypes.ChannelDefinitions, caps vo
 			updates[id] = expected[id]
 		}
 		size += groupSize
+		optsSize += groupOpts
 	}
 	for _, backfills := range []bool{false, true} {
 		for _, channelID := range expectedChannelIDs {
@@ -1145,9 +1148,9 @@ func (p *Plugin) setLimits() protocol.SetLimits {
 }
 
 // voteCaps bound what one observation votes for.
-type voteCaps struct{ updates, bytes int }
+type voteCaps struct{ updates, bytes, opts int }
 
-var defaultVoteCaps = voteCaps{updates: maxObservationChannelUpdates, bytes: maxObservationUpdateChannelDefinitionsBytes}
+var defaultVoteCaps = voteCaps{updates: maxObservationChannelUpdates, bytes: maxObservationUpdateChannelDefinitionsBytes, opts: maxObservationVoteOptsBytes}
 
 func (p *Plugin) voteCaps() voteCaps {
 	if p.limits != nil {
