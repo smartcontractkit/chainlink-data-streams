@@ -394,6 +394,30 @@ func Test_CheckChannelVote(t *testing.T) {
 	})
 }
 
+// A set committed under a higher channel cap stays over a lowered one. A vote
+// that changes one of its channels is still checked channel by channel.
+func Test_CheckChannelVote_OverChannelCap(t *testing.T) {
+	ctx := tests.Context(t)
+	kv := newMemKV()
+	older := testPlugin(t)
+	_, err := older.StateTransition(ctx, 1, ocrtypes.AttributedQuery{}, emptyRound(), kv, testBlobs)
+	require.NoError(t, err)
+	committed := llotypes.ChannelDefinitions{1: channelOnStream(1), 2: channelOnStream(2), 3: channelOnStream(3)}
+	obs := mustEncodeObs(t, Observation{ObservationTimestampNanoseconds: 1000, UpdateChannelDefinitions: committed})
+	_, err = older.StateTransition(ctx, 2, ocrtypes.AttributedQuery{}, []ocrtypes.AttributedObservation{ao(0, obs), ao(1, obs), ao(2, obs), ao(3, obs)}, kv, testBlobs)
+	require.NoError(t, err)
+	require.Len(t, kvChannelDefs(t, kv), 3)
+
+	newer := testPlugin(t)
+	newer.limits = &pluginLimits{set: protocol.SetLimits{MaxChannels: 2, PackedOpts: true}, votes: defaultVoteCaps}
+	validate := func(updates llotypes.ChannelDefinitions) error {
+		obs := mustEncodeObs(t, Observation{ObservationTimestampNanoseconds: 2000, UpdateChannelDefinitions: updates})
+		return newer.ValidateObservation(ctx, 3, ocrtypes.AttributedQuery{}, ao(0, obs), kv, testBlobs)
+	}
+	require.ErrorContains(t, validate(llotypes.ChannelDefinitions{1: {ReportFormat: llotypes.ReportFormatJSON}}), "ChannelDefinition with ID 1 has no streams")
+	require.NoError(t, validate(llotypes.ChannelDefinitions{1: channelOnStream(10)}))
+}
+
 // The source drops a tombstoned target while its backfill is still live. The
 // tombstone stays, and the rest of the vote still goes in.
 func Test_Onboarding_KeepsTargetOfLiveBackfill(t *testing.T) {

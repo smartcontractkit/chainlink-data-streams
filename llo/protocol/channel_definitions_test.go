@@ -939,6 +939,11 @@ func Test_AnalyzeBaseline_MatchesFullAnalysis(t *testing.T) {
 			requireSameError(t, full.err(nil), baseline.err(nil))
 			requireSameError(t, full.setErr(), baseline.setErr())
 			requireSameError(t, full.wholeSetErr, baseline.wholeSetErr)
+			if full.wholeSetErr != nil {
+				// Only the baseline analysis checks the channels of a set
+				// over the cap (see Test_AnalyzeBaseline_OverTheChannelCap).
+				return
+			}
 			require.Equal(t, full.uniqueStreamIDs, baseline.uniqueStreamIDs)
 			require.Len(t, baseline.channelErrs, len(full.channelErrs))
 			for channelID, err := range full.channelErrs {
@@ -947,6 +952,15 @@ func Test_AnalyzeBaseline_MatchesFullAnalysis(t *testing.T) {
 			require.Empty(t, baseline.admissionFindings)
 		})
 	}
+}
+
+func Test_AnalyzeBaseline_OverTheChannelCap(t *testing.T) {
+	stream := llotypes.Stream{StreamID: 1, Aggregator: llotypes.AggregatorMedian}
+	defs := llotypes.ChannelDefinitions{1: {Streams: []llotypes.Stream{stream}}, 2: {}, 3: {Streams: []llotypes.Stream{stream}}}
+	res := analyzeBaseline(map[llotypes.ReportFormat]ReportCodec{0: mockReportCodec{}}, defs, nil, SetLimits{MaxChannels: 2})
+	require.EqualError(t, res.setErr(), "too many channels, got: 3/2")
+	require.Len(t, res.channelErrs, 1)
+	require.EqualError(t, res.channelErrs[2], "ChannelDefinition with ID 2 has no streams")
 }
 
 // A baseline analysis through a read-only view runs Verify alone on a miss and

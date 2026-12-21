@@ -300,7 +300,9 @@ func verifyChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, chan
 }
 
 // analyzeBaseline applies only the baseline checks of analyzeChannelDefinitions
-// and reports the same baseline findings, attributed the same way. It derives
+// and reports the same baseline findings, attributed the same way, and also
+// checks the channels of a set over the cap, where analyzeChannelDefinitions
+// stops because its callers then read only the cap. It derives
 // nothing but the Verify verdict for each channel and builds no budget. It
 // serves every entry point whose verdict cannot include an admission-only
 // finding: ValidateObservation, the committed set check in Observation, and
@@ -312,9 +314,12 @@ func verifyChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, chan
 func analyzeBaseline(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache, limits SetLimits) (res verifyResult) {
 	res.maxStreamIDs = limits.maxStreamIDs()
 	res.channelErrs = make(map[llotypes.ChannelID]error)
-	if res.wholeSetErr = tooManyChannels(channelDefs, limits.MaxChannels); res.wholeSetErr != nil {
-		return res
-	}
+	// The channels are checked even when there are too many of them. A set
+	// committed under a higher cap stays over a lowered one, and a vote that
+	// changes one of its channels is held to the findings it adds
+	// (checkChannelVote): with only the count to compare, a malformed
+	// replacement would add none.
+	res.wholeSetErr = tooManyChannels(channelDefs, limits.MaxChannels)
 
 	uniqueStreamIDs := make(map[llotypes.StreamID]struct{}, len(channelDefs))
 	for channelID, cd := range channelDefs {
