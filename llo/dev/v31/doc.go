@@ -317,8 +317,9 @@
 // A live DON migrates from the OCR3.0 plugin (llo/v30) to this one without a
 // reporting gap by running the two as separate protocol instances and handing
 // over through the retirement machinery in llo/protocol and llo/retirement.
-// Nothing in that machinery is OCR-version specific: the retirement report is
-// the same JSON (protocol.StandardRetirementReportCodec), and OCR3.1 reuses
+// Nothing in that machinery is OCR-version specific: both versions decode
+// retirement reports with protocol.DecodeRetirementReport, which reads v30's
+// JSON and the compact form v31 writes, and OCR3.1 reuses
 // ocr3types.OnchainKeyring verbatim, so a v3.1 successor verifies a v3.0
 // predecessor's attested report with the same signature scheme, and vice versa.
 // llo/dev/v31/handover_test.go drives both plugins through the handover in both
@@ -404,7 +405,14 @@
 //     telemetry in the job's [v31] block: captureStagingTelemetry plus the
 //     captureOutcomeTelemetry, captureReportTelemetry and
 //     captureAttributedObservationTelemetry types to verify it from.
-//  3. Let it run, and verify Green from TELEMETRY.
+//  3. Let it run until it has committed every channel v3.0 runs, each as the
+//     same kind, live or history backfill, and verify Green from TELEMETRY.
+//     A v3.0 retirement report doesn't say which watermarks are backfill
+//     rows. At promotion Green drops the watermark of a channel it doesn't
+//     define, or defines only as a tombstone, and starts the channel as new
+//     when it comes, leaving the time since v3.0's last report unreported. A
+//     backfill redefined as a live channel can't be detected: it would claim
+//     validity from its last row.
 //  4. Vote to retire v3.0: set shouldRetire for the v3.0 config digest in the
 //     ConfigurationStore. Once more than f oracles observe it, instance 0 moves
 //     to the retired stage in the round it is agreed (retirement is NOT
@@ -415,7 +423,9 @@
 //     v3.0 stopped: one wide report closing the overlap window, no gap and no
 //     overlap. Channels the staging instance added itself, which the predecessor
 //     never reported, are treated as new (validAfter = the promotion round's
-//     observation timestamp) rather than keeping a staging watermark.
+//     observation timestamp) rather than keeping a staging watermark. A history
+//     backfill channel starts again from its first row, repeating the rows v3.0
+//     emitted.
 //  6. Once the retirement report is stored and Green is producing, drop the
 //     retired instance from the job spec, moving the v3.1 instance to position 0
 //     so the second slot is free for the next migration.
