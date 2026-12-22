@@ -1723,12 +1723,12 @@ func Test_Observation_SupportedReportFormats_RoundTrip(t *testing.T) {
 func Test_DecodeObservation_ChannelVoteBounds(t *testing.T) {
 	ctx := tests.Context(t)
 
-	removals := make([]uint32, protocol.MaxObservationRemoveChannelIDsLength+1)
+	removals := make([]uint32, maxObservationChannelRemovals+1)
 	for i := range removals {
 		removals[i] = uint32(i)
 	}
-	updates := make(map[uint32]*protocol.LLOChannelDefinitionProto, protocol.MaxObservationUpdateChannelDefinitionsLength+1)
-	for i := range protocol.MaxObservationUpdateChannelDefinitionsLength + 1 {
+	updates := make(map[uint32]*protocol.LLOChannelDefinitionProto, maxObservationChannelUpdates+1)
+	for i := range maxObservationChannelUpdates + 1 {
 		updates[uint32(i)] = &protocol.LLOChannelDefinitionProto{}
 	}
 
@@ -2232,6 +2232,14 @@ func Test_VoteOnChannels_WithholdsOnlyInadmissibleChannels(t *testing.T) {
 		}
 		committed := llotypes.ChannelDefinitions{1: channel(999)}
 		desired := llotypes.ChannelDefinitions{1: channel(999), 3: channel(300)}
+		obs := vote(t, p, committed, desired)
+		require.Equal(t, llotypes.ChannelDefinitions{3: channel(300)}, obs.UpdateChannelDefinitions)
+	})
+	t.Run("a backfill of a withheld target is withheld with it", func(t *testing.T) {
+		p := testPlugin(t)
+		p.ReportCodecs[llotypes.ReportFormatJSON] = strictJSONCodec{rejectStream: 200}
+		committed := llotypes.ChannelDefinitions{1: channel(100)}
+		desired := llotypes.ChannelDefinitions{1: channel(200), 2: backfillOnStream(1, 200), 3: channel(300)}
 		obs := vote(t, p, committed, desired)
 		require.Equal(t, llotypes.ChannelDefinitions{3: channel(300)}, obs.UpdateChannelDefinitions)
 	})

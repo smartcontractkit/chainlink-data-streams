@@ -318,6 +318,95 @@ func TestLimits_ChannelVotesRespectExpressionBudgets(t *testing.T) {
 	})
 }
 
+// TestLimits_ChannelVotesApplyTogetherAtBudget covers changes that fit the
+// budgets together but not one at a time, which every oracle votes for every
+// round.
+func TestLimits_ChannelVotesApplyTogetherAtBudget(t *testing.T) {
+	const f = 1
+	jsonChannel := func(streams ...llotypes.Stream) llotypes.ChannelDefinition {
+		return llotypes.ChannelDefinition{ReportFormat: llotypes.ReportFormatJSON, Streams: streams}
+	}
+	median := func(id llotypes.StreamID) llotypes.Stream {
+		return llotypes.Stream{StreamID: id, Aggregator: llotypes.AggregatorMedian}
+	}
+	apply := func(t *testing.T, committed llotypes.ChannelDefinitions, updates ...protocol.ChannelDefinitionWithID) llotypes.ChannelDefinitions {
+		t.Helper()
+		byHash := map[[32]byte]protocol.ChannelDefinitionWithID{}
+		votes := map[[32]byte]int{}
+		for i, u := range updates {
+			byHash[[32]byte{byte(i + 1)}] = u
+			votes[[32]byte{byte(i + 1)}] = f + 1
+		}
+		pending := cloneChannelDefinitions(committed)
+		applyChannelVotes(nil, nil, pending, nil, byHash, votes, f)
+		require.NoError(t, protocol.NewChannelDefinitionsBudget(nil, pending, nil).Err())
+		return pending
+	}
+
+	t.Run("two channels move to a new stream at the stream ID limit", func(t *testing.T) {
+		others := make([]llotypes.Stream, protocol.MaxObservationStreamValuesLength-1)
+		for i := range others {
+			others[i] = median(llotypes.StreamID(i + 2))
+		}
+		committed := llotypes.ChannelDefinitions{1: jsonChannel(median(1)), 2: jsonChannel(median(1)), 3: jsonChannel(others...)}
+		moved := jsonChannel(median(100_000))
+		pending := apply(t, committed,
+			protocol.ChannelDefinitionWithID{ChannelID: 1, ChannelDefinition: moved},
+			protocol.ChannelDefinitionWithID{ChannelID: 2, ChannelDefinition: moved})
+		require.True(t, pending[1].Equals(moved))
+		require.True(t, pending[2].Equals(moved))
+	})
+
+	t.Run("two channels change aggregator at the aggregate limit", func(t *testing.T) {
+		aggregators := []llotypes.Aggregator{llotypes.AggregatorMedian, llotypes.AggregatorMode, llotypes.AggregatorQuote}
+		var others []llotypes.Stream
+		for id := llotypes.StreamID(2); len(others) < protocol.MaxPersistedAggregates-1; id++ {
+			for _, agg := range aggregators {
+				if len(others) < protocol.MaxPersistedAggregates-1 {
+					others = append(others, llotypes.Stream{StreamID: id, Aggregator: agg})
+				}
+			}
+		}
+		committed := llotypes.ChannelDefinitions{1: jsonChannel(median(1)), 2: jsonChannel(median(1)), 3: jsonChannel(others...)}
+		moved := jsonChannel(llotypes.Stream{StreamID: 1, Aggregator: llotypes.AggregatorMode})
+		pending := apply(t, committed,
+			protocol.ChannelDefinitionWithID{ChannelID: 1, ChannelDefinition: moved},
+			protocol.ChannelDefinitionWithID{ChannelID: 2, ChannelDefinition: moved})
+		require.True(t, pending[1].Equals(moved))
+		require.True(t, pending[2].Equals(moved))
+	})
+
+	t.Run("two expressions swap their calculated stream IDs", func(t *testing.T) {
+		expression := func(observed, calculated llotypes.StreamID) llotypes.ChannelDefinition {
+			return llotypes.ChannelDefinition{
+				ReportFormat: llotypes.ReportFormatEVMABIEncodeUnpackedExpr,
+				Streams:      []llotypes.Stream{median(observed)},
+				Opts:         llotypes.ChannelOpts(fmt.Sprintf(`{"abi":[{"expressionStreamID":%d}]}`, calculated)),
+			}
+		}
+		committed := llotypes.ChannelDefinitions{1: expression(1, 100), 2: expression(2, 200)}
+		pending := apply(t, committed,
+			protocol.ChannelDefinitionWithID{ChannelID: 1, ChannelDefinition: expression(1, 200)},
+			protocol.ChannelDefinitionWithID{ChannelID: 2, ChannelDefinition: expression(2, 100)})
+		require.True(t, pending[1].Equals(expression(1, 200)))
+		require.True(t, pending[2].Equals(expression(2, 100)))
+	})
+
+	t.Run("together over budget falls back to one at a time", func(t *testing.T) {
+		others := make([]llotypes.Stream, protocol.MaxObservationStreamValuesLength-2)
+		for i := range others {
+			others[i] = median(llotypes.StreamID(i + 2))
+		}
+		committed := llotypes.ChannelDefinitions{1: jsonChannel(median(1)), 3: jsonChannel(others...)}
+		// Two new streams fit one at a time but not both.
+		pending := apply(t, committed,
+			protocol.ChannelDefinitionWithID{ChannelID: 1, ChannelDefinition: jsonChannel(median(1), median(100_000))},
+			protocol.ChannelDefinitionWithID{ChannelID: 2, ChannelDefinition: jsonChannel(median(100_001))})
+		require.Len(t, pending[1].Streams, 2)
+		require.NotContains(t, pending, llotypes.ChannelID(2))
+	})
+}
+
 // TestLimits_ChannelStateWorstCaseFitsPerKeyLimit builds the largest definition
 // set the admission budgets permit and measures the record it marshals to. The
 // budgets were sized from this number, so measuring it is what keeps them
@@ -419,9 +508,34 @@ func worstCaseDefinitions(channels, streamsEach, optsEach int) llotypes.ChannelD
 // the only part that admission alone does not keep under the libocr limit, so
 // the votes are capped by bytes, and this test measures the cap together with
 // every other field at its maximum.
+//
+// The votes can fill the byte budget with a few definitions at the admission
+// caps, with a few smaller ones, or with as many small ones as the count
+// allows. The last adds the most per-entry framing.
 func TestLimits_ObservationWorstCaseFitsDeclared(t *testing.T) {
-	const channels = protocol.MaxObservationUpdateChannelDefinitionsLength
-	defs := worstCaseDefinitions(channels, protocol.MaxStreamsPerChannel, protocol.MaxChannelOptsBytes)
+	t.Run("largest definitions", func(t *testing.T) {
+		testObservationWorstCaseFits(t, worstCaseDefinitions(5, protocol.MaxStreamsPerChannel, protocol.MaxChannelOptsBytes))
+	})
+	t.Run("budget shared", func(t *testing.T) {
+		const n = 5
+		testObservationWorstCaseFits(t, worstCaseDefinitions(n, budgetFillingStreams(n), 0))
+	})
+	t.Run("most definitions", func(t *testing.T) {
+		const n = maxObservationChannelUpdates
+		testObservationWorstCaseFits(t, worstCaseDefinitions(n, budgetFillingStreams(n), 0))
+	})
+}
+
+// budgetFillingStreams is how many streams each of n definitions needs for the
+// n of them to fill maxObservationUpdateChannelDefinitionsBytes.
+func budgetFillingStreams(n int) int {
+	one := proto.Size(protocol.ChannelDefinitionToProto(worstCaseDefinitions(1, 1, 0)[math.MaxUint32]))
+	two := proto.Size(protocol.ChannelDefinitionToProto(worstCaseDefinitions(1, 2, 0)[math.MaxUint32]))
+	return (maxObservationUpdateChannelDefinitionsBytes/n - one) / (two - one)
+}
+
+func testObservationWorstCaseFits(t *testing.T, defs llotypes.ChannelDefinitions) {
+	channels := len(defs)
 	admitting := make(map[llotypes.ChannelID]struct{}, channels)
 	for id := range defs {
 		admitting[id] = struct{}{}
@@ -462,8 +576,8 @@ func TestLimits_ObservationWorstCaseFitsDeclared(t *testing.T) {
 	require.LessOrEqual(t, len(attestedBytes), protocol.MaxAttestedRetirementReportBytes,
 		"worst-case attested retirement report (%d bytes) exceeds the declared limit", len(attestedBytes))
 
-	removals := make(map[llotypes.ChannelID]struct{}, protocol.MaxObservationRemoveChannelIDsLength)
-	for i := range protocol.MaxObservationRemoveChannelIDsLength {
+	removals := make(map[llotypes.ChannelID]struct{}, maxObservationChannelRemovals)
+	for i := range maxObservationChannelRemovals {
 		removals[llotypes.ChannelID(i)] = struct{}{}
 	}
 	formats := make(map[llotypes.ReportFormat]struct{}, protocol.MaxObservationSupportedReportFormatsLength)
@@ -487,8 +601,12 @@ func TestLimits_ObservationWorstCaseFitsDeclared(t *testing.T) {
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(encoded), ocr3_1types.MaxMaxObservationBytes,
 		"worst-case observation (%d bytes) exceeds the declared limit", len(encoded))
-	t.Logf("worst-case observation: %d bytes of the %d limit, voting %d of %d definitions",
-		len(encoded), ocr3_1types.MaxMaxObservationBytes, len(updates), channels)
+	votes := 0
+	for _, cd := range updates {
+		votes += proto.Size(protocol.ChannelDefinitionToProto(cd))
+	}
+	t.Logf("worst-case observation: %d bytes of the %d limit, voting %d of %d definitions in %d bytes",
+		len(encoded), ocr3_1types.MaxMaxObservationBytes, len(updates), channels, votes)
 }
 
 // TestLimits_PrecursorWorstCaseFitsDeclared builds the largest precursor the
@@ -550,4 +668,46 @@ func TestLimits_PrecursorWorstCaseFitsDeclared(t *testing.T) {
 		"worst-case framed precursor (%d bytes) exceeds the declared limit", len(framed))
 	t.Logf("worst-case precursor: %d bytes of channel state and %d raw, %d framed, of the %d limit",
 		len(channelState), len(raw), len(framed), ocr3_1types.MaxMaxReportsPlusPrecursorBytes)
+}
+
+// TestLimits_ChannelVotesReachASwapPastTheVoteCap fills the vote with
+// independent changes ahead of one half of a swap at the stream ID limit. The
+// vote's prefix fails the budget only because the other half is left out, and
+// that must not hold back the independent changes as well.
+func TestLimits_ChannelVotesReachASwapPastTheVoteCap(t *testing.T) {
+	const f = 1
+	median := func(id llotypes.StreamID) llotypes.Stream {
+		return llotypes.Stream{StreamID: id, Aggregator: llotypes.AggregatorMedian}
+	}
+	jsonChannel := func(streams ...llotypes.Stream) llotypes.ChannelDefinition {
+		return llotypes.ChannelDefinition{ReportFormat: llotypes.ReportFormatJSON, Streams: streams}
+	}
+	others := make([]llotypes.Stream, protocol.MaxObservationStreamValuesLength-1)
+	for i := range others {
+		others[i] = median(llotypes.StreamID(i + 2))
+	}
+	const first, second, fill = llotypes.ChannelID(1), llotypes.ChannelID(50_000), llotypes.ChannelID(100_000)
+	committed := llotypes.ChannelDefinitions{first: jsonChannel(median(1)), second: jsonChannel(median(1)), fill: jsonChannel(others...)}
+	desired := cloneChannelDefinitions(committed)
+	desired[first] = jsonChannel(median(100_001))
+	desired[second] = jsonChannel(median(100_001))
+	for id := first + 1; id < first+maxObservationChannelUpdates; id++ {
+		desired[id] = jsonChannel(median(2))
+	}
+
+	codecs := testPlugin(t).ReportCodecs
+	for round := 0; round < 4 && !maps.EqualFunc(committed, desired, llotypes.ChannelDefinition.Equals); round++ {
+		updates, _ := verifiableChannelUpdates(codecs, committed, nil, channelUpdateVotes(committed, desired), nil)
+		require.NotEmpty(t, updates, "round %d", round)
+		byHash := map[[32]byte]protocol.ChannelDefinitionWithID{}
+		votes := map[[32]byte]int{}
+		for id, cd := range updates {
+			h := [32]byte{}
+			binary.BigEndian.PutUint32(h[:], id)
+			byHash[h] = protocol.ChannelDefinitionWithID{ChannelID: id, ChannelDefinition: cd}
+			votes[h] = f + 1
+		}
+		applyChannelVotes(codecs, nil, committed, nil, byHash, votes, f)
+	}
+	require.True(t, maps.EqualFunc(committed, desired, llotypes.ChannelDefinition.Equals))
 }
