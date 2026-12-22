@@ -2,6 +2,7 @@ package llo
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -220,4 +221,176 @@ func Test_ValidateObservation_ChannelAnalysisCache(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, 4, codec.verifies, "a peer-proposed definition is verified every time and never recorded")
+}
+
+func Test_withoutSigningSchemes(t *testing.T) {
+	streams := []llotypes.Stream{{StreamID: 1, Aggregator: llotypes.AggregatorMedian}}
+	plain := llotypes.ChannelDefinition{ReportFormat: llotypes.ReportFormatEVMABIEncodeUnpacked, Streams: streams}
+	merkle := plain
+	merkle.SigningScheme = llotypes.SigningSchemeMerkle
+
+	committed := llotypes.ChannelDefinitions{1: plain, 2: plain}
+
+	got, unsupported := withoutSigningSchemes(committed, committed)
+	assert.Equal(t, committed, got)
+	assert.Empty(t, unsupported)
+
+	// A committed channel switched to a scheme keeps its committed
+	// definition, and a new channel with a scheme is left out.
+	expected := llotypes.ChannelDefinitions{1: plain, 2: merkle, 3: merkle}
+	got, unsupported = withoutSigningSchemes(committed, expected)
+	assert.Equal(t, llotypes.ChannelDefinitions{1: plain, 2: plain}, got)
+	assert.Equal(t, []llotypes.ChannelID{2, 3}, unsupported)
+	assert.Equal(t, merkle, expected[2], "the input must not be modified")
+
+	// A backfill channel follows a target that is reverted or left out.
+	backfill := func(target llotypes.ChannelID) llotypes.ChannelDefinition {
+		return llotypes.ChannelDefinition{
+			ReportFormat: llotypes.ReportFormatHistoryBackfill,
+			Streams:      streams,
+			Opts:         llotypes.ChannelOpts(fmt.Sprintf(`{"targetChannelId":%d,"observations":{"1":{"1":"1"}}}`, target)),
+		}
+	}
+	// Reverting 3 restores its dependency on 1, which must stay live.
+	committed = llotypes.ChannelDefinitions{1: plain, 3: backfill(1)}
+	expected = llotypes.ChannelDefinitions{1: backfill(5), 2: merkle, 3: backfill(2), 4: plain, 5: plain}
+	got, unsupported = withoutSigningSchemes(committed, expected)
+	assert.Equal(t, llotypes.ChannelDefinitions{1: plain, 3: backfill(1), 4: plain, 5: plain}, got)
+	assert.Equal(t, []llotypes.ChannelID{1, 2, 3}, unsupported)
+
+	committed = llotypes.ChannelDefinitions{1: plain, 2: plain, 4: backfill(2)}
+	expected = llotypes.ChannelDefinitions{1: plain, 2: merkle, 3: merkle, 4: backfill(1), 5: backfill(3), 6: backfill(1)}
+	got, unsupported = withoutSigningSchemes(committed, expected)
+	assert.Equal(t, llotypes.ChannelDefinitions{1: plain, 2: plain, 4: backfill(1), 6: backfill(1)}, got)
+	assert.Equal(t, []llotypes.ChannelID{2, 3, 5}, unsupported)
+
+	// An unchanged backfill still matches its reverted target.
+	expected = llotypes.ChannelDefinitions{1: plain, 2: merkle, 4: backfill(2)}
+	got, unsupported = withoutSigningSchemes(committed, expected)
+	assert.Equal(t, committed, got)
+	assert.Equal(t, []llotypes.ChannelID{2}, unsupported)
+
+	// A tombstone keeps its place with the scheme dropped, so v30 can retire
+	// a channel that v31 signs in a bundle.
+	tombstone := merkle
+	tombstone.Tombstone = true
+	plainTombstone := plain
+	plainTombstone.Tombstone = true
+	committed = llotypes.ChannelDefinitions{1: plain, 2: plain}
+	expected = llotypes.ChannelDefinitions{1: plain, 2: tombstone}
+	got, unsupported = withoutSigningSchemes(committed, expected)
+	assert.Equal(t, llotypes.ChannelDefinitions{1: plain, 2: plainTombstone}, got)
+	assert.Empty(t, unsupported)
+	assert.Equal(t, tombstone, expected[2], "the input must not be modified")
+
+	// A channel committed with its scheme stays in the set, and a backfill
+	// that targets it stays valid. Nothing is left out or reported.
+	committed = llotypes.ChannelDefinitions{1: plain, 2: merkle, 4: backfill(2)}
+	expected = llotypes.ChannelDefinitions{1: plain, 2: merkle, 4: backfill(2), 5: plain}
+	got, unsupported = withoutSigningSchemes(committed, expected)
+	assert.Equal(t, expected, got)
+	assert.Empty(t, unsupported)
+
+	// A change to such a channel is not voted for: it keeps what is committed.
+	other := merkle
+	other.Streams = []llotypes.Stream{{StreamID: 9, Aggregator: llotypes.AggregatorMedian}}
+	expected = llotypes.ChannelDefinitions{1: plain, 2: other, 4: backfill(2), 5: plain}
+	got, unsupported = withoutSigningSchemes(committed, expected)
+	assert.Equal(t, llotypes.ChannelDefinitions{1: plain, 2: merkle, 4: backfill(2), 5: plain}, got)
+	assert.Equal(t, []llotypes.ChannelID{2}, unsupported)
+}
+
+// A channel committed with a signing scheme, and a backfill that targets it,
+// must not stop v30 from voting for an unrelated new channel, and v30 must not
+// vote to remove either of them.
+func Test_Observation_CommittedSigningSchemeKeepsVoting(t *testing.T) {
+	streams := []llotypes.Stream{{StreamID: 1, Aggregator: llotypes.AggregatorMedian}}
+	plain := llotypes.ChannelDefinition{ReportFormat: llotypes.ReportFormatEVMPremiumLegacy, Streams: streams}
+	merkle := plain
+	merkle.SigningScheme = llotypes.SigningSchemeMerkle
+	backfill := llotypes.ChannelDefinition{
+		ReportFormat: llotypes.ReportFormatHistoryBackfill,
+		Streams:      streams,
+		Opts:         llotypes.ChannelOpts(`{"targetChannelId":2,"observations":{"100":{"1":"1"}}}`),
+	}
+	committed := llotypes.ChannelDefinitions{1: plain, 2: merkle, 4: backfill}
+
+	obsCodec, err := NewProtoObservationCodec(logger.Nop(), true)
+	require.NoError(t, err)
+	codec := &verifyCountingCodec{}
+	p := &Plugin{
+		Config:            Config{true},
+		OutcomeCodec:      protoOutcomeCodecV1{},
+		ShouldRetireCache: &mockShouldRetireCache{},
+		ChannelDefinitionCache: &mockChannelDefinitionCache{definitions: llotypes.ChannelDefinitions{
+			1: plain, 2: merkle, 4: backfill, 5: plain,
+		}},
+		Logger:               logger.Test(t),
+		ObservationCodec:     obsCodec,
+		DataSource:           &mockDataSource{},
+		ReportCodecs:         map[llotypes.ReportFormat]protocol.ReportCodec{llotypes.ReportFormatEVMPremiumLegacy: codec},
+		ChannelAnalysisCache: protocol.NewChannelAnalysisCache(),
+	}
+	previousOutcome, err := p.OutcomeCodec.Encode(Outcome{
+		LifeCycleStage:     protocol.LifeCycleStageProduction,
+		ChannelDefinitions: committed,
+	})
+	require.NoError(t, err)
+
+	raw, err := p.Observation(tests.Context(t), ocr3types.OutcomeContext{SeqNr: 2, PreviousOutcome: previousOutcome}, nil)
+	require.NoError(t, err)
+	obs, err := p.ObservationCodec.Decode(raw)
+	require.NoError(t, err)
+
+	assert.Equal(t, llotypes.ChannelDefinitions{5: plain}, obs.UpdateChannelDefinitions)
+	assert.Empty(t, obs.RemoveChannelIDs)
+}
+
+// Leaving out a channel with a scheme can restore a backfill to a committed
+// target that the set changes. The target's change is held too, or the set
+// fails admission and no channel gets a vote, unrelated ones included.
+func Test_withoutSigningSchemes_HoldsTargetOfRestoredBackfill(t *testing.T) {
+	stream := func(id llotypes.StreamID) []llotypes.Stream {
+		return []llotypes.Stream{{StreamID: id, Aggregator: llotypes.AggregatorMedian}}
+	}
+	live := func(id llotypes.StreamID) llotypes.ChannelDefinition {
+		return llotypes.ChannelDefinition{ReportFormat: llotypes.ReportFormatEVMPremiumLegacy, Streams: stream(id)}
+	}
+	backfill := func(target llotypes.ChannelID, id llotypes.StreamID) llotypes.ChannelDefinition {
+		return llotypes.ChannelDefinition{
+			ReportFormat: llotypes.ReportFormatHistoryBackfill,
+			Streams:      stream(id),
+			Opts:         llotypes.ChannelOpts(fmt.Sprintf(`{"targetChannelId":%d,"observations":{"1":{"%d":"1"}}}`, target, id)),
+		}
+	}
+	merkle := live(100)
+	merkle.SigningScheme = llotypes.SigningSchemeMerkle
+
+	committed := llotypes.ChannelDefinitions{1: live(100), 3: backfill(1, 100)}
+	expected := llotypes.ChannelDefinitions{1: live(101), 2: merkle, 3: backfill(2, 100), 4: live(102)}
+	got, unsupported := withoutSigningSchemes(committed, expected)
+	assert.Equal(t, llotypes.ChannelDefinitions{1: live(100), 3: backfill(1, 100), 4: live(102)}, got)
+	assert.Equal(t, []llotypes.ChannelID{1, 2, 3}, unsupported)
+	require.NoError(t, protocol.ValidateHistoryBackfillAgainstDefinitions(got[3], got, 0))
+}
+
+// A backfill tombstoned in the same change that gives its target a scheme
+// stays a tombstone.
+func Test_withoutSigningSchemes_KeepsTombstonedBackfill(t *testing.T) {
+	streams := []llotypes.Stream{{StreamID: 100, Aggregator: llotypes.AggregatorMedian}}
+	live := llotypes.ChannelDefinition{ReportFormat: llotypes.ReportFormatEVMPremiumLegacy, Streams: streams}
+	merkle := live
+	merkle.SigningScheme = llotypes.SigningSchemeMerkle
+	backfill := llotypes.ChannelDefinition{
+		ReportFormat: llotypes.ReportFormatHistoryBackfill,
+		Streams:      streams,
+		Opts:         llotypes.ChannelOpts(`{"targetChannelId":1,"observations":{"1":{"100":"1"}}}`),
+	}
+	tombstone := backfill
+	tombstone.Tombstone = true
+
+	committed := llotypes.ChannelDefinitions{1: live, 3: backfill}
+	got, unsupported := withoutSigningSchemes(committed, llotypes.ChannelDefinitions{1: merkle, 3: tombstone})
+	assert.Equal(t, llotypes.ChannelDefinitions{1: live, 3: tombstone}, got)
+	assert.Equal(t, []llotypes.ChannelID{1}, unsupported)
 }
