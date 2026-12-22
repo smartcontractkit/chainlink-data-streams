@@ -147,6 +147,15 @@ func TestVerifyForAdmission(t *testing.T) {
 		{"legacy ok", NewReportCodecPremiumLegacy(lggr, 1), `{"expirationWindow":3600,"multiplier":"100"}`, ""},
 		{"legacy zero multiplier", NewReportCodecPremiumLegacy(lggr, 1), `{"multiplier":"0"}`, "must be non-zero"},
 		{"legacy expiration window", NewReportCodecPremiumLegacy(lggr, 1), `{"expirationWindow":4000000000}`, "expirationWindow must not exceed"},
+		{"unpacked max baseUSDFee", NewReportCodecEVMABIEncodeUnpacked(lggr, 1), `{"baseUSDFee":"1000000","abi":[{"type":"int192"}]}`, ""},
+		{"unpacked baseUSDFee above max", NewReportCodecEVMABIEncodeUnpacked(lggr, 1), `{"baseUSDFee":"1000000.000000000000000001","abi":[{"type":"int192"}]}`, "baseUSDFee exceeds the maximum"},
+		{"unpacked baseUSDFee max exponent", NewReportCodecEVMABIEncodeUnpacked(lggr, 1), `{"baseUSDFee":"1e2147483647","abi":[{"type":"int192"}]}`, "baseUSDFee exceeds the maximum"},
+		{"unpacked baseUSDFee min exponent", NewReportCodecEVMABIEncodeUnpacked(lggr, 1), `{"baseUSDFee":"1e-2147483648","abi":[{"type":"int192"}]}`, "more than 18 decimal places"},
+		{"unpacked baseUSDFee 18 decimal places", NewReportCodecEVMABIEncodeUnpacked(lggr, 1), `{"baseUSDFee":"0.000000000000000001","abi":[{"type":"int192"}]}`, ""},
+		{"unpacked baseUSDFee zero with large exponent", NewReportCodecEVMABIEncodeUnpacked(lggr, 1), `{"baseUSDFee":"0e2147483647","abi":[{"type":"int192"}]}`, ""},
+		{"expr baseUSDFee max exponent", NewReportCodecEVMABIEncodeUnpackedExpr(lggr, 1), `{"baseUSDFee":"1e2147483647","abi":[{"type":"int192","expression":"s1","expressionStreamID":9}]}`, "baseUSDFee exceeds the maximum"},
+		{"legacy baseUSDFee max exponent", NewReportCodecPremiumLegacy(lggr, 1), `{"baseUSDFee":"1e2147483647"}`, "baseUSDFee exceeds the maximum"},
+		{"legacy baseUSDFee large exponent", NewReportCodecPremiumLegacy(lggr, 1), `{"baseUSDFee":"1e2000000000"}`, "baseUSDFee exceeds the maximum"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Expressions read stream 1.
