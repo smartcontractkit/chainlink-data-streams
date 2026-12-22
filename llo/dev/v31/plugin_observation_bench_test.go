@@ -22,7 +22,7 @@ import (
 // voting on channels.
 //
 //   - steady: the desired set equals the committed one, so nothing is admitted.
-//   - changing: MaxObservationUpdateChannelDefinitionsLength channels differ,
+//   - changing: maxObservationChannelUpdates channels differ,
 //     so the admission checks run over the desired set.
 func BenchmarkObservation(b *testing.B) {
 	ctx := context.Background()
@@ -30,7 +30,7 @@ func BenchmarkObservation(b *testing.B) {
 		c := stateTransitionBenchCase{n: 4, f: 1, channels: channels, streams: 3 * channels, payloadStreamsPerChannel: 3}
 		committed := benchChannelDefinitions(c)
 		changing := maps.Clone(committed)
-		for i := range protocol.MaxObservationUpdateChannelDefinitionsLength {
+		for i := range maxObservationChannelUpdates {
 			id := llotypes.ChannelID(i + 1) //nolint:gosec // G115 small constant
 			cd := changing[id]
 			cd.Opts = bytes.Replace(cd.Opts, []byte(`"0.32"`), []byte(`"0.33"`), 1)
@@ -59,7 +59,7 @@ func BenchmarkObservation(b *testing.B) {
 				decoded, err := fetchBlobsAndDecodeObservation(ctx, obs, llotest.NewBlobBroadcastFetcher(), nil)
 				require.NoError(b, err)
 				if bc.name == "changing" {
-					require.Len(b, decoded.UpdateChannelDefinitions, protocol.MaxObservationUpdateChannelDefinitionsLength)
+					require.Len(b, decoded.UpdateChannelDefinitions, maxObservationChannelUpdates)
 				} else {
 					require.Empty(b, decoded.UpdateChannelDefinitions)
 				}

@@ -201,9 +201,8 @@ func benchStateTransition(b *testing.B, c stateTransitionBenchCase, codec benchB
 		return aos, blobs
 	}
 
-	// Bootstrap, then install the channels directly: voting them in
-	// takes MaxObservationUpdateChannelDefinitionsLength per round.
-	// Round 1 accepts only empty observations.
+	// Bootstrap, then install the channels directly because voting them in
+	// takes many rounds. Round 1 accepts only empty observations.
 	kv := newMemKV()
 	seqNr := uint64(1)
 	bootstrap := make([]ocrtypes.AttributedObservation, c.n)

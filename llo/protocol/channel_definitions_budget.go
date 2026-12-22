@@ -81,6 +81,39 @@ func (b *ChannelDefinitionsBudget) Replace(channelID llotypes.ChannelID, prev *l
 	return true
 }
 
+// ChannelChange replaces Prev with Next as ChannelID's definition, with a nil
+// Prev for an addition.
+type ChannelChange struct {
+	ChannelID llotypes.ChannelID
+	Prev      *llotypes.ChannelDefinition
+	Next      llotypes.ChannelDefinition
+}
+
+// ReplaceAll makes every change or none. It refuses them all, leaving the
+// totals as they were, when together they grow a total past its budget.
+// Changes can fit together and not one at a time: two channels moving from
+// one stream to another hold both streams while only one of them has moved.
+func (b *ChannelDefinitionsBudget) ReplaceAll(changes []ChannelChange) bool {
+	before := b.totals()
+	for _, c := range changes {
+		if c.Prev != nil {
+			b.apply(c.ChannelID, *c.Prev, -1)
+		}
+		b.apply(c.ChannelID, c.Next, 1)
+	}
+	if !b.totals().grows(before) {
+		return true
+	}
+	for i := len(changes) - 1; i >= 0; i-- {
+		c := changes[i]
+		b.apply(c.ChannelID, c.Next, -1)
+		if c.Prev != nil {
+			b.apply(c.ChannelID, *c.Prev, 1)
+		}
+	}
+	return false
+}
+
 // budgetTotals is a snapshot of every total the budget bounds.
 type budgetTotals struct {
 	streamEntries, optsBytes, aggregatedPairs, calculatedStreams, twapCalls, streamIDs, clashes int

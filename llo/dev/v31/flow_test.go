@@ -644,7 +644,7 @@ func Test_ValidateObservation_Errors(t *testing.T) {
 
 	// Too many channel-definition updates -> error.
 	defs := llotypes.ChannelDefinitions{}
-	for i := uint32(1); i <= 6; i++ {
+	for i := uint32(1); i <= maxObservationChannelUpdates+1; i++ {
 		defs[llotypes.ChannelID(i)] = jsonChannel()
 	}
 	o2 := Observation{ObservationTimestampNanoseconds: 1, UpdateChannelDefinitions: defs}
@@ -1255,6 +1255,90 @@ func Test_ApplyChannelVotes_ContestedUpdateIsSkipped(t *testing.T) {
 	})
 }
 
+// Test_ApplyChannelVotes_KeepsBackfillWithTarget covers votes that pass for
+// part of a backfill group: the rest is applied and the backfill keeps a target
+// it matches.
+func Test_ApplyChannelVotes_KeepsBackfillWithTarget(t *testing.T) {
+	const f = 1
+	vote := func(id llotypes.ChannelID, cd llotypes.ChannelDefinition) ([32]byte, protocol.ChannelDefinitionWithID) {
+		d := protocol.ChannelDefinitionWithID{ChannelDefinition: cd, ChannelID: id}
+		return makeChannelHash(d), d
+	}
+	other := jsonChannel()
+	other.Streams = []llotypes.Stream{{StreamID: 300, Aggregator: llotypes.AggregatorMedian}}
+	hMove, move := vote(4, backfillOf(2))
+	hAdd, add := vote(2, handoverChannel())
+	hOther, otherVote := vote(5, other)
+
+	t.Run("a backfill does not move to a target that is not applied", func(t *testing.T) {
+		contested := handoverChannel()
+		contested.Streams = []llotypes.Stream{{StreamID: 301, Aggregator: llotypes.AggregatorMedian}}
+		hContested, contestedVote := vote(2, contested)
+		pending := llotypes.ChannelDefinitions{3: handoverChannel(), 4: backfillOf(3)}
+		applyChannelVotes(nil, nil, pending, nil,
+			map[[32]byte]protocol.ChannelDefinitionWithID{hMove: move, hAdd: add, hContested: contestedVote, hOther: otherVote},
+			map[[32]byte]int{hMove: f + 1, hAdd: f + 1, hContested: f + 1, hOther: f + 1}, f)
+		require.Equal(t, llotypes.ChannelDefinitions{3: handoverChannel(), 4: backfillOf(3), 5: other}, pending)
+	})
+
+	t.Run("a backfill moves with its new target", func(t *testing.T) {
+		pending := llotypes.ChannelDefinitions{3: handoverChannel(), 4: backfillOf(3)}
+		applyChannelVotes(nil, nil, pending, nil,
+			map[[32]byte]protocol.ChannelDefinitionWithID{hMove: move, hAdd: add},
+			map[[32]byte]int{hMove: f + 1, hAdd: f + 1}, f)
+		require.Equal(t, llotypes.ChannelDefinitions{2: handoverChannel(), 3: handoverChannel(), 4: backfillOf(2)}, pending)
+	})
+
+	// Oracles on two revisions of the source: some move the backfill to a
+	// target, others change that target. Each passes on its own.
+	t.Run("a backfill does not move to a target that changed under it", func(t *testing.T) {
+		contested := handoverChannel()
+		contested.Streams = []llotypes.Stream{{StreamID: 301, Aggregator: llotypes.AggregatorMedian}}
+		hContested, contestedVote := vote(2, contested)
+		pending := llotypes.ChannelDefinitions{2: handoverChannel(), 3: handoverChannel(), 4: backfillOf(3)}
+		applyChannelVotes(nil, nil, pending, nil,
+			map[[32]byte]protocol.ChannelDefinitionWithID{hMove: move, hContested: contestedVote, hOther: otherVote},
+			map[[32]byte]int{hMove: f + 1, hContested: f + 1, hOther: f + 1}, f)
+		require.Equal(t, llotypes.ChannelDefinitions{2: contested, 3: handoverChannel(), 4: backfillOf(3), 5: other}, pending)
+	})
+
+	t.Run("a backfill does not move to a target that became a backfill", func(t *testing.T) {
+		hDemote, demote := vote(2, backfillOf(3))
+		pending := llotypes.ChannelDefinitions{2: handoverChannel(), 3: handoverChannel(), 4: backfillOf(3)}
+		applyChannelVotes(nil, nil, pending, nil,
+			map[[32]byte]protocol.ChannelDefinitionWithID{hMove: move, hDemote: demote},
+			map[[32]byte]int{hMove: f + 1, hDemote: f + 1}, f)
+		require.Equal(t, llotypes.ChannelDefinitions{2: backfillOf(3), 3: handoverChannel(), 4: backfillOf(3)}, pending)
+	})
+
+	// The backfill's change passes; the target change it needs doesn't, as
+	// when the oracles that moved both disagree on the target afterwards.
+	t.Run("a backfill does not change without the target change it needs", func(t *testing.T) {
+		moved := handoverChannel()
+		moved.Streams = []llotypes.Stream{{StreamID: 301, Aggregator: llotypes.AggregatorMedian}}
+		bf := backfillOf(2)
+		bf.Streams = moved.Streams
+		bf.Opts = []byte(`{"targetChannelId":2,"observations":{"1":{"301":"1"}}}`)
+		hTarget, targetVote := vote(2, moved)
+		hBackfill, backfillVote := vote(4, bf)
+		pending := llotypes.ChannelDefinitions{2: handoverChannel(), 4: backfillOf(2)}
+		applyChannelVotes(nil, nil, pending, nil,
+			map[[32]byte]protocol.ChannelDefinitionWithID{hTarget: targetVote, hBackfill: backfillVote},
+			map[[32]byte]int{hTarget: f, hBackfill: f + 1}, f)
+		require.Equal(t, llotypes.ChannelDefinitions{2: handoverChannel(), 4: backfillOf(2)}, pending)
+	})
+
+	t.Run("the target of a live backfill is not removed", func(t *testing.T) {
+		tombstoned := handoverChannel()
+		tombstoned.Tombstone = true
+		pending := llotypes.ChannelDefinitions{3: tombstoned, 4: backfillOf(3)}
+		applyChannelVotes(nil, nil, pending, map[llotypes.ChannelID]int{3: f + 1},
+			map[[32]byte]protocol.ChannelDefinitionWithID{hOther: otherVote},
+			map[[32]byte]int{hOther: f + 1}, f)
+		require.Equal(t, llotypes.ChannelDefinitions{3: tombstoned, 4: backfillOf(3), 5: other}, pending)
+	})
+}
+
 // Test_IsReportable_MinReportIntervalDoesNotOverflow
 // validAfter is a nanosecond wall-clock timestamp and the offchain config
 // bounds DefaultMinReportIntervalNanoseconds only away from zero, so a large
@@ -1336,4 +1420,43 @@ func Test_ValidateObservation_DoesNotEvictChannelAnalysisCache(t *testing.T) {
 
 	require.NoError(t, protocol.VerifyChannelDefinitionsWithCache(p.ReportCodecs, committed, p.ChannelAnalysisCache))
 	require.Equal(t, int64(1+2*updates), codec.verifies.Load(), "committed definition must still be cached")
+}
+
+// Test_Onboarding_VotesInBatches onboards more channels than one observation
+// may vote for, through voteOnChannels, ValidateObservation and
+// StateTransition. Every round must commit a full batch, so onboarding takes
+// ceil(channels / batch) rounds.
+func Test_Onboarding_VotesInBatches(t *testing.T) {
+	ctx := tests.Context(t)
+	const channels = maxObservationChannelUpdates + 88
+	desired := make(llotypes.ChannelDefinitions, channels)
+	for i := range channels {
+		cd := jsonChannel()
+		cd.Streams = []llotypes.Stream{{StreamID: llotypes.StreamID(1000 + i), Aggregator: llotypes.AggregatorMedian}} //nolint:gosec // G115 small constant
+		desired[llotypes.ChannelID(i+1)] = cd                                                                          //nolint:gosec // G115 small constant
+	}
+	p := testPlugin(t)
+	p.ChannelDefinitionCache = &mockChannelDefinitionCache{defs: desired}
+	p.ShouldRetireCache = &mockShouldRetireCache{}
+	kv := newMemKV()
+	_, err := p.StateTransition(ctx, 1, ocrtypes.AttributedQuery{}, emptyRound(), kv, testBlobs)
+	require.NoError(t, err)
+
+	rounds := 0
+	for seqNr := uint64(2); len(kvChannelDefs(t, kv)) < channels; seqNr++ {
+		require.Less(t, rounds, channels, "onboarding does not converge")
+		state, err := loadColdKVState(kv, p.ChannelCache)
+		require.NoError(t, err)
+		obs := Observation{ObservationTimestampNanoseconds: 1000 * seqNr}
+		p.voteOnChannels(&obs, state)
+		require.LessOrEqual(t, len(obs.UpdateChannelDefinitions), maxObservationChannelUpdates)
+		encoded := mustEncodeObs(t, obs)
+		require.NoError(t, p.ValidateObservation(ctx, seqNr, ocrtypes.AttributedQuery{}, ao(0, encoded), kv, testBlobs))
+		aos := []ocrtypes.AttributedObservation{ao(0, encoded), ao(1, encoded), ao(2, encoded), ao(3, encoded)}
+		_, err = p.StateTransition(ctx, seqNr, ocrtypes.AttributedQuery{}, aos, kv, testBlobs)
+		require.NoError(t, err)
+		rounds++
+	}
+	require.Equal(t, (channels+maxObservationChannelUpdates-1)/maxObservationChannelUpdates, rounds)
+	require.Equal(t, desired, kvChannelDefs(t, kv))
 }
