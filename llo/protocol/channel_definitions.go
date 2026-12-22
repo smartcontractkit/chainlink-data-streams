@@ -32,7 +32,8 @@ func VerifyChannelDefinitionsWithCache(codecs map[llotypes.ReportFormat]ReportCo
 // The admission-only checks are the ones that reject a definition outright
 // rather than merely stopping it from reporting: static expression analysis
 // (ReportCodec implementations of AdmissionVerifier), calculated stream ID
-// collisions, and feed ID uniqueness. Applying them to already-committed
+// collisions, feed ID uniqueness, and history backfill rows at or after
+// agreedNanoseconds, the last observation timestamp the DON agreed on. Applying them to already-committed
 // definitions would mean one grandfathered channel makes verification fail on
 // every node, every round, which halts the protocol. Restricting them to
 // admitting keeps the gate closed for anything new or changed while leaving
@@ -45,15 +46,15 @@ func VerifyChannelDefinitionsWithCache(codecs map[llotypes.ReportFormat]ReportCo
 // This is a local decision -- an oracle deciding what it is willing to vote for
 // -- not a consensus-critical one, so oracles running different versions of the
 // admission-only checks disagree only about what they vote for.
-func VerifyChannelDefinitionsForAdmission(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, admitting map[llotypes.ChannelID]struct{}) error {
-	return verifyChannelDefinitions(codecs, channelDefs, admitting, nil)
+func VerifyChannelDefinitionsForAdmission(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, admitting map[llotypes.ChannelID]struct{}, agreedNanoseconds uint64) error {
+	return verifyChannelDefinitions(codecs, channelDefs, admitting, agreedNanoseconds, nil)
 }
 
 // VerifyChannelDefinitionsForAdmissionWithCache is
 // VerifyChannelDefinitionsForAdmission, memoizing the per-definition checks in
 // cache. A nil cache memoizes nothing.
-func VerifyChannelDefinitionsForAdmissionWithCache(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, admitting map[llotypes.ChannelID]struct{}, cache *ChannelAnalysisCache) error {
-	return verifyChannelDefinitions(codecs, channelDefs, admitting, cache)
+func VerifyChannelDefinitionsForAdmissionWithCache(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, admitting map[llotypes.ChannelID]struct{}, agreedNanoseconds uint64, cache *ChannelAnalysisCache) error {
+	return verifyChannelDefinitions(codecs, channelDefs, admitting, agreedNanoseconds, cache)
 }
 
 // ChangedChannelIDs returns the IDs of the channels desired holds that current
@@ -148,7 +149,7 @@ func UnverifiableChannelIDsWithCache(codecs map[llotypes.ReportFormat]ReportCode
 //
 // The per-definition checks are memoized in cache. A nil cache memoizes
 // nothing.
-func InadmissibleChannelIDsWithCache(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, admitting map[llotypes.ChannelID]struct{}, cache *ChannelAnalysisCache) (map[llotypes.ChannelID]struct{}, error) {
+func InadmissibleChannelIDsWithCache(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, admitting map[llotypes.ChannelID]struct{}, agreedNanoseconds uint64, cache *ChannelAnalysisCache) (map[llotypes.ChannelID]struct{}, error) {
 	// With nothing being admitted no channel can be implicated and no
 	// admission-only finding applies, which leaves only the whole-set baseline
 	// finding. This is the steady state of the v31 Observation.
@@ -159,7 +160,7 @@ func InadmissibleChannelIDsWithCache(codecs map[llotypes.ReportFormat]ReportCode
 		return map[llotypes.ChannelID]struct{}{}, nil
 	}
 
-	res := analyzeChannelDefinitions(codecs, channelDefs, cache)
+	res := analyzeChannelDefinitions(codecs, channelDefs, agreedNanoseconds, cache)
 	if res.wholeSetErr != nil {
 		return nil, res.wholeSetErr
 	}
@@ -253,13 +254,13 @@ func (r verifyResult) err(admitting map[llotypes.ChannelID]struct{}) error {
 	return nil
 }
 
-func verifyChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, admitting map[llotypes.ChannelID]struct{}, cache *ChannelAnalysisCache) error {
+func verifyChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, admitting map[llotypes.ChannelID]struct{}, agreedNanoseconds uint64, cache *ChannelAnalysisCache) error {
 	// With nothing being admitted no admission-only finding applies, so the
 	// verdict is the baseline one. This is the steady state of Observation.
 	if len(admitting) == 0 {
 		return analyzeBaseline(codecs, channelDefs, cache).err(admitting)
 	}
-	return analyzeChannelDefinitions(codecs, channelDefs, cache).err(admitting)
+	return analyzeChannelDefinitions(codecs, channelDefs, agreedNanoseconds, cache).err(admitting)
 }
 
 // analyzeBaseline applies only the baseline checks of analyzeChannelDefinitions
@@ -337,7 +338,7 @@ func baselineChannelChecks(
 		base(fmt.Errorf("invalid ChannelDefinition with ID %d: %w", channelID, err))
 	}
 	if cd.ReportFormat == llotypes.ReportFormatHistoryBackfill {
-		if err := ValidateHistoryBackfillAgainstDefinitions(cd, channelDefs, 0); err != nil {
+		if err := ValidateHistoryBackfillAgainstDefinitions(cd, channelDefs); err != nil {
 			base(fmt.Errorf("invalid history backfill channel %d: %w", channelID, err))
 		}
 	}
@@ -348,8 +349,10 @@ func baselineChannelChecks(
 // need nothing but a single definition are taken from cache when it already
 // holds them for that exact definition (see ChannelAnalysisCache); everything
 // that involves more than one definition is computed here on every call, so
-// that a finding never depends on what was analyzed before.
-func analyzeChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, cache *ChannelAnalysisCache) (res verifyResult) {
+// that a finding never depends on what was analyzed before. agreedNanoseconds
+// is the reference for the history backfill rows (see
+// ValidateHistoryBackfillInPast).
+func analyzeChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, channelDefs llotypes.ChannelDefinitions, agreedNanoseconds uint64, cache *ChannelAnalysisCache) (res verifyResult) {
 	res.channelErrs = make(map[llotypes.ChannelID]error)
 	if res.wholeSetErr = tooManyChannels(channelDefs); res.wholeSetErr != nil {
 		return res
@@ -500,6 +503,9 @@ func analyzeChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, cha
 				admit(fmt.Errorf("invalid history backfill channel %d: %w", channelID, err), implicated...)
 			}
 			if err := ValidateHistoryBackfillValues(cd, channelDefs); err != nil {
+				admit(fmt.Errorf("invalid history backfill channel %d: %w", channelID, err), channelID)
+			}
+			if err := ValidateHistoryBackfillInPast(cd, channelDefs, agreedNanoseconds); err != nil {
 				admit(fmt.Errorf("invalid history backfill channel %d: %w", channelID, err), channelID)
 			}
 		}

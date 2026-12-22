@@ -248,8 +248,7 @@ func TargetChannelTimeResolution(target llotypes.ChannelDefinition) (TimeResolut
 }
 
 // ValidateHistoryBackfillAgainstDefinitions checks a single history_backfill definition against the full map.
-// If nowNanos > 0, observation timestamps (converted to nanoseconds) must be < nowNanos.
-func ValidateHistoryBackfillAgainstDefinitions(cd llotypes.ChannelDefinition, defs llotypes.ChannelDefinitions, nowNanos uint64) error {
+func ValidateHistoryBackfillAgainstDefinitions(cd llotypes.ChannelDefinition, defs llotypes.ChannelDefinitions) error {
 	opts, err := ParseHistoryBackfillOpts(cd.Opts)
 	if err != nil {
 		return err
@@ -276,12 +275,8 @@ func ValidateHistoryBackfillAgainstDefinitions(cd llotypes.ChannelDefinition, de
 		return err
 	}
 	for rawTS, streams := range opts.Observations {
-		tsNanos, ok := ObservationTimestampKeyToNanoseconds(rawTS, res)
-		if !ok {
+		if _, ok := ObservationTimestampKeyToNanoseconds(rawTS, res); !ok {
 			return fmt.Errorf("observation timestamp raw %d cannot be expressed in nanoseconds at the target channel's time resolution", rawTS)
-		}
-		if nowNanos > 0 && tsNanos >= nowNanos {
-			return fmt.Errorf("observation timestamp %d (raw %d) is not strictly in the past relative to reference time", tsNanos, rawTS)
 		}
 		if len(streams) != len(target.Streams) {
 			return fmt.Errorf("timestamp %d: expected %d stream values, got %d", rawTS, len(target.Streams), len(streams))
@@ -290,6 +285,47 @@ func ValidateHistoryBackfillAgainstDefinitions(cd llotypes.ChannelDefinition, de
 			if _, ok := streams[strm.StreamID]; !ok {
 				return fmt.Errorf("timestamp %d: missing stream %d", rawTS, strm.StreamID)
 			}
+		}
+	}
+	return nil
+}
+
+// ValidateHistoryBackfillInPast rejects a backfill channel with an observation
+// timestamp at or after agreedNanoseconds, the last observation timestamp the
+// DON agreed on. A zero agreedNanoseconds means no time was agreed yet, so no
+// timestamp is in the past and every row is rejected.
+//
+// Selection defers a row until the round's observation timestamp passes it, so
+// a future row is not rejected there. It is emitted once its time comes, with
+// values written before that time existed, as a signed report for an instant
+// the live channel also reports. Backfill is for history only, so such a row is
+// never admitted.
+//
+// This is an admission-only rule (see VerifyChannelDefinitionsForAdmission):
+// its verdict depends on the round, and a committed definition that passed it
+// keeps passing as the agreed timestamp moves forward.
+func ValidateHistoryBackfillInPast(cd llotypes.ChannelDefinition, defs llotypes.ChannelDefinitions, agreedNanoseconds uint64) error {
+	opts, err := ParseHistoryBackfillOpts(cd.Opts)
+	if err != nil {
+		return err
+	}
+	target, ok := defs[opts.TargetChannelID]
+	if !ok {
+		return nil // reported by ValidateHistoryBackfillAgainstDefinitions
+	}
+	res, err := TargetChannelTimeResolution(target)
+	if err != nil {
+		return nil // reported by ValidateHistoryBackfillAgainstDefinitions
+	}
+	// Sorted so that a definition with more than one future row always reports
+	// the same one.
+	for _, rawTS := range slices.Sorted(maps.Keys(opts.Observations)) {
+		tsNanos, ok := ObservationTimestampKeyToNanoseconds(rawTS, res)
+		if !ok {
+			continue // reported by ValidateHistoryBackfillAgainstDefinitions
+		}
+		if tsNanos >= agreedNanoseconds {
+			return fmt.Errorf("observation timestamp %d (raw %d) is not before the agreed observation timestamp %d", tsNanos, rawTS, agreedNanoseconds)
 		}
 	}
 	return nil

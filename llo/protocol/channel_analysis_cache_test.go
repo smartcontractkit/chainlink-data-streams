@@ -78,7 +78,7 @@ func Test_ChannelAnalysisCache(t *testing.T) {
 		cache := NewChannelAnalysisCache()
 
 		for i := 0; i < 5; i++ {
-			require.NoError(t, VerifyChannelDefinitionsForAdmissionWithCache(countingCodecs(codec), defs, map[llotypes.ChannelID]struct{}{1: {}}, cache))
+			require.NoError(t, VerifyChannelDefinitionsForAdmissionWithCache(countingCodecs(codec), defs, map[llotypes.ChannelID]struct{}{1: {}}, testAgreedNanoseconds, cache))
 			require.NoError(t, VerifyChannelDefinitionsWithCache(countingCodecs(codec), defs, cache))
 		}
 
@@ -266,7 +266,7 @@ func Test_ChannelAnalysisCache_SameFindings(t *testing.T) {
 			admitting := map[llotypes.ChannelID]struct{}{1: {}, 2: {}}
 
 			want := VerifyChannelDefinitions(codecs, tc.defs)
-			wantAdmission := VerifyChannelDefinitionsForAdmission(codecs, tc.defs, admitting)
+			wantAdmission := VerifyChannelDefinitionsForAdmission(codecs, tc.defs, admitting, testAgreedNanoseconds)
 			wantBad, wantSetErr := UnverifiableChannelIDs(codecs, tc.defs)
 
 			cache := NewChannelAnalysisCache()
@@ -275,7 +275,7 @@ func Test_ChannelAnalysisCache_SameFindings(t *testing.T) {
 			_, _ = UnverifiableChannelIDsWithCache(codecs, tc.defs, cache)
 
 			got := VerifyChannelDefinitionsWithCache(codecs, tc.defs, cache)
-			gotAdmission := VerifyChannelDefinitionsForAdmissionWithCache(codecs, tc.defs, admitting, cache)
+			gotAdmission := VerifyChannelDefinitionsForAdmissionWithCache(codecs, tc.defs, admitting, testAgreedNanoseconds, cache)
 			gotBad, gotSetErr := UnverifiableChannelIDsWithCache(codecs, tc.defs, cache)
 
 			requireSameError(t, want, got)

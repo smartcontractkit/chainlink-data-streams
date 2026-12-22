@@ -212,7 +212,7 @@ func verifyAdmittingAll(codecs map[llotypes.ReportFormat]ReportCodec, channelDef
 	for id := range channelDefs {
 		admitting[id] = struct{}{}
 	}
-	return VerifyChannelDefinitionsForAdmission(codecs, channelDefs, admitting)
+	return VerifyChannelDefinitionsForAdmission(codecs, channelDefs, admitting, testAgreedNanoseconds)
 }
 
 func Test_VerifyChannelDefinitions_CalculatedStreamCollisions(t *testing.T) {
@@ -286,7 +286,7 @@ func Test_VerifyChannelDefinitions_CalculatedStreamCollisions(t *testing.T) {
 			1: exprChannel(10, `{"abi":[{"expressionStreamID":100},{"expressionStreamID":0}]}`, 100),
 			2: exprChannel(11, `{"abi":[{"expressionStreamID":100}]}`, 100),
 		}
-		err := VerifyChannelDefinitionsForAdmission(codecs, channelDefs, map[llotypes.ChannelID]struct{}{2: {}})
+		err := VerifyChannelDefinitionsForAdmission(codecs, channelDefs, map[llotypes.ChannelID]struct{}{2: {}}, testAgreedNanoseconds)
 		require.EqualError(t, err, "ChannelDefinition with ID 2 declares calculated stream 100 already declared by channel 1")
 	})
 	t.Run("ignores tombstoned channels", func(t *testing.T) {
@@ -381,15 +381,15 @@ func Test_VerifyChannelDefinitions_AdmissionScope(t *testing.T) {
 		// Neither is being admitted, so verification passes and the oracles keep
 		// observing rather than halting.
 		require.NoError(t, VerifyChannelDefinitions(feedIDCodecs, colliding))
-		require.NoError(t, VerifyChannelDefinitionsForAdmission(feedIDCodecs, colliding, nil))
-		require.NoError(t, VerifyChannelDefinitionsForAdmission(feedIDCodecs, colliding, map[llotypes.ChannelID]struct{}{}))
+		require.NoError(t, VerifyChannelDefinitionsForAdmission(feedIDCodecs, colliding, nil, testAgreedNanoseconds))
+		require.NoError(t, VerifyChannelDefinitionsForAdmission(feedIDCodecs, colliding, map[llotypes.ChannelID]struct{}{}, testAgreedNanoseconds))
 	})
 	t.Run("a cross-definition finding is kept when either channel is admitted", func(t *testing.T) {
 		// The finding is reported against channel 2, the one seen second, so
 		// admitting only channel 1 must still keep it -- otherwise a new channel
 		// could squat the feed ID of a committed one with a higher ID.
 		for _, admitted := range []llotypes.ChannelID{1, 2} {
-			err := VerifyChannelDefinitionsForAdmission(feedIDCodecs, colliding, map[llotypes.ChannelID]struct{}{admitted: {}})
+			err := VerifyChannelDefinitionsForAdmission(feedIDCodecs, colliding, map[llotypes.ChannelID]struct{}{admitted: {}}, testAgreedNanoseconds)
 			require.EqualError(t, err, "ChannelDefinition with ID 2 has feed ID 0xab00000000000000000000000000000000000000000000000000000000000000 already used by channel 1")
 		}
 	})
@@ -397,7 +397,7 @@ func Test_VerifyChannelDefinitions_AdmissionScope(t *testing.T) {
 		codecs := map[llotypes.ReportFormat]ReportCodec{0: mockAdmissionCodec{}}
 		defs := llotypes.ChannelDefinitions{1: channel(), 2: channel()}
 		require.NoError(t, VerifyChannelDefinitions(codecs, defs))
-		err := VerifyChannelDefinitionsForAdmission(codecs, defs, map[llotypes.ChannelID]struct{}{2: {}})
+		err := VerifyChannelDefinitionsForAdmission(codecs, defs, map[llotypes.ChannelID]struct{}{2: {}}, testAgreedNanoseconds)
 		require.EqualError(t, err, "invalid ChannelDefinition with ID 2: admission rejected")
 	})
 	t.Run("baseline checks apply to committed definitions", func(t *testing.T) {
@@ -424,21 +424,21 @@ func Test_InadmissibleChannelIDs(t *testing.T) {
 		unknownAggregator := channel(2)
 		unknownAggregator.Streams[0].Aggregator = 99
 		defs := llotypes.ChannelDefinitions{1: channel(1), 2: unknownAggregator, 3: {}}
-		got, err := InadmissibleChannelIDsWithCache(codecs, defs, ids(1, 2, 3), nil)
+		got, err := InadmissibleChannelIDsWithCache(codecs, defs, ids(1, 2, 3), testAgreedNanoseconds, nil)
 		require.NoError(t, err)
 		require.Equal(t, ids(2, 3), got)
 	})
 	t.Run("leaves out findings against committed channels", func(t *testing.T) {
 		// Channel 1 fails a baseline check but is not being admitted.
 		defs := llotypes.ChannelDefinitions{1: {}, 2: channel(2)}
-		got, err := InadmissibleChannelIDsWithCache(codecs, defs, ids(2), nil)
+		got, err := InadmissibleChannelIDsWithCache(codecs, defs, ids(2), testAgreedNanoseconds, nil)
 		require.NoError(t, err)
 		require.Empty(t, got)
 	})
 	t.Run("a cross-definition finding implicates only the admitted side", func(t *testing.T) {
 		defs := llotypes.ChannelDefinitions{1: channel(1), 2: channel(1)}
 		for _, admitted := range []llotypes.ChannelID{1, 2} {
-			got, err := InadmissibleChannelIDsWithCache(feedIDCodecs, defs, ids(admitted), nil)
+			got, err := InadmissibleChannelIDsWithCache(feedIDCodecs, defs, ids(admitted), testAgreedNanoseconds, nil)
 			require.NoError(t, err)
 			require.Equal(t, ids(admitted), got)
 		}
@@ -450,11 +450,11 @@ func Test_InadmissibleChannelIDs(t *testing.T) {
 			cd.Opts = []byte(strings.Repeat("x", MaxChannelOptsBytes))
 			defs[llotypes.ChannelID(c+1)] = cd
 		}
-		got, err := InadmissibleChannelIDsWithCache(codecs, defs, ids(1), nil)
+		got, err := InadmissibleChannelIDsWithCache(codecs, defs, ids(1), testAgreedNanoseconds, nil)
 		require.Error(t, err)
 		require.Empty(t, got)
 
-		got, err = InadmissibleChannelIDsWithCache(codecs, defs, ids(), nil)
+		got, err = InadmissibleChannelIDsWithCache(codecs, defs, ids(), testAgreedNanoseconds, nil)
 		require.NoError(t, err)
 		require.Empty(t, got)
 	})
@@ -463,7 +463,7 @@ func Test_InadmissibleChannelIDs(t *testing.T) {
 		for c := range MaxOutcomeChannelDefinitionsLength + 1 {
 			defs[llotypes.ChannelID(c+1)] = channel(1)
 		}
-		_, err := InadmissibleChannelIDsWithCache(codecs, defs, ids(1), nil)
+		_, err := InadmissibleChannelIDsWithCache(codecs, defs, ids(1), testAgreedNanoseconds, nil)
 		require.EqualError(t, err, fmt.Sprintf("too many channels, got: %d/%d", MaxOutcomeChannelDefinitionsLength+1, MaxOutcomeChannelDefinitionsLength))
 	})
 }
@@ -632,8 +632,8 @@ func Test_VerifyChannelDefinitions_SizeBudgets(t *testing.T) {
 		// definitions that are already installed.
 		over := llotypes.ChannelDefinitions{1: channel(1, MaxChannelOptsBytes+1)}
 		require.NoError(t, VerifyChannelDefinitions(codecs, over))
-		require.NoError(t, VerifyChannelDefinitionsForAdmission(codecs, over, nil))
-		require.NoError(t, VerifyChannelDefinitionsForAdmission(codecs, over, map[llotypes.ChannelID]struct{}{}))
+		require.NoError(t, VerifyChannelDefinitionsForAdmission(codecs, over, nil, testAgreedNanoseconds))
+		require.NoError(t, VerifyChannelDefinitionsForAdmission(codecs, over, map[llotypes.ChannelID]struct{}{}, testAgreedNanoseconds))
 	})
 
 	t.Run("a whole-set finding applies to whatever is being admitted", func(t *testing.T) {
@@ -643,7 +643,7 @@ func Test_VerifyChannelDefinitions_SizeBudgets(t *testing.T) {
 		// left alone.
 		over := sharedStream(11, MaxTotalStreamEntries/10)
 		for _, admitted := range []llotypes.ChannelID{1, 11} {
-			err := VerifyChannelDefinitionsForAdmission(codecs, over, map[llotypes.ChannelID]struct{}{admitted: {}})
+			err := VerifyChannelDefinitionsForAdmission(codecs, over, map[llotypes.ChannelID]struct{}{admitted: {}}, testAgreedNanoseconds)
 			require.ErrorContains(t, err, "too many stream entries across all channels")
 		}
 	})
@@ -893,7 +893,7 @@ func Test_AnalyzeBaseline_MatchesFullAnalysis(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			full := analyzeChannelDefinitions(tc.codecs, tc.defs, nil)
+			full := analyzeChannelDefinitions(tc.codecs, tc.defs, testAgreedNanoseconds, nil)
 			baseline := analyzeBaseline(tc.codecs, tc.defs, nil)
 
 			require.Equal(t, tc.admissionOnly, len(full.admissionFindings) > 0)
@@ -939,7 +939,7 @@ func Test_AnalyzeBaseline_Cache(t *testing.T) {
 		require.Equal(t, []int64{2, 2, 2}, []int64{verifies, admissions, feedIDs})
 
 		// Admission and a read-only baseline both hit.
-		require.NoError(t, VerifyChannelDefinitionsForAdmissionWithCache(countingCodecs(codec), defs, map[llotypes.ChannelID]struct{}{1: {}}, cache))
+		require.NoError(t, VerifyChannelDefinitionsForAdmissionWithCache(countingCodecs(codec), defs, map[llotypes.ChannelID]struct{}{1: {}}, testAgreedNanoseconds, cache))
 		require.NoError(t, VerifyChannelDefinitionsWithCache(countingCodecs(codec), defs, cache.ReadOnly()))
 		verifies, admissions, feedIDs = codec.calls()
 		require.Equal(t, []int64{2, 2, 2}, []int64{verifies, admissions, feedIDs})
@@ -965,13 +965,13 @@ func Test_VerifyChannelDefinitionsForAdmission_NothingAdmitted(t *testing.T) {
 	codec := &countingReportCodec{admissionErr: errors.New("not admissible")}
 	defs := llotypes.ChannelDefinitions{1: cacheTestDef(`{"a":1}`)}
 
-	require.NoError(t, VerifyChannelDefinitionsForAdmission(countingCodecs(codec), defs, map[llotypes.ChannelID]struct{}{}))
-	require.NoError(t, VerifyChannelDefinitionsForAdmission(countingCodecs(codec), defs, nil))
+	require.NoError(t, VerifyChannelDefinitionsForAdmission(countingCodecs(codec), defs, map[llotypes.ChannelID]struct{}{}, testAgreedNanoseconds))
+	require.NoError(t, VerifyChannelDefinitionsForAdmission(countingCodecs(codec), defs, nil, testAgreedNanoseconds))
 	_, admissions, feedIDs := codec.calls()
 	require.Zero(t, admissions)
 	require.Zero(t, feedIDs)
 
-	require.EqualError(t, VerifyChannelDefinitionsForAdmission(countingCodecs(codec), defs, map[llotypes.ChannelID]struct{}{1: {}}),
+	require.EqualError(t, VerifyChannelDefinitionsForAdmission(countingCodecs(codec), defs, map[llotypes.ChannelID]struct{}{1: {}}, testAgreedNanoseconds),
 		"invalid ChannelDefinition with ID 1: not admissible")
 }
 
@@ -995,7 +995,7 @@ func Test_InadmissibleChannelIDs_NothingAdmitted(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			codecs := countingCodecs(tc.codec)
-			res := analyzeChannelDefinitions(codecs, tc.defs, nil)
+			res := analyzeChannelDefinitions(codecs, tc.defs, testAgreedNanoseconds, nil)
 			var wantIDs map[llotypes.ChannelID]struct{}
 			if res.wholeSetErr == nil {
 				wantIDs = map[llotypes.ChannelID]struct{}{}
@@ -1003,7 +1003,7 @@ func Test_InadmissibleChannelIDs_NothingAdmitted(t *testing.T) {
 			_, wantAdmissions, wantFeedIDs := tc.codec.calls()
 
 			for _, admitting := range []map[llotypes.ChannelID]struct{}{nil, {}} {
-				ids, err := InadmissibleChannelIDsWithCache(codecs, tc.defs, admitting, NewChannelAnalysisCache().ReadOnly())
+				ids, err := InadmissibleChannelIDsWithCache(codecs, tc.defs, admitting, testAgreedNanoseconds, NewChannelAnalysisCache().ReadOnly())
 				requireSameError(t, res.wholeSetErr, err)
 				require.Equal(t, wantIDs, ids)
 			}

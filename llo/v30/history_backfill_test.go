@@ -81,7 +81,7 @@ func TestValidateHistoryBackfillAgainstDefinitions_invalidTargetOpts(t *testing.
 			Opts:         []byte(`{"targetChannelId":2,"observations":{"1000":{"1":"1"}}}`),
 		},
 	}
-	err := protocol.ValidateHistoryBackfillAgainstDefinitions(defs[10], defs, 0)
+	err := protocol.ValidateHistoryBackfillAgainstDefinitions(defs[10], defs)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "target channel opts")
 }
