@@ -5,11 +5,16 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
 )
+
+// testAgreedNanoseconds is the agreed observation timestamp the admission
+// tests run at, later than every backfill row they install.
+const testAgreedNanoseconds uint64 = 2_000_000_000 * uint64(time.Second)
 
 func Test_ObservationTimestampKeyToNanoseconds_Overflow(t *testing.T) {
 	// Scaling wraps, and it wraps in the dangerous direction: callers compare
@@ -159,7 +164,7 @@ func Test_ValidateHistoryBackfillTarget(t *testing.T) {
 		defs := llotypes.ChannelDefinitions{1: backfill(1)}
 		codecs := map[llotypes.ReportFormat]ReportCodec{}
 		require.NoError(t, VerifyChannelDefinitions(codecs, defs))
-		err := VerifyChannelDefinitionsForAdmission(codecs, defs, map[llotypes.ChannelID]struct{}{1: {}})
+		err := VerifyChannelDefinitionsForAdmission(codecs, defs, map[llotypes.ChannelID]struct{}{1: {}}, testAgreedNanoseconds)
 		require.ErrorContains(t, err, "is itself a history_backfill channel")
 	})
 
@@ -169,7 +174,7 @@ func Test_ValidateHistoryBackfillTarget(t *testing.T) {
 	t.Run("admitting only the target is rejected", func(t *testing.T) {
 		defs := llotypes.ChannelDefinitions{1: backfill(2), 2: backfill(3), 3: reportable}
 		codecs := map[llotypes.ReportFormat]ReportCodec{}
-		err := VerifyChannelDefinitionsForAdmission(codecs, defs, map[llotypes.ChannelID]struct{}{2: {}})
+		err := VerifyChannelDefinitionsForAdmission(codecs, defs, map[llotypes.ChannelID]struct{}{2: {}}, testAgreedNanoseconds)
 		require.ErrorContains(t, err, "invalid history backfill channel 1: target channel 2 is itself a history_backfill channel")
 	})
 }
@@ -226,7 +231,72 @@ func Test_ValidateHistoryBackfillValues(t *testing.T) {
 		defs := llotypes.ChannelDefinitions{1: backfill(llotypes.AggregatorQuote, "Q{Bid: 3, Benchmark: 2, Ask: 1}"), 2: target(llotypes.AggregatorQuote)}
 		codecs := map[llotypes.ReportFormat]ReportCodec{}
 		require.NoError(t, VerifyChannelDefinitions(codecs, defs))
-		err := VerifyChannelDefinitionsForAdmission(codecs, defs, map[llotypes.ChannelID]struct{}{1: {}})
+		err := VerifyChannelDefinitionsForAdmission(codecs, defs, map[llotypes.ChannelID]struct{}{1: {}}, testAgreedNanoseconds)
 		require.ErrorContains(t, err, "quote violates bid <= benchmark <= ask")
+	})
+}
+
+func Test_ValidateHistoryBackfillInPast(t *testing.T) {
+	backfill := func(keys ...uint64) llotypes.ChannelDefinition {
+		rows := make([]string, 0, len(keys))
+		for _, k := range keys {
+			rows = append(rows, fmt.Sprintf(`"%d":{"1":"1"}`, k))
+		}
+		return llotypes.ChannelDefinition{
+			ReportFormat: llotypes.ReportFormatHistoryBackfill,
+			Streams:      []llotypes.Stream{{StreamID: 1, Aggregator: llotypes.AggregatorMedian}},
+			Opts:         llotypes.ChannelOpts(fmt.Sprintf(`{"targetChannelId":2,"observations":{%s}}`, strings.Join(rows, ","))),
+		}
+	}
+	target := llotypes.ChannelDefinition{
+		ReportFormat: llotypes.ReportFormatEVMPremiumLegacy,
+		Streams:      []llotypes.Stream{{StreamID: 1, Aggregator: llotypes.AggregatorMedian}},
+	}
+	// Keys of an EVMPremiumLegacy target are seconds.
+	const agreedSeconds = 1_700_000_000
+	agreed := uint64(agreedSeconds) * uint64(time.Second)
+
+	for _, tc := range []struct {
+		name    string
+		keys    []uint64
+		agreed  uint64
+		wantErr string
+	}{
+		{"rows before the agreed timestamp are accepted", []uint64{agreedSeconds - 2, agreedSeconds - 1}, agreed, ""},
+		{"a row at the agreed timestamp is rejected", []uint64{agreedSeconds - 1, agreedSeconds}, agreed, "raw 1700000000) is not before the agreed observation timestamp"},
+		{"a row after the agreed timestamp is rejected", []uint64{agreedSeconds - 1, agreedSeconds + 3600}, agreed, "raw 1700003600) is not before the agreed observation timestamp"},
+		{"the earliest future row is reported", []uint64{agreedSeconds + 2, agreedSeconds + 1}, agreed, "raw 1700000001)"},
+		{"every row is rejected before any time is agreed", []uint64{1}, 0, "raw 1) is not before the agreed observation timestamp 0"},
+		{"an unrepresentable key is left to the baseline", []uint64{math.MaxUint64}, agreed, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defs := llotypes.ChannelDefinitions{1: backfill(tc.keys...), 2: target}
+			err := ValidateHistoryBackfillInPast(defs[1], defs, tc.agreed)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+
+	t.Run("a missing target is left to ValidateHistoryBackfillAgainstDefinitions", func(t *testing.T) {
+		defs := llotypes.ChannelDefinitions{1: backfill(agreedSeconds + 1)}
+		require.NoError(t, ValidateHistoryBackfillInPast(defs[1], defs, agreed))
+	})
+
+	// The rule is admission-only: a committed future row is left to selection,
+	// which emits it once its time comes, but no new one is installable.
+	t.Run("committed definitions keep working", func(t *testing.T) {
+		defs := llotypes.ChannelDefinitions{1: backfill(agreedSeconds + 1), 2: target}
+		codecs := map[llotypes.ReportFormat]ReportCodec{}
+		require.NoError(t, VerifyChannelDefinitions(codecs, defs))
+		require.NoError(t, VerifyChannelDefinitionsForAdmission(codecs, defs, map[llotypes.ChannelID]struct{}{2: {}}, agreed))
+		err := VerifyChannelDefinitionsForAdmission(codecs, defs, map[llotypes.ChannelID]struct{}{1: {}}, agreed)
+		require.ErrorContains(t, err, "invalid history backfill channel 1: observation timestamp")
+
+		ids, err := InadmissibleChannelIDsWithCache(codecs, defs, map[llotypes.ChannelID]struct{}{1: {}, 2: {}}, agreed, nil)
+		require.NoError(t, err)
+		require.Equal(t, map[llotypes.ChannelID]struct{}{1: {}}, ids)
 	})
 }

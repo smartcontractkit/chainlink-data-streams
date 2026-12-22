@@ -392,7 +392,7 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 		obs.RemoveChannelIDs[channelID] = struct{}{}
 	}
 
-	admissible, skipped, err := admissibleChannelDefinitions(p.ReportCodecs, state.channelDefinitions, expectedChannelDefs, p.ChannelAnalysisCache)
+	admissible, skipped, err := admissibleChannelDefinitions(p.ReportCodecs, state.channelDefinitions, expectedChannelDefs, state.observationTimestampNs, p.ChannelAnalysisCache)
 	if len(skipped) > 0 {
 		p.Logger.Errorw("ChannelDefinitionCache.Definitions has inadmissible channels, not voting for them", "channelIDs", sortedChannelIDSet(skipped))
 	}
@@ -410,14 +410,16 @@ func (p *Plugin) voteOnChannels(obs *Observation, state *kvState) {
 // together with the channels it reverted. Only the channels being added or
 // changed are held to the admission-only checks; the ones already committed
 // are not, or a grandfathered channel would freeze channel voting entirely.
+// agreedNanoseconds is the committed observation timestamp, the reference
+// for history backfill rows.
 //
 // Reverting a channel can expose a finding against another one, such as a
 // history backfill channel whose target was reverted, so the result is
 // verified once more and rejected as a whole if it still fails. An error means
 // no update is admissible.
-func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed, expected llotypes.ChannelDefinitions, cache *protocol.ChannelAnalysisCache) (llotypes.ChannelDefinitions, map[llotypes.ChannelID]struct{}, error) {
+func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.ReportCodec, committed, expected llotypes.ChannelDefinitions, agreedNanoseconds uint64, cache *protocol.ChannelAnalysisCache) (llotypes.ChannelDefinitions, map[llotypes.ChannelID]struct{}, error) {
 	admitting := protocol.ChangedChannelIDs(committed, expected)
-	skipped, err := protocol.InadmissibleChannelIDsWithCache(codecs, expected, admitting, cache)
+	skipped, err := protocol.InadmissibleChannelIDsWithCache(codecs, expected, admitting, agreedNanoseconds, cache)
 	if err != nil || len(skipped) == 0 {
 		return expected, skipped, err
 	}
@@ -433,7 +435,7 @@ func admissibleChannelDefinitions(codecs map[llotypes.ReportFormat]protocol.Repo
 	}
 
 	admitting = protocol.ChangedChannelIDs(committed, admissible)
-	rest, err := protocol.InadmissibleChannelIDsWithCache(codecs, admissible, admitting, cache)
+	rest, err := protocol.InadmissibleChannelIDsWithCache(codecs, admissible, admitting, agreedNanoseconds, cache)
 	if err == nil && len(rest) > 0 {
 		err = fmt.Errorf("channels %v fail admission once channels %v are withheld", sortedChannelIDSet(rest), sortedChannelIDSet(skipped))
 	}

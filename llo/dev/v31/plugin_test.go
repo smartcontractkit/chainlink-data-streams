@@ -2252,6 +2252,22 @@ func Test_VoteOnChannels_WithholdsOnlyInadmissibleChannels(t *testing.T) {
 		require.Empty(t, obs.UpdateChannelDefinitions)
 		require.Equal(t, llotypes.ChannelDefinitions{1: unknownAggregator, 2: unknownAggregator}, desired)
 	})
+	t.Run("a backfill row at or after the committed timestamp is withheld", func(t *testing.T) {
+		backfill := func(seconds uint64) llotypes.ChannelDefinition {
+			return llotypes.ChannelDefinition{
+				ReportFormat: llotypes.ReportFormatHistoryBackfill,
+				Streams:      []llotypes.Stream{{StreamID: 100, Aggregator: llotypes.AggregatorMedian}},
+				Opts:         llotypes.ChannelOpts(fmt.Sprintf(`{"targetChannelId":1,"observations":{"%d":{"100":"1.5"}}}`, seconds)),
+			}
+		}
+		committed := llotypes.ChannelDefinitions{1: channel(100)}
+		desired := llotypes.ChannelDefinitions{1: channel(100), 2: backfill(9), 3: backfill(10)}
+		p := testPlugin(t)
+		p.ChannelDefinitionCache = &mockChannelDefinitionCache{defs: desired}
+		var obs Observation
+		p.voteOnChannels(&obs, &kvState{channelDefinitions: committed, observationTimestampNs: 10_000_000_000})
+		require.Equal(t, llotypes.ChannelDefinitions{2: backfill(9)}, obs.UpdateChannelDefinitions)
+	})
 }
 
 // Test_VoteOnChannels_NonReconcilingCacheRemovesOnlyTombstones covers a cache

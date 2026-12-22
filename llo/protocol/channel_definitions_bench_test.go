@@ -136,7 +136,7 @@ func BenchmarkObservationChannelVerification(b *testing.B) {
 				b.Fatal(err)
 			}
 			admitting := ChangedChannelIDs(committed, desired)
-			if err := VerifyChannelDefinitionsForAdmissionWithCache(codecs, desired, admitting, cache); err != nil {
+			if err := VerifyChannelDefinitionsForAdmissionWithCache(codecs, desired, admitting, testAgreedNanoseconds, cache); err != nil {
 				b.Fatal(err)
 			}
 		}

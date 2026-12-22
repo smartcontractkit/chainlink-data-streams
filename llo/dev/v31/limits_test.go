@@ -201,7 +201,7 @@ func TestLimits_DefinitionSetBudgetsAreAdmissionOnly(t *testing.T) {
 	require.NoError(t, protocol.VerifyChannelDefinitions(nil, oversizedOpts))
 
 	// Being admitted: refused, so it never becomes committed in the first place.
-	err := protocol.VerifyChannelDefinitionsForAdmission(nil, oversizedOpts, map[llotypes.ChannelID]struct{}{1: {}})
+	err := protocol.VerifyChannelDefinitionsForAdmission(nil, oversizedOpts, map[llotypes.ChannelID]struct{}{1: {}}, 0)
 	require.ErrorContains(t, err, "opts that are too long")
 
 	// The per-channel caps still do not bound total stream entries between
@@ -426,7 +426,7 @@ func TestLimits_ObservationWorstCaseFitsDeclared(t *testing.T) {
 	for id := range defs {
 		admitting[id] = struct{}{}
 	}
-	require.NoError(t, protocol.VerifyChannelDefinitionsForAdmission(nil, defs, admitting))
+	require.NoError(t, protocol.VerifyChannelDefinitionsForAdmission(nil, defs, admitting, 0))
 
 	// One admissible definition must always fit, or the first pending change
 	// could never be voted on.

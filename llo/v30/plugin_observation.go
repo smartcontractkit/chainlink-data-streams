@@ -87,7 +87,7 @@ func (p *Plugin) observation(ctx context.Context, outctx ocr3types.OutcomeContex
 			// to the admission-only checks; the ones already committed are not,
 			// or a grandfathered channel would freeze channel voting entirely.
 			admitting := protocol.ChangedChannelIDs(previousOutcome.ChannelDefinitions, expectedChannelDefs)
-			if err = protocol.VerifyChannelDefinitionsForAdmissionWithCache(p.ReportCodecs, expectedChannelDefs, admitting, p.ChannelAnalysisCache); err != nil {
+			if err = protocol.VerifyChannelDefinitionsForAdmissionWithCache(p.ReportCodecs, expectedChannelDefs, admitting, previousOutcome.ObservationTimestampNanoseconds, p.ChannelAnalysisCache); err != nil {
 				// If channel definitions is invalid, do not error out but instead
 				// don't vote on any new channels.
 				//
