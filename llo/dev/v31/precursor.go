@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 
@@ -48,6 +49,14 @@ type precursor struct {
 	// report on its own and only carries them, so that its precursors match
 	// those of oracles that bundle.
 	SigningFamilies []llotypes.ReportFormat
+	// RetiredHistoryBackfill maps the channels with a watermark that were
+	// history backfills when the instance retired to their targets. Only a
+	// retired precursor sets it: the retirement report hands it over, and
+	// Reports has no other way to know the channels once retired.
+	RetiredHistoryBackfill map[llotypes.ChannelID]llotypes.ChannelID
+	// backfillWatermarks maps the round's backfill watermarks to their
+	// targets, for the hot state record. It isn't encoded.
+	backfillWatermarks map[llotypes.ChannelID]llotypes.ChannelID
 }
 
 // encodePrecursor marshals and frames the precursor. libocr digests these
@@ -147,6 +156,11 @@ func marshalPrecursor(p precursor) (channelState, raw []byte, err error) {
 	}
 	slices.Sort(pb.SigningFamilies)
 
+	pb.RetiredHistoryBackfillChannelIDs = slices.Sorted(maps.Keys(p.RetiredHistoryBackfill))
+	for _, id := range pb.RetiredHistoryBackfillChannelIDs {
+		pb.RetiredHistoryBackfillTargets = append(pb.RetiredHistoryBackfillTargets, p.RetiredHistoryBackfill[id])
+	}
+
 	if raw, err = deterministicMarshal.Marshal(pb); err != nil {
 		return nil, nil, fmt.Errorf("marshal precursor: %w", err)
 	}
@@ -220,6 +234,21 @@ func decodePrecursor(b ocr3_1types.ReportsPlusPrecursor) (precursor, error) {
 			return precursor{}, fmt.Errorf("signing families not strictly ascending at index %d", i)
 		}
 		p.SigningFamilies = append(p.SigningFamilies, llotypes.ReportFormat(family))
+	}
+	if len(pb.RetiredHistoryBackfillTargets) != len(pb.RetiredHistoryBackfillChannelIDs) {
+		return precursor{}, fmt.Errorf("%d retired history backfill channels and %d targets", len(pb.RetiredHistoryBackfillChannelIDs), len(pb.RetiredHistoryBackfillTargets))
+	}
+	for i, id := range pb.RetiredHistoryBackfillChannelIDs {
+		if i > 0 && id <= pb.RetiredHistoryBackfillChannelIDs[i-1] {
+			return precursor{}, fmt.Errorf("retired history backfill channel IDs not strictly ascending at index %d", i)
+		}
+		if _, ok := p.ValidAfterNanoseconds[id]; !ok {
+			return precursor{}, fmt.Errorf("retired history backfill channel %d has no watermark", id)
+		}
+		if p.RetiredHistoryBackfill == nil {
+			p.RetiredHistoryBackfill = make(map[llotypes.ChannelID]llotypes.ChannelID, len(pb.RetiredHistoryBackfillChannelIDs))
+		}
+		p.RetiredHistoryBackfill[id] = pb.RetiredHistoryBackfillTargets[i]
 	}
 	return p, nil
 }

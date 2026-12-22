@@ -482,30 +482,31 @@ func Test_StateTransition_ChannelRemoval(t *testing.T) {
 	require.NoError(t, err)
 	_, err = p.StateTransition(ctx, 2, ocrtypes.AttributedQuery{}, addChannelRound(t, 1000, 1, jsonChannel()), kv, testBlobs)
 	require.NoError(t, err)
-	require.Contains(t, kvChannelDefs(t, kv), llotypes.ChannelID(1))
+	tombstone := jsonChannel()
+	tombstone.Tombstone = true
+	_, err = p.StateTransition(ctx, 3, ocrtypes.AttributedQuery{}, addChannelRound(t, 2000, 1, tombstone), kv, testBlobs)
+	require.NoError(t, err)
+	require.True(t, kvChannelDefs(t, kv)[1].Tombstone)
 
-	// Round 3: four oracles vote to remove channel 1.
-	removeObs := Observation{ObservationTimestampNanoseconds: 2000, RemoveChannelIDs: map[llotypes.ChannelID]struct{}{1: {}}}
+	// Round 4: the tombstone is in effect, and four oracles vote to remove it.
+	// The definition leaves the persisted (pending) set, and the watermark goes
+	// with it: the tombstone doesn't report this round either way.
+	removeObs := Observation{ObservationTimestampNanoseconds: 3000, RemoveChannelIDs: map[llotypes.ChannelID]struct{}{1: {}}}
 	removeAOs := make([]ocrtypes.AttributedObservation, 0, 4)
 	for i := 0; i < 4; i++ {
 		removeAOs = append(removeAOs, ao(i, mustEncodeObs(t, removeObs)))
 	}
-	_, err = p.StateTransition(ctx, 3, ocrtypes.AttributedQuery{}, removeAOs, kv, testBlobs)
+	_, err = p.StateTransition(ctx, 4, ocrtypes.AttributedQuery{}, removeAOs, kv, testBlobs)
 	require.NoError(t, err)
-
-	// The removal is deferred: the definition is already out of the persisted
-	// (pending) set, but the channel was still in effect for round 3, so its
-	// round-3 state is still present.
 	require.Empty(t, kvChannelDefs(t, kv))
-	require.Contains(t, kvHotState(t, kv).validAfterNanoseconds, llotypes.ChannelID(1))
+	require.NotContains(t, kvHotState(t, kv).validAfterNanoseconds, llotypes.ChannelID(1))
 
-	// Round 4: the removal takes effect and the channel's state is dropped.
-	nextObs := Observation{ObservationTimestampNanoseconds: 3000}
+	nextObs := Observation{ObservationTimestampNanoseconds: 4000}
 	nextAOs := make([]ocrtypes.AttributedObservation, 0, 4)
 	for i := 0; i < 4; i++ {
 		nextAOs = append(nextAOs, ao(i, mustEncodeObs(t, nextObs)))
 	}
-	_, err = p.StateTransition(ctx, 4, ocrtypes.AttributedQuery{}, nextAOs, kv, testBlobs)
+	_, err = p.StateTransition(ctx, 5, ocrtypes.AttributedQuery{}, nextAOs, kv, testBlobs)
 	require.NoError(t, err)
 
 	require.Empty(t, kvChannelDefs(t, kv))
@@ -520,7 +521,7 @@ func Test_StateTransition_Promotion(t *testing.T) {
 	predecessor := ocrtypes.ConfigDigest{0xAB}
 	p.PredecessorConfigDigest = &predecessor
 	p.PredecessorRetirementReportCache = &mockPredecessorRetirementReportCache{
-		report: protocol.RetirementReport{ValidAfterNanoseconds: map[llotypes.ChannelID]uint64{1: 500}},
+		report: protocol.RetirementReport{ValidAfterNanoseconds: map[llotypes.ChannelID]uint64{1: 500}, HistoryBackfill: map[llotypes.ChannelID]llotypes.ChannelID{}},
 	}
 	kv := newMemKV()
 	boot := []ocrtypes.AttributedObservation{ao(0, nil), ao(1, nil), ao(2, nil)}
@@ -557,7 +558,7 @@ func Test_StateTransition_Promotion_BoundsPromotedValidAfter(t *testing.T) {
 		report: protocol.RetirementReport{ValidAfterNanoseconds: map[llotypes.ChannelID]uint64{
 			1: promotionTs + maxConsensusClockLead,
 			2: promotionTs + maxConsensusClockLead + 1,
-		}},
+		}, HistoryBackfill: map[llotypes.ChannelID]llotypes.ChannelID{}},
 	}
 	kv := newMemKV()
 
@@ -660,7 +661,7 @@ func Test_ValidateObservation_Errors(t *testing.T) {
 func Test_StateTransition_Retirement(t *testing.T) {
 	ctx := tests.Context(t)
 	p := testPlugin(t)
-	p.RetirementReportCodec = protocol.StandardRetirementReportCodec{}
+	p.RetirementReportCodec = protocol.CompactRetirementReportCodec{}
 	kv := newMemKV()
 
 	_, err := p.StateTransition(ctx, 1, ocrtypes.AttributedQuery{}, []ocrtypes.AttributedObservation{ao(0, nil), ao(1, nil), ao(2, nil)}, kv, testBlobs)
@@ -693,7 +694,7 @@ func Test_StateTransition_Retirement(t *testing.T) {
 func Test_StateTransition_RetiredRoundsAreFrozen(t *testing.T) {
 	ctx := tests.Context(t)
 	p := testPlugin(t)
-	p.RetirementReportCodec = protocol.StandardRetirementReportCodec{}
+	p.RetirementReportCodec = protocol.CompactRetirementReportCodec{}
 	kv := newMemKV()
 
 	_, err := p.StateTransition(ctx, 1, ocrtypes.AttributedQuery{}, []ocrtypes.AttributedObservation{ao(0, nil), ao(1, nil), ao(2, nil)}, kv, testBlobs)
@@ -716,7 +717,7 @@ func Test_StateTransition_RetiredRoundsAreFrozen(t *testing.T) {
 
 	frozen := maps.Clone(kv.m)
 	restarted := testPlugin(t)
-	restarted.RetirementReportCodec = protocol.StandardRetirementReportCodec{}
+	restarted.RetirementReportCodec = protocol.CompactRetirementReportCodec{}
 
 	for seqNr, plugin := range map[uint64]*Plugin{4: p, 5: restarted} {
 		// A retired oracle observes nothing, and accepts any observation.
