@@ -72,3 +72,19 @@ func Test_Fees(t *testing.T) {
 		assert.Equal(t, big.NewInt(0), fee)
 	})
 }
+
+func Test_verifyBaseUSDFee(t *testing.T) {
+	for _, fee := range []string{"0", "0.70", "1e40", "1e-40", "6277101735386680763835789423207666416102355444464034512895e40"} {
+		require.NoError(t, verifyBaseUSDFee(decimal.RequireFromString(fee)), fee)
+	}
+}
+
+// BenchmarkCalculateFee_LargestBaseUSDFee measures a fee at the bounds
+// verifyBaseUSDFee allows.
+func BenchmarkCalculateFee_LargestBaseUSDFee(b *testing.B) {
+	price := decimal.RequireFromString("1e-40")
+	fee := decimal.RequireFromString("6277101735386680763835789423207666416102355444464034512895e40")
+	for b.Loop() {
+		CalculateFee(price, fee)
+	}
+}

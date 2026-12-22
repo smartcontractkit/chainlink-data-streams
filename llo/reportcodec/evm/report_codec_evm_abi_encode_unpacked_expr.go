@@ -99,8 +99,8 @@ func (r ReportCodecEVMABIEncodeUnpackedExpr) Verify(cd llotypes.ChannelDefinitio
 	if err := opts.Decode(cd.Opts); err != nil {
 		return fmt.Errorf("invalid Opts, got: %q; %w", cd.Opts, err)
 	}
-	if opts.BaseUSDFee.IsNegative() {
-		return errors.New("baseUSDFee must be non-negative")
+	if err := verifyBaseUSDFee(opts.BaseUSDFee); err != nil {
+		return err
 	}
 	if opts.FeedID == (common.Hash{}) {
 		return errors.New("feedID must not be zero")
