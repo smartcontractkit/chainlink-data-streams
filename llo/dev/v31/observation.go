@@ -80,6 +80,14 @@ const maxObservationBlobHandles = 4
 // TestLimits_ObservationWorstCaseFitsDeclared checks the combined size.
 const maxObservationUpdateChannelDefinitionsBytes = 320 << 10
 
+// maxObservationVoteOptsBytes bounds the opts an observation's votes carry, as
+// they read back. Decoding, keying and verifying a vote cost by the byte of
+// those opts, and packed opts can read back as 15 times their size, so the
+// packed byte budget alone would let a vote cost several times what one of
+// wide definitions does. Honest votes rarely come near it: opts that pass
+// admission read back as at most about 5 times their packed size.
+const maxObservationVoteOptsBytes = 2 << 20
+
 // The byte limit alone allows thousands of small votes, which cost more to
 // check per byte than large ones. At 1,024 the costliest observation of small
 // or invalid votes takes about a third of the instructions of one the byte
@@ -120,7 +128,7 @@ func encodeObservation(obs Observation, handles [][]byte) (ocrtypes.Observation,
 	if len(obs.UpdateChannelDefinitions) > 0 {
 		main.UpdateChannelDefinitions = make(map[uint32]*protocol.LLOChannelDefinitionProto, len(obs.UpdateChannelDefinitions))
 		for id, cd := range obs.UpdateChannelDefinitions {
-			main.UpdateChannelDefinitions[id] = protocol.ChannelDefinitionToProto(cd)
+			main.UpdateChannelDefinitions[id] = protocol.ChannelDefinitionToPackedProto(cd)
 		}
 	}
 
@@ -536,11 +544,27 @@ func observationFromProto(main *protocol.LLOObservationProto) (Observation, erro
 	}
 	if len(main.UpdateChannelDefinitions) > 0 {
 		obs.UpdateChannelDefinitions = make(llotypes.ChannelDefinitions, len(main.UpdateChannelDefinitions))
+		optsBytes := 0
 		for id, pb := range main.UpdateChannelDefinitions {
 			if pb == nil {
 				return Observation{}, fmt.Errorf("nil channel definition for channel %d", id)
 			}
-			obs.UpdateChannelDefinitions[id] = protocol.ChannelDefinitionFromProto(pb)
+			// An honest oracle votes only definitions that passed admission,
+			// which holds opts to MaxChannelOptsBytes as they read back, and
+			// packed opts are shorter than that. Longer opts are refused
+			// before anything decodes them: a number in opts takes time
+			// quadratic in its length to parse.
+			if n := max(len(pb.Opts), len(pb.PackedOpts)); n > protocol.MaxChannelOptsBytes {
+				return Observation{}, fmt.Errorf("channel definition for channel %d has %d bytes of opts (max %d)", id, n, protocol.MaxChannelOptsBytes)
+			}
+			cd, err := protocol.ChannelDefinitionFromPackedProto(pb)
+			if err != nil {
+				return Observation{}, fmt.Errorf("channel definition for channel %d: %w", id, err)
+			}
+			if optsBytes += len(cd.Opts); optsBytes > maxObservationVoteOptsBytes {
+				return Observation{}, fmt.Errorf("observation votes more than %d bytes of opts", maxObservationVoteOptsBytes)
+			}
+			obs.UpdateChannelDefinitions[id] = cd
 		}
 	}
 	// v31 carries stream values exclusively in blobs. A conforming encoder never

@@ -2,6 +2,7 @@ package llo
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -9,6 +10,8 @@ import (
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
 	"github.com/smartcontractkit/chainlink-common/pkg/utils/tests"
 	ocrtypes "github.com/smartcontractkit/libocr/offchainreporting2plus/types"
+
+	protocol "github.com/smartcontractkit/chainlink-data-streams/llo/protocol"
 )
 
 // Test_VoteVerdicts_MatchVerification checks that a remembered verdict is the
@@ -71,11 +74,7 @@ func Test_VoteVerdictKey(t *testing.T) {
 	a := jsonChannel()
 	b := jsonChannel()
 	b.Streams = []llotypes.Stream{{StreamID: 101, Aggregator: llotypes.AggregatorMedian}}
-	key := func(seqNr uint64, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions) voteVerdictKey {
-		k, err := voteVerdictKeyFor(seqNr, removals, updates)
-		require.NoError(t, err)
-		return k
-	}
+	key := voteVerdictKeyFor
 	base := key(7, map[llotypes.ChannelID]struct{}{4: {}, 3: {}}, llotypes.ChannelDefinitions{1: a, 2: b})
 	require.Equal(t, base, key(7, map[llotypes.ChannelID]struct{}{3: {}, 4: {}}, llotypes.ChannelDefinitions{2: b, 1: a}))
 	require.NotEqual(t, base, key(8, map[llotypes.ChannelID]struct{}{3: {}, 4: {}}, llotypes.ChannelDefinitions{1: a, 2: b}))
@@ -83,6 +82,33 @@ func Test_VoteVerdictKey(t *testing.T) {
 	require.NotEqual(t, base, key(7, map[llotypes.ChannelID]struct{}{3: {}, 4: {}}, llotypes.ChannelDefinitions{1: b, 2: a}))
 	// A removal and an update of the same IDs must not collide.
 	require.NotEqual(t, key(7, map[llotypes.ChannelID]struct{}{1: {}}, nil), key(7, nil, llotypes.ChannelDefinitions{1: a}))
+
+	// Every field Equals compares changes the key.
+	for name, change := range map[string]func(*llotypes.ChannelDefinition){
+		"ReportFormat":           func(cd *llotypes.ChannelDefinition) { cd.ReportFormat++ },
+		"Source":                 func(cd *llotypes.ChannelDefinition) { cd.Source++ },
+		"Tombstone":              func(cd *llotypes.ChannelDefinition) { cd.Tombstone = !cd.Tombstone },
+		"DisableNilStreamValues": func(cd *llotypes.ChannelDefinition) { cd.DisableNilStreamValues = !cd.DisableNilStreamValues },
+		"SigningScheme":          func(cd *llotypes.ChannelDefinition) { cd.SigningScheme += "x" },
+		"StreamID":               func(cd *llotypes.ChannelDefinition) { cd.Streams[0].StreamID++ },
+		"Aggregator":             func(cd *llotypes.ChannelDefinition) { cd.Streams[0].Aggregator++ },
+		"Streams":                func(cd *llotypes.ChannelDefinition) { cd.Streams = append(cd.Streams, cd.Streams[0]) },
+		"Opts":                   func(cd *llotypes.ChannelDefinition) { cd.Opts = append(cd.Opts, ' ') },
+	} {
+		changed := a
+		changed.Streams = slices.Clone(a.Streams)
+		change(&changed)
+		require.False(t, a.Equals(changed), name)
+		require.NotEqual(t, key(7, nil, llotypes.ChannelDefinitions{1: a}), key(7, nil, llotypes.ChannelDefinitions{1: changed}), name)
+	}
+
+	// Opts that pack but are not canonical read the same once stored, but are
+	// not the same vote.
+	raw := evmABIChannel(1)
+	canonical := raw
+	canonical.Opts = protocol.CanonicalOpts(raw.ReportFormat, raw.Opts)
+	require.NotEqual(t, string(raw.Opts), string(canonical.Opts))
+	require.NotEqual(t, key(7, nil, llotypes.ChannelDefinitions{1: raw}), key(7, nil, llotypes.ChannelDefinitions{1: canonical}))
 }
 
 func Test_VoteVerdicts_Bounded(t *testing.T) {

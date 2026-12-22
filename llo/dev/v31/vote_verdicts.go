@@ -3,7 +3,6 @@ package llo
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"fmt"
 	"slices"
 	"sync"
 
@@ -66,37 +65,63 @@ func (v *voteVerdicts) put(key voteVerdictKey, err error) {
 }
 
 // voteVerdictKeyFor hashes the channel vote in a canonical form, with channel
-// IDs sorted and each update in its deterministic proto encoding. A vote
-// therefore hashes the same whatever order its maps had on the wire.
-func voteVerdictKeyFor(channelStateSeqNr uint64, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions) (voteVerdictKey, error) {
+// IDs sorted, so a vote hashes the same whatever order its maps had on the
+// wire. Every field ChannelDefinition.Equals compares is written, the variable
+// ones length-prefixed, so two votes share a key only if they are the same
+// vote. Opts already in canonical form are written packed, which is a third of
+// the bytes to hash for an EVM ABI channel. Others are written as they are,
+// under another tag: opts that pack but are not canonical, which only a faulty
+// oracle sends, must not share a key, or a verdict on them could be served for
+// the canonical vote.
+func voteVerdictKeyFor(channelStateSeqNr uint64, removals map[llotypes.ChannelID]struct{}, updates llotypes.ChannelDefinitions) voteVerdictKey {
 	h := sha256.New()
-	var buf [8]byte
 	ids := maps.Keys(removals)
 	slices.Sort(ids)
-	binary.BigEndian.PutUint64(buf[:], uint64(len(ids)))
-	h.Write(buf[:])
+	b := binary.BigEndian.AppendUint64(nil, uint64(len(ids)))
 	for _, id := range ids {
-		binary.BigEndian.PutUint32(buf[:4], id)
-		h.Write(buf[:4])
+		b = binary.BigEndian.AppendUint32(b, id)
 	}
 	ids = maps.Keys(updates)
 	slices.Sort(ids)
-	binary.BigEndian.PutUint64(buf[:], uint64(len(ids)))
-	h.Write(buf[:])
-	var b []byte
+	b = binary.BigEndian.AppendUint64(b, uint64(len(ids)))
+	h.Write(b)
 	for _, id := range ids {
-		var err error
-		b, err = deterministicMarshal.MarshalAppend(b[:0], protocol.ChannelDefinitionToProto(updates[id]))
-		if err != nil {
-			return voteVerdictKey{}, fmt.Errorf("marshal channel definition %d: %w", id, err)
-		}
-		binary.BigEndian.PutUint32(buf[:4], id)
-		h.Write(buf[:4])
-		binary.BigEndian.PutUint64(buf[:], uint64(len(b)))
-		h.Write(buf[:])
-		h.Write(b)
+		h.Write(appendVoteKeyEntry(b[:0], id, updates[id]))
 	}
 	key := voteVerdictKey{channelStateSeqNr: channelStateSeqNr}
 	h.Sum(key.vote[:0])
-	return key, nil
+	return key
+}
+
+const (
+	voteKeyOptsAsIs   = 0
+	voteKeyOptsPacked = 1
+)
+
+func appendVoteKeyEntry(b []byte, id llotypes.ChannelID, cd llotypes.ChannelDefinition) []byte {
+	b = binary.BigEndian.AppendUint32(b, id)
+	b = binary.BigEndian.AppendUint32(b, uint32(cd.ReportFormat))
+	b = binary.BigEndian.AppendUint32(b, cd.Source)
+	var flags byte
+	if cd.Tombstone {
+		flags |= 1
+	}
+	if cd.DisableNilStreamValues {
+		flags |= 2
+	}
+	b = append(b, flags)
+	b = binary.AppendUvarint(b, uint64(len(cd.SigningScheme)))
+	b = append(b, cd.SigningScheme...)
+	b = binary.AppendUvarint(b, uint64(len(cd.Streams)))
+	for _, s := range cd.Streams {
+		b = binary.BigEndian.AppendUint32(b, s.StreamID)
+		b = binary.BigEndian.AppendUint32(b, uint32(s.Aggregator))
+	}
+	opts, tag := []byte(cd.Opts), byte(voteKeyOptsAsIs)
+	if packed, ok := protocol.PackCanonicalOpts(cd.ReportFormat, cd.Opts); ok {
+		opts, tag = packed, voteKeyOptsPacked
+	}
+	b = append(b, tag)
+	b = binary.AppendUvarint(b, uint64(len(opts)))
+	return append(b, opts...)
 }

@@ -3,6 +3,7 @@ package llo
 import (
 	"math"
 	"math/big"
+	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -239,4 +240,74 @@ func TestPrecursorDefinitions_CopiesChannelState(t *testing.T) {
 	require.NoError(t, err)
 	clear(b)
 	require.Equal(t, want, gen.Record())
+}
+
+// The reported list encodes to the bytes of a precursor whose StreamAggregates
+// hold just the reportable channels' values, whichever columns and protos they
+// land in.
+func TestPrecursor_ReportedEncodesAsMap(t *testing.T) {
+	const observedAt = 1_700_000_000_000_000_000
+	rng := rand.New(rand.NewPCG(5, 6))
+	aggs := []llotypes.Aggregator{llotypes.AggregatorMedian, llotypes.AggregatorMode, llotypes.AggregatorQuote}
+	value := func(agg llotypes.Aggregator) protocol.StreamValue {
+		switch {
+		case agg == llotypes.AggregatorQuote:
+			return &protocol.Quote{Bid: decimal.New(rng.Int64N(1e9), -8), Benchmark: decimal.New(rng.Int64N(1e9), -8), Ask: decimal.New(rng.Int64N(1e9), -8)}
+		case rng.IntN(20) == 0:
+			return protocol.ToDecimal(negativeZero(-8))
+		case rng.IntN(20) == 0:
+			return protocol.ToDecimal(decimal.New(1, protocol.MaxDecimalExponent+1))
+		}
+		return protocol.ToDecimal(decimal.New(rng.Int64N(1e12)-5e11, -8))
+	}
+	for range 50 {
+		p := precursor{
+			ObservationTimestampNanoseconds: observedAt,
+			ChannelDefinitions:              llotypes.ChannelDefinitions{},
+			StreamAggregates:                protocol.StreamAggregates{},
+		}
+		for sid := llotypes.StreamID(1); sid <= 60; sid++ {
+			p.StreamAggregates[sid] = map[llotypes.Aggregator]protocol.StreamValue{}
+			for _, agg := range aggs {
+				if rng.IntN(2) == 0 {
+					p.StreamAggregates[sid][agg] = value(agg)
+				}
+			}
+		}
+		for cid := llotypes.ChannelID(1); cid <= 40; cid++ {
+			cd := llotypes.ChannelDefinition{ReportFormat: llotypes.ReportFormatJSON}
+			for range 1 + rng.IntN(3) {
+				sid := llotypes.StreamID(1 + rng.IntN(60))
+				for agg := range p.StreamAggregates[sid] {
+					cd.Streams = append(cd.Streams, llotypes.Stream{StreamID: sid, Aggregator: agg})
+					break
+				}
+			}
+			p.ChannelDefinitions[cid] = cd
+			if rng.IntN(3) > 0 {
+				p.ReportableChannelIDs = append(p.ReportableChannelIDs, cid)
+			}
+		}
+
+		want := protocol.StreamAggregates{}
+		for _, cid := range p.ReportableChannelIDs {
+			for _, strm := range p.ChannelDefinitions[cid].Streams {
+				if want[strm.StreamID] == nil {
+					want[strm.StreamID] = map[llotypes.Aggregator]protocol.StreamValue{}
+				}
+				want[strm.StreamID][strm.Aggregator] = p.StreamAggregates[strm.StreamID][strm.Aggregator]
+			}
+		}
+		p.reported = p.reportedAggregates(nil)
+		p.ChannelDefinitions = nil
+		_, got, err := marshalPrecursor(p)
+		require.NoError(t, err)
+
+		p.reported = nil
+		p.StreamAggregates = want
+		_, expected, err := marshalPrecursor(p)
+		require.NoError(t, err)
+		require.Equal(t, expected, got)
+		requirePrecursorRoundTrip(t, p)
+	}
 }

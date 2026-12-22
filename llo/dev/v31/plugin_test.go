@@ -1740,6 +1740,12 @@ func Test_DecodeObservation_ChannelVoteBounds(t *testing.T) {
 	}{
 		{"RemoveChannelIDs", &protocol.LLOObservationProto{UnixTimestampNanoseconds: 1, RemoveChannelIDs: removals}, "removes too many channels"},
 		{"UpdateChannelDefinitions", &protocol.LLOObservationProto{UnixTimestampNanoseconds: 1, UpdateChannelDefinitions: updates}, "updates too many channels"},
+		{"Opts", &protocol.LLOObservationProto{UnixTimestampNanoseconds: 1, UpdateChannelDefinitions: map[uint32]*protocol.LLOChannelDefinitionProto{
+			1: {Opts: make([]byte, protocol.MaxChannelOptsBytes+1)},
+		}}, "bytes of opts"},
+		{"PackedOpts", &protocol.LLOObservationProto{UnixTimestampNanoseconds: 1, UpdateChannelDefinitions: map[uint32]*protocol.LLOChannelDefinitionProto{
+			1: {ReportFormat: uint32(llotypes.ReportFormatEVMABIEncodeUnpacked), PackedOpts: make([]byte, protocol.MaxChannelOptsBytes+1)},
+		}}, "bytes of opts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := proto.Marshal(tc.main)
@@ -1748,6 +1754,36 @@ func Test_DecodeObservation_ChannelVoteBounds(t *testing.T) {
 			require.ErrorContains(t, err, tc.err)
 		})
 	}
+}
+
+// Test_DecodeObservation_VoteOptsBound checks that votes whose opts read back
+// longer in total than maxObservationVoteOptsBytes are refused. Packed ABI
+// entries with no type read back as some 15 times their size.
+func Test_DecodeObservation_VoteOptsBound(t *testing.T) {
+	ctx := tests.Context(t)
+	opts := `{"baseUSDFee":"0","expirationWindow":0,"feedID":"0x0000000000000000000000000000000000000000000000000000000000000001","abi":[` +
+		strings.Repeat(`{"type":""},`, 499) + `{"type":""}]}`
+	packed, ok := protocol.PackOpts(llotypes.ReportFormatEVMABIEncodeUnpacked, []byte(opts))
+	require.True(t, ok)
+	canonical := protocol.CanonicalOpts(llotypes.ReportFormatEVMABIEncodeUnpacked, []byte(opts))
+
+	decode := func(votes int) error {
+		updates := make(map[uint32]*protocol.LLOChannelDefinitionProto, votes)
+		for i := range votes {
+			updates[uint32(i)] = &protocol.LLOChannelDefinitionProto{
+				ReportFormat: uint32(llotypes.ReportFormatEVMABIEncodeUnpacked),
+				Tombstone:    true,
+				PackedOpts:   packed,
+			}
+		}
+		raw, err := proto.Marshal(&protocol.LLOObservationProto{UnixTimestampNanoseconds: 1, UpdateChannelDefinitions: updates})
+		require.NoError(t, err)
+		_, err = fetchBlobsAndDecodeObservation(ctx, frameObservation(nil, raw), nil, nil)
+		return err
+	}
+	fit := maxObservationVoteOptsBytes / len(canonical)
+	require.NoError(t, decode(fit))
+	require.ErrorContains(t, decode(fit+1), "bytes of opts")
 }
 
 func Test_DecodeObservation_AttestedPredecessorRetirementBound(t *testing.T) {
@@ -2826,6 +2862,7 @@ func Test_Precursor_ReportedAggregates(t *testing.T) {
 				Streams:      []llotypes.Stream{{StreamID: 300, Aggregator: llotypes.AggregatorMedian}},
 			},
 			4: {ReportFormat: llotypes.ReportFormatHistoryBackfill, Opts: []byte(`{"targetChannelId":1}`)},
+			5: {ReportFormat: llotypes.ReportFormatJSON, Streams: []llotypes.Stream{{StreamID: 100, Aggregator: llotypes.AggregatorMedian}}},
 		},
 		StreamAggregates: protocol.StreamAggregates{
 			100: {llotypes.AggregatorMedian: one, llotypes.AggregatorMode: one},
@@ -2833,13 +2870,30 @@ func Test_Precursor_ReportedAggregates(t *testing.T) {
 			300: {llotypes.AggregatorMedian: one},
 			999: {llotypes.AggregatorCalculated: one},
 		},
-		ReportableChannelIDs: []llotypes.ChannelID{1, 3, 4},
+		ReportableChannelIDs: []llotypes.ChannelID{1, 3, 4, 5},
 	}
-	require.Equal(t, protocol.StreamAggregates{
+	reported := prec.reportedAggregates(nil)
+	require.Equal(t, []streamAggregate{
+		{llotypes.AggregatorMedian, 100, one},
+		{llotypes.AggregatorMedian, 300, one},
+		{llotypes.AggregatorCalculated, 999, one},
+	}, reported)
+
+	// Encoding the list gives the bytes of a precursor that holds just those
+	// aggregates.
+	prec.ChannelDefinitions = nil
+	prec.reported = reported
+	_, raw, err := marshalPrecursor(prec)
+	require.NoError(t, err)
+	prec.reported = nil
+	prec.StreamAggregates = protocol.StreamAggregates{
 		100: {llotypes.AggregatorMedian: one},
 		300: {llotypes.AggregatorMedian: one},
 		999: {llotypes.AggregatorCalculated: one},
-	}, prec.reportedAggregates(nil))
+	}
+	_, want, err := marshalPrecursor(prec)
+	require.NoError(t, err)
+	require.Equal(t, want, raw)
 }
 
 // loadDefinitions loads defs into c under seqNr as an encoded c/defs record,

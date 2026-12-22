@@ -61,3 +61,34 @@ func ChannelDefinitionFromProto(pb *LLOChannelDefinitionProto) llotypes.ChannelD
 		SigningScheme:          llotypes.SigningScheme(pb.SigningScheme),
 	}
 }
+
+// ChannelDefinitionToPackedProto is ChannelDefinitionToProto with the opts
+// packed when they pack (see PackOpts). Channel hashes and v30 keep the plain
+// form.
+func ChannelDefinitionToPackedProto(d llotypes.ChannelDefinition) *LLOChannelDefinitionProto {
+	pb := ChannelDefinitionToProto(d)
+	if packed, ok := PackOpts(d.ReportFormat, d.Opts); ok {
+		pb.Opts = nil
+		pb.PackedOpts = packed
+	}
+	return pb
+}
+
+// ChannelDefinitionFromPackedProto decodes what ChannelDefinitionToPackedProto
+// encodes, unpacking the opts into their canonical JSON. The caller must
+// ensure pb is non-nil.
+func ChannelDefinitionFromPackedProto(pb *LLOChannelDefinitionProto) (llotypes.ChannelDefinition, error) {
+	d := ChannelDefinitionFromProto(pb)
+	if len(pb.PackedOpts) == 0 {
+		return d, nil
+	}
+	if len(pb.Opts) > 0 {
+		return llotypes.ChannelDefinition{}, errors.New("channel definition has both opts and packed opts")
+	}
+	opts, err := UnpackOpts(d.ReportFormat, pb.PackedOpts)
+	if err != nil {
+		return llotypes.ChannelDefinition{}, err
+	}
+	d.Opts = opts
+	return d, nil
+}
