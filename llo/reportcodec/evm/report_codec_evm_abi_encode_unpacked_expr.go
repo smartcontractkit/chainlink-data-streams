@@ -114,7 +114,9 @@ func (r ReportCodecEVMABIEncodeUnpackedExpr) Verify(cd llotypes.ChannelDefinitio
 // VerifyForAdmission implements protocol.AdmissionVerifier: it rejects
 // statically invalid expressions before the definition can reach consensus. An
 // expression that cannot be analyzed can never produce a value, so the channel
-// would be installed and then never report.
+// would be installed and then never report. It also rejects ABI types the
+// payload encoder cannot encode, an expiration window that overflows the
+// header and a baseUSDFee outside its limits.
 //
 // This is not part of Verify because definitions committed before the check
 // existed may fail it, and rejecting those would stop every oracle from
@@ -140,6 +142,9 @@ func (r ReportCodecEVMABIEncodeUnpackedExpr) VerifyForAdmission(cd llotypes.Chan
 		return fmt.Errorf("invalid Opts, got: %q; %w", cd.Opts, err)
 	}
 	if err := verifyABITypes(opts.ABI, false); err != nil {
+		return err
+	}
+	if err := verifyBaseUSDFee(opts.BaseUSDFee); err != nil {
 		return err
 	}
 	return verifyExpirationWindow(opts.ExpirationWindow)

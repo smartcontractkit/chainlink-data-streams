@@ -159,8 +159,8 @@ func (r ReportCodecPremiumLegacy) Verify(cd llotypes.ChannelDefinition) error {
 }
 
 // VerifyForAdmission implements protocol.AdmissionVerifier: it rejects a zero
-// multiplier and an expiration window that overflows the uint32 expiresAt.
-// Either fails every report of the channel.
+// multiplier, an expiration window that overflows the uint32 expiresAt and a
+// baseUSDFee outside its limits. Each fails every report of the channel.
 //
 // This is not part of Verify because definitions committed before the check
 // existed may fail it, and rejecting those would stop every oracle from
@@ -172,6 +172,9 @@ func (r ReportCodecPremiumLegacy) VerifyForAdmission(cd llotypes.ChannelDefiniti
 	}
 	if opts.Multiplier != nil && opts.Multiplier.IsZero() {
 		return errors.New("multiplier, if specified in channel opts, must be non-zero")
+	}
+	if err := verifyBaseUSDFee(opts.BaseUSDFee); err != nil {
+		return err
 	}
 	return verifyExpirationWindow(opts.ExpirationWindow)
 }
