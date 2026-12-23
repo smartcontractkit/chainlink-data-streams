@@ -14,7 +14,7 @@ func ValidateCurrentBlock(rf v1.ReportFields) error {
 		return fmt.Errorf("validFromBlockNum must be >= 0 (got: %d)", rf.ValidFromBlockNum)
 	}
 	if rf.CurrentBlockNum < 0 {
-		return fmt.Errorf("currentBlockNum must be >= 0 (got: %d)", rf.ValidFromBlockNum)
+		return fmt.Errorf("currentBlockNum must be >= 0 (got: %d)", rf.CurrentBlockNum)
 	}
 	if rf.ValidFromBlockNum > rf.CurrentBlockNum {
 		return fmt.Errorf("validFromBlockNum (Value: %d) must be less than or equal to CurrentBlockNum (Value: %d)", rf.ValidFromBlockNum, rf.CurrentBlockNum)

@@ -48,6 +48,12 @@ func TestValidation(t *testing.T) {
 			err := ValidateCurrentBlock(rf)
 			require.EqualError(t, err, "validFromBlockNum must be >= 0 (got: -1)")
 		})
+		t.Run("errors when currentBlockNum < 0", func(t *testing.T) {
+			rf.ValidFromBlockNum = 10
+			rf.CurrentBlockNum = -5
+			err := ValidateCurrentBlock(rf)
+			require.EqualError(t, err, "currentBlockNum must be >= 0 (got: -5)")
+		})
 		t.Run("errors when hash has incorrect length", func(t *testing.T) {
 			rf.ValidFromBlockNum = 16634363
 			rf.CurrentBlockNum = 16634364
