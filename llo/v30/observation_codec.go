@@ -118,7 +118,10 @@ func (c protoObservationCodec) Decode(b types.Observation) (Observation, error) 
 			removeChannelIDs[id] = struct{}{}
 		}
 	}
-	dfns := channelDefinitionsFromProtoObservation(pbuf.UpdateChannelDefinitions)
+	dfns, err := channelDefinitionsFromProtoObservation(pbuf.UpdateChannelDefinitions)
+	if err != nil {
+		return Observation{}, fmt.Errorf("failed to decode observation; %w", err)
+	}
 	var streamValues protocol.StreamValues
 	if len(pbuf.StreamValues) > 0 {
 		streamValues = make(protocol.StreamValues, len(pbuf.StreamValues))
@@ -155,9 +158,16 @@ func (c protoObservationCodec) Decode(b types.Observation) (Observation, error) 
 	return obs, nil
 }
 
-func channelDefinitionsFromProtoObservation(channelDefinitions map[uint32]*protocol.LLOChannelDefinitionProto) llotypes.ChannelDefinitions {
+// channelDefinitionsFromProtoObservation rejects any definition with more than
+// MaxStreamsPerChannel streams, tombstones included.
+func channelDefinitionsFromProtoObservation(channelDefinitions map[uint32]*protocol.LLOChannelDefinitionProto) (llotypes.ChannelDefinitions, error) {
 	if len(channelDefinitions) == 0 {
-		return nil
+		return nil, nil
+	}
+	for id, d := range channelDefinitions {
+		if len(d.Streams) > protocol.MaxStreamsPerChannel {
+			return nil, fmt.Errorf("ChannelDefinition with ID %d has too many streams, got: %d/%d", id, len(d.Streams), protocol.MaxStreamsPerChannel)
+		}
 	}
 	dfns := make(map[llotypes.ChannelID]llotypes.ChannelDefinition, len(channelDefinitions))
 	for id, d := range channelDefinitions {
@@ -177,7 +187,7 @@ func channelDefinitionsFromProtoObservation(channelDefinitions map[uint32]*proto
 			DisableNilStreamValues: d.DisableNilStreamValues,
 		}
 	}
-	return dfns
+	return dfns, nil
 }
 
 func channelDefinitionsToProtoObservation(in llotypes.ChannelDefinitions) (out map[uint32]*protocol.LLOChannelDefinitionProto) {

@@ -404,6 +404,12 @@ func observationFromProto(main *protocol.LLOObservationProto) (Observation, erro
 	if len(main.UpdateChannelDefinitions) > protocol.MaxObservationUpdateChannelDefinitionsLength {
 		return Observation{}, fmt.Errorf("observation updates too many channels: %d (max %d)", len(main.UpdateChannelDefinitions), protocol.MaxObservationUpdateChannelDefinitionsLength)
 	}
+	// bound every definition streams
+	for id, pb := range main.UpdateChannelDefinitions {
+		if len(pb.GetStreams()) > protocol.MaxStreamsPerChannel {
+			return Observation{}, fmt.Errorf("observation channel %d has too many streams: %d (max %d)", id, len(pb.GetStreams()), protocol.MaxStreamsPerChannel)
+		}
+	}
 	obs := Observation{
 		AttestedPredecessorRetirement:   main.AttestedPredecessorRetirement,
 		ShouldRetire:                    main.ShouldRetire,

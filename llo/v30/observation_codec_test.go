@@ -130,6 +130,32 @@ func Test_protoObservationCodec(t *testing.T) {
 			_, err = codec.Decode(compressed)
 			require.EqualError(t, err, "failed to decode observation; duplicate channel ID in RemoveChannelIDs: 1")
 		})
+		t.Run("channel definition over MaxStreamsPerChannel", func(t *testing.T) {
+			for _, compress := range []bool{false, true} {
+				for _, tombstone := range []bool{false, true} {
+					t.Run(fmt.Sprintf("compress=%v/tombstone=%v", compress, tombstone), func(t *testing.T) {
+						codec, err := NewProtoObservationCodec(logger.Nop(), compress)
+						require.NoError(t, err)
+						obsWithStreams := func(n int) Observation {
+							return Observation{UpdateChannelDefinitions: llotypes.ChannelDefinitions{
+								7: {ReportFormat: llotypes.ReportFormatJSON, Tombstone: tombstone, Streams: make([]llotypes.Stream, n)},
+							}}
+						}
+
+						atLimit, err := codec.Encode(obsWithStreams(protocol.MaxStreamsPerChannel))
+						require.NoError(t, err)
+						decoded, err := codec.Decode(atLimit)
+						require.NoError(t, err)
+						assert.Len(t, decoded.UpdateChannelDefinitions[7].Streams, protocol.MaxStreamsPerChannel)
+
+						overLimit, err := codec.Encode(obsWithStreams(protocol.MaxStreamsPerChannel + 1))
+						require.NoError(t, err)
+						_, err = codec.Decode(overLimit)
+						require.EqualError(t, err, fmt.Sprintf("failed to decode observation; ChannelDefinition with ID 7 has too many streams, got: %d/%d", protocol.MaxStreamsPerChannel+1, protocol.MaxStreamsPerChannel))
+					})
+				}
+			}
+		})
 		t.Run("invalid LLOStreamValue", func(t *testing.T) {
 			t.Run("nil/missing value", func(t *testing.T) {
 				pbuf := &protocol.LLOObservationProto{
