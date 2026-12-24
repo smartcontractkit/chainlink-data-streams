@@ -1731,6 +1731,9 @@ func Test_DecodeObservation_ChannelVoteBounds(t *testing.T) {
 	for i := range protocol.MaxObservationUpdateChannelDefinitionsLength + 1 {
 		updates[uint32(i)] = &protocol.LLOChannelDefinitionProto{}
 	}
+	tombstone := map[uint32]*protocol.LLOChannelDefinitionProto{
+		7: {Tombstone: true, Streams: make([]*protocol.LLOStreamDefinition, protocol.MaxStreamsPerChannel+1)},
+	}
 
 	for _, tc := range []struct {
 		name string
@@ -1739,12 +1742,41 @@ func Test_DecodeObservation_ChannelVoteBounds(t *testing.T) {
 	}{
 		{"RemoveChannelIDs", &protocol.LLOObservationProto{UnixTimestampNanoseconds: 1, RemoveChannelIDs: removals}, "removes too many channels"},
 		{"UpdateChannelDefinitions", &protocol.LLOObservationProto{UnixTimestampNanoseconds: 1, UpdateChannelDefinitions: updates}, "updates too many channels"},
+		{"TombstoneStreams", &protocol.LLOObservationProto{UnixTimestampNanoseconds: 1, UpdateChannelDefinitions: tombstone}, "channel 7 has too many streams"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := proto.Marshal(tc.main)
 			require.NoError(t, err)
 			_, err = fetchBlobsAndDecodeObservation(ctx, frameObservation([][]byte{validBlobHandleBytes()}, raw), &errBroadcaster{}, nil)
 			require.ErrorContains(t, err, tc.err)
+		})
+	}
+}
+
+// Test_DecodeObservation_StreamsPerChannelBound checks the stream limit applies
+// to every update, tombstones included, since baseline validation skips them.
+func Test_DecodeObservation_StreamsPerChannelBound(t *testing.T) {
+	ctx := tests.Context(t)
+
+	for _, tombstone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tombstone=%v", tombstone), func(t *testing.T) {
+			withStreams := func(n int) []byte {
+				raw, err := proto.Marshal(&protocol.LLOObservationProto{
+					UnixTimestampNanoseconds: 1,
+					UpdateChannelDefinitions: map[uint32]*protocol.LLOChannelDefinitionProto{
+						7: {Tombstone: tombstone, Streams: make([]*protocol.LLOStreamDefinition, n)},
+					},
+				})
+				require.NoError(t, err)
+				return raw
+			}
+
+			got, err := fetchBlobsAndDecodeObservation(ctx, frameObservation(nil, withStreams(protocol.MaxStreamsPerChannel)), nil, nil)
+			require.NoError(t, err)
+			require.Len(t, got.UpdateChannelDefinitions[7].Streams, protocol.MaxStreamsPerChannel)
+
+			_, err = fetchBlobsAndDecodeObservation(ctx, frameObservation(nil, withStreams(protocol.MaxStreamsPerChannel+1)), nil, nil)
+			require.ErrorContains(t, err, fmt.Sprintf("channel 7 has too many streams: %d (max %d)", protocol.MaxStreamsPerChannel+1, protocol.MaxStreamsPerChannel))
 		})
 	}
 }
