@@ -300,9 +300,9 @@ func tooManyChannels(channelDefs llotypes.ChannelDefinitions) error {
 }
 
 // baselineChannelChecks applies the baseline checks to one channel, reporting
-// every finding to base: its streams, its Verify verdict, and a history
-// backfill channel against the set. Every stream with an aggregator is added to
-// uniqueStreamIDs.
+// every finding to base: its signing scheme, its streams, its Verify verdict,
+// and a history backfill channel against the set. Every stream with an
+// aggregator is added to uniqueStreamIDs.
 //
 // It returns false for a tombstone, which has no baseline checks, and when the
 // streams fail. In either case neither verifyErr nor any further check of the
@@ -318,6 +318,11 @@ func baselineChannelChecks(
 ) bool {
 	if cd.Tombstone {
 		return false
+	}
+	// A signing scheme this build cannot sign with stops the channel from
+	// reporting, wherever it came from.
+	if err := VerifySigningScheme(cd); err != nil {
+		base(fmt.Errorf("invalid ChannelDefinition with ID %d: %w", channelID, err))
 	}
 	if len(cd.Streams) == 0 {
 		base(fmt.Errorf("ChannelDefinition with ID %d has no streams", channelID))
@@ -429,6 +434,11 @@ func analyzeChannelDefinitions(codecs map[llotypes.ReportFormat]ReportCodec, cha
 		// other. Admission-only, so that a committed tombstone stays reapable.
 		if cd.Tombstone && len(cd.Streams) > MaxStreamsPerChannel {
 			admit(fmt.Errorf("ChannelDefinition with ID %d has too many streams, got: %d/%d", channelID, len(cd.Streams), MaxStreamsPerChannel), channelID)
+		}
+		// Likewise its signing scheme: nothing signs for a tombstone, but the
+		// scheme is stored and voted on with the rest of it.
+		if cd.Tombstone && cd.SigningScheme != llotypes.SigningSchemeDefault && cd.SigningScheme != llotypes.SigningSchemeMerkle {
+			admit(fmt.Errorf("ChannelDefinition with ID %d has unknown signing scheme %.32q", channelID, cd.SigningScheme), channelID)
 		}
 
 		if !baselineChannelChecks(channelID, cd, channelDefs, uniqueStreamIDs,
