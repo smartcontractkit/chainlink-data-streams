@@ -384,6 +384,10 @@ func Test_JSONCodec(t *testing.T) {
 	})
 }
 
+func Test_JSONCodec_SupportsSpecimen(t *testing.T) {
+	assert.True(t, protocol.SupportsSpecimen(JSONReportCodec{}))
+}
+
 func Test_JSONCodec_Verify(t *testing.T) {
 	t.Run("valid", func(t *testing.T) {
 		cdc := JSONReportCodec{}

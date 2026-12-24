@@ -2,11 +2,13 @@ package llo
 
 import (
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -637,7 +639,7 @@ func Test_Reports_StagingMarker(t *testing.T) {
 	t.Run("staging returns its specimens followed by the marker", func(t *testing.T) {
 		p := testPlugin(t)
 		p.ConfigDigest = ocrtypes.ConfigDigest{0xc1}
-		codec := &countingReportCodec{}
+		codec := &specimenCountingReportCodec{}
 		p.ReportCodecs = map[llotypes.ReportFormat]protocol.ReportCodec{llotypes.ReportFormatJSON: codec}
 		b, err := encodePrecursor(precursor{
 			LifeCycleStage:                  protocol.LifeCycleStageStaging,
@@ -665,6 +667,33 @@ func Test_Reports_StagingMarker(t *testing.T) {
 		require.Equal(t, want, []byte(marker.Report))
 	})
 
+	t.Run("staging skips channels whose codec cannot encode specimens", func(t *testing.T) {
+		p := testPlugin(t)
+		p.DonID = 0x5bec
+		codec := &countingReportCodec{}
+		p.ReportCodecs = map[llotypes.ReportFormat]protocol.ReportCodec{llotypes.ReportFormatEVMPremiumLegacy: codec}
+		b, err := encodePrecursor(precursor{
+			LifeCycleStage:                  protocol.LifeCycleStageStaging,
+			ObservationTimestampNanoseconds: 2000,
+			ChannelDefinitions: llotypes.ChannelDefinitions{
+				1: {ReportFormat: llotypes.ReportFormatEVMPremiumLegacy, Streams: []llotypes.Stream{{StreamID: 100, Aggregator: llotypes.AggregatorMedian}}},
+			},
+			ValidAfterNanoseconds: map[llotypes.ChannelID]uint64{1: 1000},
+			StreamAggregates:      protocol.StreamAggregates{100: {llotypes.AggregatorMedian: protocol.ToDecimal(decimal.NewFromInt(1))}},
+			ReportableChannelIDs:  []llotypes.ChannelID{1},
+		})
+		require.NoError(t, err)
+
+		rwis, err := p.Reports(ctx, 12, b)
+		require.NoError(t, err)
+		require.Len(t, rwis, 1, "only the marker")
+		require.True(t, protocol.IsStagingMarker(rwis[0].ReportWithInfo.Info, rwis[0].ReportWithInfo.Report))
+		require.Zero(t, codec.calls.Load(), "the specimen is not encoded")
+		var notEmitted dto.Metric
+		require.NoError(t, reportsNotEmittedMetric.WithLabelValues(strconv.FormatUint(uint64(p.DonID), 10), llotypes.ReportFormatEVMPremiumLegacy.String(), "encode_failed").Write(&notEmitted))
+		require.Zero(t, notEmitted.GetCounter().GetValue(), "a skipped specimen is not a lost report")
+	})
+
 	t.Run("production returns no marker", func(t *testing.T) {
 		p := testPlugin(t)
 		b, err := encodePrecursor(precursor{LifeCycleStage: protocol.LifeCycleStageProduction})
@@ -683,6 +712,12 @@ func (c *countingReportCodec) Encode(protocol.Report, llotypes.ChannelDefinition
 }
 
 func (c *countingReportCodec) Verify(llotypes.ChannelDefinition) error { return nil }
+
+// specimenCountingReportCodec counts Encode calls and encodes specimens. A
+// plain countingReportCodec does not, like the EVM codecs.
+type specimenCountingReportCodec struct{ countingReportCodec }
+
+func (*specimenCountingReportCodec) SupportsSpecimen() bool { return true }
 
 func Test_AttributedObservationTelemetry_CycleStart(t *testing.T) {
 	ctx := tests.Context(t)

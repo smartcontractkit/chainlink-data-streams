@@ -299,9 +299,7 @@ func (p *Plugin) StateTransition(ctx context.Context, seqNr uint64, _ ocrtypes.A
 		return nil, err
 	}
 
-	if p.Config.VerboseLogging {
-		p.Logger.Debugw("Generated precursor", "lifeCycleStage", out.LifeCycleStage, "channels", len(out.ChannelDefinitions), "seqNr", seqNr)
-	}
+	p.Logger.Infow("Generated precursor", "lifeCycleStage", out.LifeCycleStage, "channels", len(out.ChannelDefinitions), "seqNr", seqNr)
 	// After the flush, so the recorded window sizes are the ones actually
 	// written. Node-local observation only; nothing reads these back.
 	p.captureHistoryTelemetry(history, requirements)

@@ -20,6 +20,17 @@ import (
 	"github.com/smartcontractkit/chainlink-data-streams/llo/ubig"
 )
 
+func Test_SupportsSpecimen(t *testing.T) {
+	for _, codec := range []protocol.ReportCodec{
+		ReportCodecPremiumLegacy{},
+		ReportCodecEVMStreamlined{},
+		ReportCodecEVMABIEncodeUnpacked{},
+		ReportCodecEVMABIEncodeUnpackedExpr{},
+	} {
+		assert.False(t, protocol.SupportsSpecimen(codec), "%T", codec)
+	}
+}
+
 func TestEncodePackedBigInt(t *testing.T) {
 	testCases := []struct {
 		value       *big.Int

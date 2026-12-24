@@ -15,11 +15,17 @@ import (
 	llotypes "github.com/smartcontractkit/chainlink-common/pkg/types/llo"
 )
 
-var _ protocol.ReportCodec = JSONReportCodec{}
+var (
+	_ protocol.ReportCodec     = JSONReportCodec{}
+	_ protocol.SpecimenEncoder = JSONReportCodec{}
+)
 
 // JSONReportCodec is a chain-agnostic reference implementation
 
 type JSONReportCodec struct{}
+
+// SupportsSpecimen returns true. Encode carries the Specimen flag in the report.
+func (JSONReportCodec) SupportsSpecimen() bool { return true }
 
 func (cdc JSONReportCodec) Encode(r protocol.Report, _ llotypes.ChannelDefinition, _ *protocol.OptsCache) ([]byte, error) {
 	type encode struct {
