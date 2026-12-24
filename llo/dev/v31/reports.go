@@ -62,6 +62,8 @@ func (p *Plugin) Reports(ctx context.Context, seqNr uint64, rawPrecursor ocr3_1t
 	}
 	channelOpts := gen.Opts()
 
+	p.Logger.Infow("Generating reports", "lifeCycleStage", out.LifeCycleStage, "reportableChannels", len(out.ReportableChannelIDs), "stage", "Report", "seqNr", seqNr)
+
 	rwis := []ocr3types.ReportPlus[llotypes.ReportInfo]{}
 
 	// StateTransition decided reportability and logged why channels are not
@@ -118,6 +120,9 @@ func (p *Plugin) Reports(ctx context.Context, seqNr uint64, rawPrecursor ocr3_1t
 				p.reportNotEmitted(seqNr, cid, targetCD.ReportFormat, "codec_missing", "targetChannelID", opts.TargetChannelID)
 				continue
 			}
+			if p.specimenUnsupported(seqNr, cid, report, targetCD.ReportFormat, codec) {
+				continue
+			}
 			encoded, err := codec.Encode(reportForEncode, targetCD, channelOpts)
 			if err != nil {
 				p.reportNotEmitted(seqNr, cid, targetCD.ReportFormat, "encode_failed", "targetChannelID", opts.TargetChannelID, "err", err)
@@ -163,6 +168,9 @@ func (p *Plugin) Reports(ctx context.Context, seqNr uint64, rawPrecursor ocr3_1t
 			p.reportNotEmitted(seqNr, cid, cd.ReportFormat, "codec_missing")
 			continue
 		}
+		if p.specimenUnsupported(seqNr, cid, report, cd.ReportFormat, codec) {
+			continue
+		}
 		encoded, encErr := codec.Encode(report, cd, channelOpts)
 		if encErr != nil {
 			p.reportNotEmitted(seqNr, cid, cd.ReportFormat, "encode_failed", "err", encErr)
@@ -190,6 +198,20 @@ func (p *Plugin) Reports(ctx context.Context, seqNr uint64, rawPrecursor ocr3_1t
 	}
 
 	return rwis, nil
+}
+
+// specimenUnsupported reports whether report is a specimen that codec cannot
+// encode. Such a channel emits no report outside production by design, so it
+// is skipped without counting it as a lost report. Every oracle has the same
+// codecs and lifecycle stage, so all return the same report list.
+func (p *Plugin) specimenUnsupported(seqNr uint64, channelID llotypes.ChannelID, report protocol.Report, format llotypes.ReportFormat, codec protocol.ReportCodec) bool {
+	if !report.Specimen || protocol.SupportsSpecimen(codec) {
+		return false
+	}
+	if p.Config.VerboseLogging {
+		p.Logger.Debugw("Skipping specimen report, codec does not encode specimens", "channelID", channelID, "reportFormat", format, "stage", "Report", "seqNr", seqNr)
+	}
+	return true
 }
 
 // stagingMarker is the marker report of a staging round (see

@@ -33,6 +33,22 @@ type ReportCodec interface {
 	Verify(llotypes.ChannelDefinition) error
 }
 
+// SpecimenEncoder is implemented by a ReportCodec that can encode specimen
+// reports. The plugin skips the channels of any other codec outside production
+// instead of treating the encode failure as a lost report. SupportsSpecimen
+// must return true exactly when Encode accepts specimens, or nodes that skip
+// and nodes that encode would return different report lists.
+type SpecimenEncoder interface {
+	SupportsSpecimen() bool
+}
+
+// SupportsSpecimen reports whether codec can encode specimen reports. A codec
+// that does not implement SpecimenEncoder cannot.
+func SupportsSpecimen(codec ReportCodec) bool {
+	s, ok := codec.(SpecimenEncoder)
+	return ok && s.SupportsSpecimen()
+}
+
 // AdmissionVerifier is optionally implemented by a ReportCodec that has checks
 // which must gate a definition being added or changed, but must not be applied
 // to one that is already committed -- typically a check added after channels
