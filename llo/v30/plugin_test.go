@@ -106,6 +106,21 @@ func Test_ValidateObservation(t *testing.T) {
 		err = p.ValidateObservation(ctx, ocr3types.OutcomeContext{SeqNr: 2}, types.Query{}, types.AttributedObservation{Observation: serializedObs})
 		require.EqualError(t, err, "nested stream value on TimestampedStreamValue must be a Decimal, got: TimestampedStreamValue")
 	})
+	t.Run("rejects a tombstone over MaxStreamsPerChannel", func(t *testing.T) {
+		// Baseline verification skips tombstones, so the decoder must reject
+		// one before an honest leader proposes it.
+		ctx := tests.Context(t)
+		obs := Observation{
+			UpdateChannelDefinitions: llotypes.ChannelDefinitions{
+				7: {ReportFormat: llotypes.ReportFormatJSON, Tombstone: true, Streams: make([]llotypes.Stream, protocol.MaxStreamsPerChannel+1)},
+			},
+		}
+		serializedObs, err := obsCodec.Encode(obs)
+		require.NoError(t, err)
+
+		err = p.ValidateObservation(ctx, ocr3types.OutcomeContext{SeqNr: 2}, types.Query{}, types.AttributedObservation{Observation: serializedObs})
+		require.ErrorContains(t, err, "ChannelDefinition with ID 7 has too many streams")
+	})
 }
 
 type mockOnchainConfigCodec struct{}
