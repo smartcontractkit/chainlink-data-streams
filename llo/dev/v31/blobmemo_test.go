@@ -1,6 +1,7 @@
 package llo
 
 import (
+	"context"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -108,6 +109,61 @@ func Test_BlobPayloadCache_ScopedToSeqNr(t *testing.T) {
 	stale.put([]byte("anything"), blobPayloadEntry{})
 	_, ok = cache.round(9).get([]byte("anything"))
 	require.False(t, ok)
+}
+
+// Test_BlobPayloadCache_StragglerDoesNotEvict asserts a call for an earlier
+// sequence number, such as one left over from an abandoned epoch, runs without
+// the memo and leaves the current round's entries in place.
+func Test_BlobPayloadCache_StragglerDoesNotEvict(t *testing.T) {
+	ctx := tests.Context(t)
+	bc := newFakeBroadcaster()
+	enc := blobObservation(t, bc, testStreamValues(10))
+
+	cache := newBlobPayloadCache()
+	_, err := fetchBlobsAndDecodeObservation(ctx, enc, bc, cache.round(8))
+	require.NoError(t, err)
+	require.Equal(t, 1, bc.Fetches())
+
+	// The straggler for round 7 decodes without a hit and stores nothing.
+	_, err = fetchBlobsAndDecodeObservation(ctx, enc, bc, cache.round(7))
+	require.NoError(t, err)
+	require.Equal(t, 2, bc.Fetches(), "a straggler must not be served the current round's payload")
+	require.Equal(t, uint64(8), cache.seqNr)
+	require.Len(t, cache.entries, 1)
+
+	// Round 8 still hits.
+	_, err = fetchBlobsAndDecodeObservation(ctx, enc, bc, cache.round(8))
+	require.NoError(t, err)
+	require.Equal(t, 2, bc.Fetches(), "the current round must keep its entries after a straggler")
+}
+
+// Test_CanceledDecodeStopsEarly asserts a call whose context libocr canceled,
+// as it does for an abandoned epoch, neither fetches nor touches the memo, and
+// that the tally reports the cancellation rather than an invalid observation.
+func Test_CanceledDecodeStopsEarly(t *testing.T) {
+	p := testPlugin(t)
+	bc := newFakeBroadcaster()
+	enc := blobObservation(t, bc, testStreamValues(10))
+
+	_, err := p.fetchBlobsDecodeAndValidateObservation(tests.Context(t), 8, ao(0, enc), bc)
+	require.NoError(t, err)
+	require.Equal(t, 1, bc.Fetches())
+
+	canceled, cancel := context.WithCancel(tests.Context(t))
+	cancel()
+
+	_, err = p.fetchBlobsDecodeAndValidateObservation(canceled, 9, ao(0, enc), bc)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, bc.Fetches(), "a canceled call must not fetch")
+	require.Equal(t, uint64(8), p.BlobPayloads.seqNr, "a canceled call must not reset the memo")
+
+	aos := make([]ocrtypes.AttributedObservation, p.N)
+	for i := range aos {
+		aos[i] = ao(i, enc)
+	}
+	_, err = p.fetchBlobsDecodeValidateAndTallyObservations(canceled, 9, aos, bc, false)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotContains(t, err.Error(), "invariant violation")
 }
 
 // Test_BlobPayloadCache_FailuresNotMemoized covers the two decode failures: a

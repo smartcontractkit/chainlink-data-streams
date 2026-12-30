@@ -43,12 +43,15 @@ const maxMemoizedPayloads = ocrtypes.MaxOracles * maxObservationBlobHandles
 // to store beyond it. Declining is safe because memoization is an optimization,
 // and a miss decodes and costs exactly what a hit would have.
 //
-// Only one sequence number is held at a time. If calls for two sequence numbers
-// overlap, for example the leader validating observations for the next round
-// while StateTransition still runs, each round call discards the other's
-// entries and the superseded handle misses on every get and drops every put.
-// That degrades to running without the memo and bound in the observation
-// decompression budget in fetchBlobsAndDecodeObservation, not the memo.
+// Only one sequence number is held at a time, the highest seen. libocr runs a
+// node's rounds in order: StateTransition for one round returns before the
+// node commits it and starts the next. Calls for two sequence numbers overlap
+// only through stragglers, such as a background call from an epoch that was
+// abandoned, which libocr cancels but does not wait for. A straggler gets an
+// inert handle that misses on every get and drops every put, so it runs
+// without the memo and never evicts the current round's entries. Decoding
+// stays bound by the observation decompression budget in
+// fetchBlobsAndDecodeObservation, not the memo.
 type blobPayloadCache struct {
 	// Tests disable typed decoding to compare both aggregation paths.
 	typed bool
@@ -91,13 +94,18 @@ func newBlobPayloadCache() *blobPayloadCache {
 }
 
 // round returns the memo scoped to seqNr, discarding whatever was held for an
-// earlier one. Returns nil for a nil cache, which disables memoization.
+// earlier one. A seqNr below the one held gets an inert handle and leaves the
+// entries alone, so a straggler cannot evict the current round. Returns nil
+// for a nil cache, which disables memoization.
 func (c *blobPayloadCache) round(seqNr uint64) *roundBlobPayloads {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if seqNr < c.seqNr {
+		return &roundBlobPayloads{cache: c, seqNr: seqNr}
+	}
 	if c.seqNr != seqNr || c.entries == nil {
 		c.seqNr = seqNr
 		c.entries = make(map[string]blobPayloadEntry)
