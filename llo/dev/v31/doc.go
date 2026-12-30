@@ -204,6 +204,24 @@
 // EffectiveStreams drops any such inline entries before appending the declared
 // ones, so it reads definitions written by either version identically.
 //
+// # Signing schemes
+//
+// A channel definition can carry a SigningScheme, and the precursor carries the
+// signing families (SigningFamilies) that at least 2f+1 oracles advertise with
+// their report codecs. This build signs every report on its own and advertises
+// no family. It stores the scheme, hashes it into the channel hash and computes
+// the families exactly as a build that bundles does, so it agrees with such a
+// build on c/defs and on every precursor.
+//
+// That agreement is what lets a scheme be set safely later. A channel vote
+// commits on f+1 votes, so a change that sets the scheme can commit while some
+// oracles still run a build that drops the field. Those oracles would then write
+// a different c/defs record from the rest, and the DON would stall once neither
+// side holds a quorum. Every oracle must run a build with these fields before
+// any channel source sets a scheme. Until enough oracles advertise a family,
+// bundling builds sign its channels one report at a time too, so the report
+// lists of the two builds stay the same.
+//
 // # Stream history
 //
 // Expressions can read a window of a stream's past agreed values with
