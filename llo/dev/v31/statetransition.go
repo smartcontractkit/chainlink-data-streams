@@ -415,6 +415,11 @@ func (p *Plugin) fetchBlobsDecodeValidateAndTallyObservations(ctx context.Contex
 		}()
 	}
 	wg.Wait()
+	// A canceled decode is not an invalid observation. Report the cancellation
+	// rather than the invariant violation below.
+	if err := ctx.Err(); err != nil {
+		return observationTally{}, fmt.Errorf("state transition canceled: %w", err)
+	}
 
 	refs := make([]valuesRef, 0, len(aos))
 	for i, ao := range aos {

@@ -555,6 +555,11 @@ func (p *Plugin) ValidateObservation(ctx context.Context, seqNr uint64, _ ocrtyp
 // A blob fetch failure is returned wrapped in blobFetchError, so the caller
 // can tell a node-local failure from a malformed observation.
 func (p *Plugin) fetchBlobsDecodeAndValidateObservation(ctx context.Context, seqNr uint64, ao ocrtypes.AttributedObservation, bf ocr3_1types.BlobFetcher) (Observation, error) {
+	// libocr cancels the context of an abandoned epoch and discards whatever
+	// its calls return. Stop before decoding or touching the memo.
+	if err := ctx.Err(); err != nil {
+		return Observation{}, fmt.Errorf("observation decode canceled: %w", err)
+	}
 	observation, err := fetchBlobsAndDecodeObservation(ctx, ao.Observation, bf, p.BlobPayloads.round(seqNr))
 	if err != nil {
 		return Observation{}, fmt.Errorf("observation decode error: %w", err)
