@@ -55,10 +55,8 @@ func newRetirementReportCache(lggr logger.Logger, orm RetirementReportCacheORM) 
 		configs: make(map[ocr2types.ConfigDigest]Config),
 		orm:     orm,
 	}
-	r.Service, r.eng = services.Config{
-		Name:  "RetirementReportCache",
-		Start: r.start,
-	}.NewServiceEngine(lggr)
+	r.Service, r.eng = services.NewEngine("RetirementReportCache", lggr)
+	r.eng.OnStart(r.start)
 	return r
 }
 
